@@ -27,6 +27,15 @@ committed.
   package's `exports` map only publishes `.` and `./rpc-entry`); a dependency
   bump that moves that internal path no longer breaks server start.
 
+## HTTP body limit (`src/server.ts`)
+
+- The MCP app is built locally (`createMcpApp`) with the SDK's Host
+  validation middleware and `express.json({ limit: "16mb" })` instead of
+  `createMcpExpressApp`, whose `express.json()` keeps body-parser's 100 KB
+  default and answered large tool calls (file writes, edits, long stdin)
+  with 413 PayloadTooLargeError. A disallowed Host is still answered 403
+  before the body is read; bodies over 16 MB still get 413.
+
 ## File tools (`src/pi-tools.ts`, registered from `src/server.ts`)
 
 - `delete`, `move` and `repo_status` are removed; use the `bash` tool

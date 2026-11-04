@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { access, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
-import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
+import { hostHeaderValidation, localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
 import { createOAuthMetadata, mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -82,7 +82,7 @@ const SHELL_TOOL_ANNOTATIONS = {
 };
 
 interface RunningServer {
-  app: ReturnType<typeof createMcpExpressApp>;
+  app: express.Express;
   config: ServerConfig;
   localAgentProviders: LocalAgentProviderStatus[];
   close(): Promise<void>;
@@ -1725,6 +1725,24 @@ export interface CreateServerOptions {
   incomingArtifactAdapters?: readonly IncomingArtifactAdapter[];
 }
 
+// The SDK's createMcpExpressApp mounts express.json() with body-parser's
+// 100 KB default, which answers large tool calls (file writes, edits, long
+// stdin) with 413 PayloadTooLargeError (nety3: 12 in 72 h, 2026-11-01..04,
+// largest accepted body 60 KB). Same Host validation as the SDK, larger body.
+const MCP_JSON_BODY_LIMIT = "16mb"; // a 5 MiB file after JSON escaping
+
+function createMcpApp(host: string, allowedHosts: string[] | undefined): express.Express {
+  const app = express();
+  if (allowedHosts) {
+    app.use(hostHeaderValidation(allowedHosts));
+  } else if (["127.0.0.1", "localhost", "::1"].includes(host)) {
+    app.use(localhostHostValidation());
+  }
+  // After the Host check, so a disallowed Host is answered 403 without its body being read.
+  app.use(express.json({ limit: MCP_JSON_BODY_LIMIT }));
+  return app;
+}
+
 export function createServer(
   config = loadConfig(),
   options: CreateServerOptions = {},
@@ -1734,10 +1752,7 @@ export function createServer(
   const allowedHosts = config.allowedHosts.includes("*")
     ? undefined
     : Array.from(new Set([config.host, ...config.allowedHosts]));
-  const app = createMcpExpressApp({
-    host: config.host,
-    ...(allowedHosts ? { allowedHosts } : {}),
-  });
+  const app = createMcpApp(config.host, allowedHosts);
   const issuerUrl = new URL(config.publicBaseUrl);
   const mcpUrl = new URL("/mcp", issuerUrl);
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
