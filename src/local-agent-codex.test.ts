@@ -83,7 +83,13 @@ async function codexFixture(t: TestContext) {
   const command = join(root, "fake-codex");
   await writeFile(command, fakeCodexScript, { mode: 0o700 });
   await chmod(command, 0o700);
-  const runtime = new CodexAppServerRuntime({ command, env: process.env });
+  // Hermetic: without an injected probe, turns would depend on whether this
+  // host permits unprivileged user namespaces (GitHub's ubuntu-24.04 does not).
+  const runtime = new CodexAppServerRuntime({
+    command,
+    env: process.env,
+    sandbox: { probe: async () => ({ outcome: "ok" }) },
+  });
   t.after(async () => {
     await runtime.close();
     await runtime.close();
