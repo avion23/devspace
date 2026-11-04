@@ -774,7 +774,7 @@ function registerMcpSurface(
       title: "Read file",
       description:
         [
-          "Read all or part of a file in a workspace.",
+          "Read all or part of a file in a workspace, or the exact ~/.claude/CLAUDE.md file (read-only, no symlink redirection).",
           "Use this tool to inspect relevant AGENTS.md or CLAUDE.md files listed by open_workspace before working in nested directories.",
           config.skillsEnabled
             ? "If available skills were returned and a task matches one, read the returned skill path before proceeding."
@@ -790,8 +790,8 @@ function registerMcpSurface(
           .string()
           .describe(
             config.skillsEnabled
-              ? "File path relative to the workspace root, or a skill path returned by open_workspace."
-              : "File path to read, relative to the workspace root.",
+              ? "File path relative to the workspace root, a skill path returned by open_workspace, or ~/.claude/CLAUDE.md."
+              : "File path to read, relative to the workspace root, or ~/.claude/CLAUDE.md.",
           ),
         offset: z
           .number()

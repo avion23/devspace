@@ -1,3 +1,4 @@
+import { parsePatch } from "diff";
 import * as z from "zod/v4";
 import { logEvent, commandPreview } from "../logger.js";
 import type { ServerConfig } from "../config.js";
@@ -113,10 +114,16 @@ export function countDiffStats(diff: string | undefined): DiffStats {
   let additions = 0;
   let removals = 0;
 
-  for (const line of diff.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) additions++;
+  // Count hunk lines only: a changed content line that itself starts with
+  // "++" or "--" begins with "+++"/"---" in the patch and is not a header.
+  for (const patch of parsePatch(diff)) {
+    for (const hunk of patch.hunks) {
+      for (const line of hunk.lines) {
+        if (line.startsWith("+")) additions++;
 
-    if (line.startsWith("-") && !line.startsWith("---")) removals++;
+        if (line.startsWith("-")) removals++;
+      }
+    }
   }
 
   return { additions, removals };

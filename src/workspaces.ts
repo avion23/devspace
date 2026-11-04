@@ -10,6 +10,7 @@ import type {
   WorkspaceStore,
 } from "./workspace-store.js";
 import { mkdir, opendir, readFile, realpath, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import type { ServerConfig } from "./config.js";
@@ -23,6 +24,7 @@ import {
 import {
   AccessDeniedError,
   assertAllowedPath,
+  expandHomePath,
   isPathInsideRoot,
   resolveCanonicalAllowedPath,
   resolvePathInsideCanonicalRoot,
@@ -467,6 +469,19 @@ export class WorkspaceRegistry {
   }
 
   async resolveReadPath(workspace: Workspace, inputPath: string): Promise<WorkspaceReadPath> {
+    const globalClaudeInstructions = join(homedir(), ".claude", "CLAUDE.md");
+
+    // The operator's global Claude instructions are readable from every
+    // workspace: exactly this file, never its directory, siblings, or a
+    // symlink that redirects it elsewhere.
+    if (resolve(workspace.root, expandHomePath(inputPath)) === globalClaudeInstructions) {
+      if (await realpath(globalClaudeInstructions) !== globalClaudeInstructions) {
+        throw new AccessDeniedError(`Path resolves outside allowed roots: ${inputPath}`);
+      }
+
+      return { absolutePath: globalClaudeInstructions };
+    }
+
     try {
       return {
         absolutePath: await this.resolvePath(workspace, inputPath),
