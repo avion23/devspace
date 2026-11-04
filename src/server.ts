@@ -4,6 +4,7 @@ import type { WireInput, JsonObject } from "./json-value.js";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { access, realpath } from "node:fs/promises";
+import { join } from "node:path";
 import type { Server as HttpServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -1107,7 +1108,7 @@ export function createServer(
   const workspaceStore = createWorkspaceStore(config.stateDir);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager();
-  const processSessions = new ProcessSessionManager();
+  const processSessions = new ProcessSessionManager({ logDir: join(config.stateDir, "process-logs") });
   const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
   const codeModeExecutions = codeModeRegistry ? new CodeModeExecutions(codeModeRegistry, processSessions) : undefined;
   const toolActivities = new ToolActivityTracker();
@@ -1381,7 +1382,7 @@ export function createServer(
         await codeModeExecutions?.shutdown();
         await toolActivities.waitForIdle();
         workspaceActivity.close();
-        processSessions.shutdown();
+        await processSessions.shutdown();
         oauthProvider.close();
         workspaceStore.close?.();
       })();

@@ -1,15 +1,26 @@
-import { optionalFields } from "./json-value.js";
+import { optionalFields, type WireInput } from "./json-value.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { resolveShellCommand, terminateProcessTree } from "./process-platform.js";
+import { createWriteStream, mkdirSync, readdirSync, statSync, unlinkSync, type WriteStream } from "node:fs";
+import { join } from "node:path";
+import { resolveShellCommand, terminateProcessTree, type KillableProcess } from "./process-platform.js";
 
 const DEFAULT_EXEC_YIELD_MS = 10_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
 const DEFAULT_POLL_YIELD_MS = 5_000;
 export const MAX_PROCESS_YIELD_MS = 12_000;
-const DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
+// ChatGPT web has far less per-call headroom than a CLI/editor host; at 10k
+// tokens a handful of build/test logs dominate the conversation. 3k tokens
+// (~12 KB) still carries a command's head plus the tail where errors live,
+// and the full output stays on disk (see logDir) for follow-up rg/sed.
+export const DEFAULT_MAX_OUTPUT_TOKENS = 3_000;
 const DEFAULT_BUFFER_CHARACTERS = 1_000_000;
 const COMPLETED_SESSION_TTL_MS = 5 * 60 * 1_000;
+// How long a session's full-output log survives after the process exits:
+// long enough to inspect it in a follow-up call, short enough to bound disk use.
+const DEFAULT_LOG_RETENTION_MS = 15 * 60 * 1_000;
+// Grace between the requested signal and SIGKILL for the owned process group.
+const STOP_ESCALATION_MS = 1_000;
 const DEFAULT_COLUMNS = 80;
 const DEFAULT_ROWS = 24;
 const OWNER_TERMINATE_GRACE_MS = 2_000;
@@ -38,6 +49,14 @@ export interface StartCommandInput {
   rows?: number;
   yieldTimeMs?: number;
   maxOutputTokens?: number;
+  /** Execution deadline across all polls; the process group is stopped when it passes. */
+  timeoutSeconds?: number;
+  /** Run `shell ...args command` (or the command on stdin) instead of the user's $SHELL. */
+  shellConfig?: {
+    shell: string;
+    args: string[];
+    commandTransport?: "argv" | "stdin";
+  };
 }
 
 export interface WriteStdinInput {
@@ -57,6 +76,8 @@ export interface ProcessSnapshot {
   running: boolean;
   exitCode?: number;
   signal?: string;
+  timedOut: boolean;
+  timeoutSeconds?: number;
   wallTimeMs: number;
 }
 
@@ -64,6 +85,8 @@ interface ManagedProcess {
   write(data: string): void;
   kill(signal?: NodeJS.Signals): void;
   resize?(columns: number, rows: number): void;
+  /** Destroys our pipe ends; descendants that escaped the group may still hold them. */
+  closeStdio?(): void;
 }
 
 interface ProcessSession {
@@ -74,9 +97,18 @@ interface ProcessSession {
   columns: number;
   rows: number;
   buffer: HeadTailBuffer;
+  loggedBytes: number;
+  logStream?: WriteStream;
+  logPath?: string;
   running: boolean;
   exitCode?: number;
   signal?: string;
+  failure?: Error;
+  timeoutSeconds?: number;
+  timedOut: boolean;
+  deadlineTimer?: NodeJS.Timeout;
+  terminationPromise?: Promise<void>;
+  terminationComplete: boolean;
   exitPromise: Promise<void>;
   resolveExit: () => void;
   cleanupTimer?: NodeJS.Timeout;
@@ -85,6 +117,9 @@ interface ProcessSession {
 interface ProcessSessionManagerOptions {
   maxBufferCharacters?: number;
   completedSessionTtlMs?: number;
+  /** Directory for each session's complete output. Without it, output is only kept in memory. */
+  logDir?: string;
+  logRetentionMs?: number;
 }
 
 function boundedInteger(value: number | undefined, fallback: number, maximum: number): number {
@@ -296,11 +331,18 @@ export class ProcessSessionManager {
   private readonly owners = new AsyncLocalStorage<ProcessOwner>();
   private readonly maxBufferCharacters: number;
   private readonly completedSessionTtlMs: number;
+  private readonly logDir?: string;
+  private readonly logRetentionMs: number;
+  private logDirReady = false;
   private nextSessionId = 1;
 
   constructor(options: ProcessSessionManagerOptions = {}) {
     this.maxBufferCharacters = options.maxBufferCharacters ?? DEFAULT_BUFFER_CHARACTERS;
     this.completedSessionTtlMs = options.completedSessionTtlMs ?? COMPLETED_SESSION_TTL_MS;
+    this.logDir = options.logDir;
+    this.logRetentionMs = options.logRetentionMs ?? DEFAULT_LOG_RETENTION_MS;
+    // Timers that delete a finished session's log do not survive a restart.
+    this.reapStaleLogs();
   }
 
   /** Runs fn so that every command it starts is adopted by owner. */
@@ -312,6 +354,14 @@ export class ProcessSessionManager {
     const owner = this.owners.getStore();
 
     if (owner?.isTerminated) throw new Error("The caller that owns this command was stopped.");
+    // Validate before spawning: rejected limits must not leave a child behind.
+    const yieldTimeMs = boundedInteger(input.yieldTimeMs, DEFAULT_EXEC_YIELD_MS, MAX_PROCESS_YIELD_MS);
+    boundedInteger(input.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
+
+    if (input.timeoutSeconds !== undefined && (!Number.isFinite(input.timeoutSeconds) || input.timeoutSeconds <= 0)) {
+      throw new Error("Execution timeout must be positive and finite.");
+    }
+
     const session = this.createSession(input);
     this.sessions.set(session.id, session);
 
@@ -319,18 +369,30 @@ export class ProcessSessionManager {
       if (input.tty && process.platform !== "win32") await this.startPty(session, input);
       else this.startPipe(session, input);
     } catch (error) {
+      this.discardLog(session);
       this.sessions.delete(session.id);
       throw error;
     }
 
     owner?.adopt(session);
 
-    const yieldTimeMs = boundedInteger(input.yieldTimeMs, DEFAULT_EXEC_YIELD_MS, MAX_PROCESS_YIELD_MS);
+    if (input.timeoutSeconds !== undefined) {
+      session.timeoutSeconds = input.timeoutSeconds;
+
+      if (session.running) {
+        session.deadlineTimer = setTimeout(() => {
+          session.timedOut = true;
+          this.stop(session, "SIGTERM");
+        }, Math.max(0, input.timeoutSeconds * 1_000 - (Date.now() - session.startedAt)));
+      }
+    }
+
     await this.waitForExit(session, yieldTimeMs);
 
     const snapshot = this.consume(session, input.maxOutputTokens);
 
     if (!session.running) this.removeSession(session.id);
+    this.throwIfFailed(session, snapshot.output);
 
     return snapshot;
   }
@@ -342,7 +404,7 @@ export class ProcessSessionManager {
     const interactionRequested =
       chars.length > 0 || input.columns !== undefined || input.rows !== undefined;
 
-    if (input.columns !== undefined || input.rows !== undefined) {
+    if (!session.failure && (input.columns !== undefined || input.rows !== undefined)) {
       session.columns = terminalSize(input.columns, session.columns);
       session.rows = terminalSize(input.rows, session.rows);
 
@@ -353,17 +415,23 @@ export class ProcessSessionManager {
       session.process.resize(session.columns, session.rows);
     }
 
-    const interruptRequested = chars.includes("\u0003") && session.running;
+    const interruptRequested = chars.includes("\u0003") && session.running && !session.failure;
 
     if (interruptRequested) {
-      session.process?.kill("SIGINT");
+      this.stop(session, "SIGINT");
     }
 
     const writableChars = chars.replaceAll("\u0003", "");
 
-    if (writableChars && session.running) session.process?.write(writableChars);
+    if (writableChars && session.running && !session.failure) {
+      try {
+        session.process?.write(writableChars);
+      } catch (error) {
+        this.fail(session, error);
+      }
+    }
 
-    if ((interactionRequested || !session.buffer.hasOutput()) && session.running) {
+    if ((session.failure || interactionRequested || !session.buffer.hasOutput()) && session.running) {
       const fallback = interactionRequested ? DEFAULT_INTERACTIVE_YIELD_MS : DEFAULT_POLL_YIELD_MS;
       const yieldTimeMs = boundedInteger(input.yieldTimeMs, fallback, MAX_PROCESS_YIELD_MS);
       await this.waitForExit(session, yieldTimeMs);
@@ -372,6 +440,7 @@ export class ProcessSessionManager {
     const snapshot = this.consume(session, input.maxOutputTokens);
 
     if (!session.running) this.removeSession(session.id);
+    this.throwIfFailed(session, snapshot.output);
 
     return snapshot;
   }
@@ -379,20 +448,103 @@ export class ProcessSessionManager {
   terminate(workspaceId: string, sessionId: number): void {
     const session = this.getOwnedSession(workspaceId, sessionId);
 
-    if (session.running) session.process?.kill("SIGTERM");
+    if (session.running) this.stop(session, "SIGTERM");
   }
 
-  shutdown(): void {
-    for (const session of this.sessions.values()) {
-      if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
+  /** Stops every session and waits for its owned process group to be gone. */
+  async shutdown(): Promise<void> {
+    const sessions = [...this.sessions.values()];
 
-      if (session.running) session.process?.kill("SIGTERM");
+    for (const session of sessions) {
+      if (session.running) this.stop(session, "SIGTERM");
     }
+
+    await Promise.all(sessions.map(async (session) => {
+      await session.terminationPromise;
+      await session.exitPromise;
+
+      if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
+    }));
 
     this.sessions.clear();
   }
 
+  private stop(session: ProcessSession, signal: NodeJS.Signals): void {
+    session.process?.kill(signal);
+    // Escalate even if the shell exits: descendants can ignore the signal
+    // and keep our pipes open. Shutdown awaits this cleanup too.
+    session.terminationPromise ??= new Promise((resolve) => {
+      setTimeout(() => {
+        session.process?.kill("SIGKILL");
+        session.process?.closeStdio?.();
+        resolve();
+      }, STOP_ESCALATION_MS);
+    });
+  }
+
+  private reapStaleLogs(): void {
+    if (!this.logDir) return;
+    let entries;
+
+    try {
+      entries = readdirSync(this.logDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+
+    const cutoff = Date.now() - this.logRetentionMs;
+
+    for (const entry of entries) {
+      if (!entry.isFile()) continue;
+      const path = join(this.logDir, entry.name);
+
+      try {
+        if (statSync(path).mtimeMs < cutoff) unlinkSync(path);
+      } catch {
+        // Another process may have reaped it first.
+      }
+    }
+  }
+
+  // Best effort: a disk or stream failure disables logging for this session
+  // and never fails the command it observes.
+  private openSessionLog(session: ProcessSession): string | undefined {
+    if (!this.logDir) return undefined;
+    const path = join(this.logDir, `session-${session.id}-${session.startedAt}.log`);
+
+    try {
+      if (!this.logDirReady) {
+        mkdirSync(this.logDir, { recursive: true, mode: 0o700 });
+        this.logDirReady = true;
+      }
+
+      const stream = createWriteStream(path, { flags: "a", mode: 0o600 });
+      stream.on("error", () => {
+        session.logStream = undefined;
+      });
+      session.logStream = stream;
+
+      return path;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private discardLog(session: ProcessSession): void {
+    session.logStream?.end();
+    session.logStream = undefined;
+
+    if (!session.logPath) return;
+
+    try {
+      unlinkSync(session.logPath);
+    } catch {
+      // Never created or already removed.
+    }
+  }
+
   private async waitForExit(session: ProcessSession, yieldTimeMs: number): Promise<void> {
+    if (session.failure) return;
     let timer: NodeJS.Timeout | undefined;
 
     try {
@@ -414,44 +566,76 @@ export class ProcessSessionManager {
       resolveExit = resolve;
     });
 
-    return {
+    const session: ProcessSession = {
       id: this.nextSessionId++,
       workspaceId: input.workspaceId,
       startedAt: Date.now(),
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
+      loggedBytes: 0,
       running: true,
+      timedOut: false,
+      terminationComplete: false,
       exitPromise,
       resolveExit,
     };
+
+    session.logPath = this.openSessionLog(session);
+
+    return session;
   }
 
   private startPipe(session: ProcessSession, input: StartCommandInput): void {
     const shell = resolveShellCommand(input.command);
     const detached = process.platform !== "win32";
-
-    const child = spawn(input.command, {
-      cwd: input.cwd,
-      env: processEnvironment({
-        workspaceId: input.workspaceId,
-        workspaceRoot: input.workspaceRoot,
-      }),
-      stdio: "pipe",
-      windowsHide: true,
-      detached,
-      shell: shell.executable,
+    const shellConfig = input.shellConfig;
+    const commandFromStdin = shellConfig?.commandTransport === "stdin";
+    const env = processEnvironment({
+      workspaceId: input.workspaceId,
+      workspaceRoot: input.workspaceRoot,
     });
+
+    const child = shellConfig
+      ? spawn(shellConfig.shell, [...shellConfig.args, ...(commandFromStdin ? [] : [input.command])], {
+        cwd: input.cwd,
+        env,
+        stdio: "pipe",
+        windowsHide: true,
+        detached,
+      })
+      : spawn(input.command, {
+        cwd: input.cwd,
+        env,
+        stdio: "pipe",
+        windowsHide: true,
+        detached,
+        shell: shell.executable,
+      });
+
+    const closeStdio = () => {
+      child.stdin.destroy();
+      child.stdout.destroy();
+      child.stderr.destroy();
+    };
 
     session.process = {
       write: (data) => child.stdin.write(data),
       kill: (signal = "SIGTERM") => terminateProcessTree(child, signal, detached),
       resize: input.tty ? () => undefined : undefined,
+      closeStdio,
     };
-    child.stdout.on("data", (data: Buffer) => this.append(session, data.toString("utf8")));
-    child.stderr.on("data", (data: Buffer) => this.append(session, data.toString("utf8")));
-    child.on("error", (error) => this.append(session, `${error.message}\n`));
+    // Decoding per stream keeps a multi-byte character split across chunks intact.
+    child.stdout.setEncoding("utf8").on("data", (data: string) => this.append(session, data));
+    child.stderr.setEncoding("utf8").on("data", (data: string) => this.append(session, data));
+    // An EPIPE on stdin or a stream error must fail this session, not the server.
+    child.stdin.on("error", (error) => this.fail(session, error));
+    child.stdout.on("error", (error) => this.fail(session, error));
+    child.stderr.on("error", (error) => this.fail(session, error));
+    child.on("error", (error) => this.fail(session, error));
     child.on("close", (code, signal) => this.finish(session, code ?? undefined, signal ?? undefined));
+
+    if (commandFromStdin) child.stdin.end(input.command);
   }
 
   private async startPty(session: ProcessSession, input: StartCommandInput): Promise<void> {
@@ -479,7 +663,9 @@ export class ProcessSessionManager {
 
     session.process = {
       write: (data) => pty.write(data),
-      kill: (signal) => pty.kill(signal),
+      // The PTY leader starts its own process group; signal the whole group.
+      // SAFETY: IPty exposes pid and kill(signal), the KillableProcess surface used here.
+      kill: (signal = "SIGTERM") => terminateProcessTree(pty as unknown as KillableProcess, signal, true),
       resize: (columns, rows) => pty.resize(columns, rows),
     };
     pty.onData((data) => this.append(session, data));
@@ -490,10 +676,39 @@ export class ProcessSessionManager {
 
   private finish(session: ProcessSession, exitCode?: number, signal?: string): void {
     if (!session.running) return;
+
+    // Do not publish completion while descendants still have the kill grace.
+    if (session.terminationPromise && !session.terminationComplete) {
+      void session.terminationPromise.then(() => {
+        session.terminationComplete = true;
+        this.finish(session, exitCode, signal);
+      });
+
+      return;
+    }
+
     session.running = false;
+
+    if (session.deadlineTimer) clearTimeout(session.deadlineTimer);
+    session.deadlineTimer = undefined;
     session.exitCode = exitCode;
     session.signal = signal;
     session.resolveExit();
+    session.logStream?.end();
+    session.logStream = undefined;
+
+    if (session.logPath) {
+      const logPath = session.logPath;
+
+      setTimeout(() => {
+        try {
+          unlinkSync(logPath);
+        } catch {
+          // Already reaped.
+        }
+      }, this.logRetentionMs).unref();
+    }
+
     session.cleanupTimer = setTimeout(
       () => this.sessions.delete(session.id),
       this.completedSessionTtlMs,
@@ -501,8 +716,39 @@ export class ProcessSessionManager {
     session.cleanupTimer.unref();
   }
 
+  private fail(session: ProcessSession, error: WireInput): void {
+    if (!session.running || session.failure) return;
+    session.failure = error instanceof Error ? error : new Error(String(error));
+    this.append(session, `${session.failure.message}\n`);
+
+    try {
+      session.process?.kill("SIGKILL");
+    } catch {
+      // The process may already be gone.
+    }
+
+    try {
+      session.process?.closeStdio?.();
+    } catch {
+      // Streams may already be destroyed.
+    }
+
+    this.finish(session, undefined, "SIGKILL");
+  }
+
+  private throwIfFailed(session: ProcessSession, output: string): void {
+    if (!session.failure) return;
+
+    throw new Error(`Process I/O failed: ${output || session.failure.message}`);
+  }
+
   private append(session: ProcessSession, output: string): void {
     session.buffer.append(output);
+
+    if (session.logStream) {
+      session.loggedBytes += Buffer.byteLength(output, "utf8");
+      session.logStream.write(output);
+    }
   }
 
   private consume(session: ProcessSession, maxOutputTokens?: number): ProcessSnapshot {
@@ -510,13 +756,23 @@ export class ProcessSessionManager {
     const maxCharacters = Math.max(256, limit * 4);
     const buffered = session.buffer.drain(maxCharacters);
 
+    // The model gets head and tail; this note says where the rest is, so it
+    // can rg/sed -n the log instead of rerunning the command.
+    const logNote = !buffered.truncated
+      ? ""
+      : session.logPath
+        ? `\n... full output (${session.loggedBytes} bytes) logged at ${session.logPath}; use rg or sed -n on that path to inspect the omitted part ...`
+        : "\n... full output was not retained on disk ...";
+
     return {
       sessionId: session.running ? session.id : undefined,
-      output: buffered.output,
+      output: buffered.output + logNote,
       outputTruncated: buffered.truncated,
       running: session.running,
       exitCode: session.exitCode,
       signal: session.signal,
+      timedOut: session.timedOut,
+      ...optionalFields(session.timeoutSeconds === undefined ? undefined : { timeoutSeconds: session.timeoutSeconds }),
       wallTimeMs: Date.now() - session.startedAt,
     };
   }
@@ -537,6 +793,12 @@ export class ProcessSessionManager {
     const session = this.sessions.get(sessionId);
 
     if (session?.cleanupTimer) clearTimeout(session.cleanupTimer);
-    this.sessions.delete(sessionId);
+
+    // Keep the session visible to shutdown until its kill escalation ends.
+    if (session?.terminationPromise) {
+      void session.terminationPromise.then(() => this.sessions.delete(sessionId));
+    } else {
+      this.sessions.delete(sessionId);
+    }
   }
 }

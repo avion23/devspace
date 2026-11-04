@@ -2,6 +2,7 @@ import { optionalFields } from "../json-value.js";
 import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
 import {
+  DEFAULT_MAX_OUTPUT_TOKENS,
   MAX_PROCESS_YIELD_MS,
   type ProcessSnapshot,
 } from "../process-sessions.js";
@@ -35,33 +36,37 @@ export function registerCodexTools(context: ToolRegistrationContext): void {
 
 const CODEX_REGISTRATIONS: readonly CodexRegistration[] = [
   registerApplyPatchTool,
-  registerCodexProcessTools,
+  registerProcessTools,
 ];
 
 function processResult(snapshot: ProcessSnapshot): string {
   const status = snapshot.running
     ? `Process running with session ID ${snapshot.sessionId}.`
-    : snapshot.signal
-      ? `Process exited after signal ${snapshot.signal}.`
-      : `Process exited with code ${snapshot.exitCode ?? "unknown"}.`;
+    : snapshot.timedOut
+      ? `Command timed out after ${snapshot.timeoutSeconds} seconds; its process group was stopped.`
+      : snapshot.signal
+        ? `Process exited after signal ${snapshot.signal}.`
+        : `Process exited with code ${snapshot.exitCode ?? "unknown"}.`;
 
   return snapshot.output
     ? `${snapshot.output.replace(/\n$/, "")}\n${status}`
     : status;
 }
 
-function processOutputSchema(): Parameters<typeof z.object>[0] {
+export function processOutputSchema(): Parameters<typeof z.object>[0] {
   return resultOutputSchema({
     session_id: z.number().optional(),
     running: z.boolean(),
     exit_code: z.number().int().optional(),
     signal: z.string().optional(),
+    timed_out: z.boolean(),
+    timeout_seconds: z.number().optional(),
     wall_time_ms: z.number().nonnegative(),
     output_truncated: z.boolean(),
   });
 }
 
-function processToolResponse(snapshot: ProcessSnapshot) {
+export function processToolResponse(snapshot: ProcessSnapshot) {
   const result = processResult(snapshot);
   const content = [textBlock(result)];
 
@@ -73,6 +78,8 @@ function processToolResponse(snapshot: ProcessSnapshot) {
       running: snapshot.running,
       exit_code: snapshot.exitCode,
       signal: snapshot.signal,
+      timed_out: snapshot.timedOut,
+      timeout_seconds: snapshot.timeoutSeconds,
       wall_time_ms: snapshot.wallTimeMs,
       output_truncated: snapshot.outputTruncated,
     },
@@ -144,7 +151,8 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
   );
 }
 
-function registerCodexProcessTools(context: ToolRegistrationContext): void {
+/** exec_command and write_stdin; every tool surface registers them for long-running work. */
+export function registerProcessTools(context: ToolRegistrationContext): void {
   const { server, config, workspaces, processSessions } = context;
 
   server.registerTool(
@@ -197,7 +205,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .positive()
           .max(100_000)
           .optional()
-          .describe("Approximate output token budget. Defaults to 10000."),
+          .describe(`Approximate output token budget. Defaults to ${DEFAULT_MAX_OUTPUT_TOKENS}; truncated output names the log file that holds all of it.`),
       },
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
@@ -260,14 +268,14 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
     {
       title: "Write to process",
       description:
-        "Poll or write characters to a process returned by exec_command. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C.",
+        "Poll or write characters to a process returned by exec_command or bash. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C; the process group is killed if it outlives a short grace.",
       inputSchema: {
         workspace_id: z
           .string()
           .describe("Workspace identifier used to start the process."),
         session_id: z
           .number()
-          .describe("Process session identifier returned by exec_command."),
+          .describe("Process session identifier returned by exec_command or bash."),
         chars: z
           .string()
           .optional()
@@ -303,7 +311,7 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
           .positive()
           .max(100_000)
           .optional()
-          .describe("Approximate output token budget. Defaults to 10000."),
+          .describe(`Approximate output token budget. Defaults to ${DEFAULT_MAX_OUTPUT_TOKENS}; truncated output names the log file that holds all of it.`),
       },
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
@@ -349,11 +357,13 @@ function registerCodexProcessTools(context: ToolRegistrationContext): void {
 }
 
 export function processLogFields(result: ProcessSnapshot): Partial<ToolLogFields> {
-  const success = result.running || (!result.signal && result.exitCode === 0);
+  const success = result.running || (!result.timedOut && !result.signal && result.exitCode === 0);
 
-  const termination = result.signal
-    ? `Process terminated by signal ${result.signal}.`
-    : `Process exited with code ${result.exitCode ?? "unknown"}.`;
+  const termination = result.timedOut
+    ? `Command timed out after ${result.timeoutSeconds} seconds.`
+    : result.signal
+      ? `Process terminated by signal ${result.signal}.`
+      : `Process exited with code ${result.exitCode ?? "unknown"}.`;
 
   return {
     sessionId: result.sessionId,

@@ -3,7 +3,6 @@ import { constants, createReadStream } from "node:fs";
 import { access, open, stat } from "node:fs/promises";
 import { finished } from "node:stream/promises";
 import {
-  createBashTool,
   createEditTool,
   createReadTool,
   createWriteTool,
@@ -11,7 +10,6 @@ import {
   DEFAULT_MAX_LINES,
   formatSize,
   truncateHead,
-  type BashToolInput,
   type EditToolInput,
   type EditToolDetails,
   type ReadToolInput,
@@ -371,15 +369,5 @@ export async function editFileTool(input: EditToolInput, context: ToolContext): 
   return runTool((params) => tool.execute("edit_file", params), {
     path: input.path,
     edits: input.edits,
-  }, context);
-}
-
-export async function runShellTool(input: BashToolInput, context: ToolContext): Promise<ToolResponse> {
-  const tool = createBashTool(context.cwd);
-  const timeout = input.timeout === undefined ? 30 : Math.min(input.timeout, 300);
-
-  return runTool((params) => tool.execute("run_shell", params), {
-    command: input.command,
-    timeout,
   }, context);
 }

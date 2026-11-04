@@ -1,9 +1,15 @@
 import * as z from "zod/v4";
+import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import {
   editFileTool,
-  runShellTool,
   writeFileTool,
 } from "../pi-tools.js";
+import {
+  processLogFields,
+  processOutputSchema,
+  processToolResponse,
+  registerProcessTools,
+} from "./codex.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
@@ -19,8 +25,14 @@ import {
   logFailedToolResponse,
   logToolCall,
   resultOutputSchema,
+  runLoggedToolOperation,
   textBlock,
 } from "./shared.js";
+
+// Seconds. The deadline is enforced by the process session across polls, so
+// it can exceed any HTTP or host tool-call timeout.
+export const BASH_TOOL_DEFAULT_TIMEOUT_SECONDS = 300;
+export const BASH_TOOL_MAX_TIMEOUT_SECONDS = 900;
 
 const CLAUDE_INSTRUCTIONS = `Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.`;
 
@@ -34,9 +46,10 @@ export function claudeInstructions({
 export function registerClaudeTools(context: ToolRegistrationContext): void {
   registerClaudeMutationTools(context);
   registerShellTool(context);
+  registerProcessTools(context);
 }
 
-const CLAUDE_SHELL_DESCRIPTION = "Run a shell command in a workspace with the user's local permissions.";
+const CLAUDE_SHELL_DESCRIPTION = "Run a bash command in a workspace with the user's local permissions. Returns within 10 seconds with the output and exit status, or running=true and a session_id: poll it with write_stdin (send \\u0003 to cancel) instead of rerunning the command. The timeout is the execution deadline across all polls, not an HTTP wait.";
 
 function registerClaudeMutationTools(context: ToolRegistrationContext): void {
   const { server, config, workspaces } = context;
@@ -180,7 +193,7 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
 }
 
 function registerShellTool(context: ToolRegistrationContext): void {
-  const { server, config, workspaces } = context;
+  const { server, config, workspaces, processSessions } = context;
 
   server.registerTool(
     toolNames.shell,
@@ -201,61 +214,52 @@ function registerShellTool(context: ToolRegistrationContext): void {
         timeout: z
           .number()
           .positive()
-          .max(300)
+          .max(BASH_TOOL_MAX_TIMEOUT_SECONDS)
           .optional()
-          .describe("Timeout in seconds. Defaults to 30, max 300."),
+          .describe(`Execution deadline in seconds, kept across write_stdin polls. Defaults to ${BASH_TOOL_DEFAULT_TIMEOUT_SECONDS}, max ${BASH_TOOL_MAX_TIMEOUT_SECONDS}.`),
       },
-      outputSchema: resultOutputSchema(),
+      outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, working_directory, ...input }) => {
+    async ({ workspace_id, working_directory, command, timeout }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const workingDirectory = working_directory;
-      const workspace = await workspaces.getWorkspace(workspaceId);
 
-      const cwd = await workspaces.resolveWorkingDirectory(
-        workspace,
-        workingDirectory,
+      const snapshot = await runLoggedToolOperation(
+        config,
+        {
+          tool: toolNames.shell,
+          workspaceId,
+          workingDirectory: workingDirectory ?? ".",
+          command,
+          commandLength: command.length,
+        },
+        startedAt,
+        async () => {
+          const workspace = await workspaces.getWorkspace(workspaceId);
+          const cwd = await workspaces.resolveWorkingDirectory(workspace, workingDirectory);
+
+          return processSessions.start({
+            workspaceId,
+            command,
+            cwd,
+            workspaceRoot: workspace.root,
+            timeoutSeconds: timeout ?? BASH_TOOL_DEFAULT_TIMEOUT_SECONDS,
+            // The tool is named bash: run bash, not the user's login $SHELL.
+            shellConfig: getShellConfig(),
+          });
+        },
+        processLogFields,
       );
 
-      const response = await runShellTool(input, {
-        cwd,
-      });
+      const exitedWithFailure = !snapshot.running
+        && (snapshot.timedOut || snapshot.signal !== undefined || snapshot.exitCode !== 0);
 
-      if (response.isError) {
-        logFailedToolResponse(
-          config,
-          {
-            tool: toolNames.shell,
-            workspaceId,
-            workingDirectory: workingDirectory ?? ".",
-            command: input.command,
-            commandLength: input.command.length,
-          },
-          response.content,
-          startedAt,
-        );
-
-        return response;
-      }
-
-      logToolCall(config, {
-        tool: toolNames.shell,
-        workspaceId,
-        workingDirectory: workingDirectory ?? ".",
-        command: input.command,
-        commandLength: input.command.length,
-        success: true,
-        durationMs: Math.round(performance.now() - startedAt),
-      });
-
-      return {
-        ...response,
-        structuredContent: {
-          result: contentText(response.content),
-        },
-      };
+      // Like a blocking bash call, a failed command is a tool error; its output stays in the result.
+      return exitedWithFailure
+        ? { ...processToolResponse(snapshot), isError: true }
+        : processToolResponse(snapshot);
     },
   );
 }
