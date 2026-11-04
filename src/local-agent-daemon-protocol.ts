@@ -85,6 +85,8 @@ interface AgentDaemonRequestBase<
 }
 
 export interface LocalAgentDaemonStatus {
+  /** `<package version>-<fork revision>` of the running daemon. */
+  version?: string;
   state: "ready" | "stopping";
   protocolVersion: number;
   pid: number;
@@ -625,6 +627,7 @@ export function decodeDaemonStatus(value: WireInput): LocalAgentDaemonStatus {
   }
 
   return {
+    ...optionalFields(optionalString(record?.version) ? { version: optionalString(record?.version)! } : undefined),
     state,
     protocolVersion: requiredInteger(record?.protocolVersion, "protocolVersion"),
     pid: requiredInteger(record?.pid, "pid"),

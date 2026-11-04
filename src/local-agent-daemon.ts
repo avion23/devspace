@@ -3,7 +3,10 @@ import type { WireInput, JsonObject } from "./json-value.js";
 import { timingSafeEqual } from "node:crypto";
 import { appendFileSync, chmodSync, readFileSync, rmSync } from "node:fs";
 import { createServer, type Server as NetServer, type Socket } from "node:net";
+import { FORK_REVISION } from "./fork-revision.js";
+import { DEVSPACE_VERSION } from "./version.js";
 import {
+  AgentDaemonBusyError,
   AgentDaemonInternalError,
   AgentDaemonInvalidRequestError,
   AgentDaemonProtocolMismatchError,
@@ -15,7 +18,6 @@ import {
 } from "./local-agent-errors.js";
 import {
   LOCAL_AGENT_DAEMON_PROTOCOL_VERSION,
-  LocalAgentDaemonAlreadyRunningError,
   LocalAgentDaemonLock,
   ensureLocalAgentDaemonStateDir,
   ensureLocalAgentDaemonSecret,
@@ -51,6 +53,9 @@ import { WORKFLOWS_ENV } from "./workflow-flag.js";
 import { WorkflowError, type WorkflowCall, type WorkflowEvent, type WorkflowRun, type WorkflowRunInput } from "./workflow-types.js";
 
 const MAX_REQUEST_BYTES = 512 * 1024;
+
+/** Recorded in daemon_stopping so every stop in agentd.log says why. */
+export type LocalAgentDaemonStopReason = "idle_timeout" | "stop_requested" | "SIGINT" | "SIGTERM";
 const DEFAULT_DAEMON_IDLE_SHUTDOWN_MS = 30_000;
 const DEFAULT_IDLE_CHECK_INTERVAL_MS = 1_000;
 const DEFAULT_REQUEST_READ_TIMEOUT_MS = 5_000;
@@ -198,16 +203,30 @@ export class LocalAgentDaemon {
 
       return this.status();
     } catch (error) {
+      // Tear down everything this attempt created while it still owns the
+      // lock; releasing first would let a new daemon publish files we delete.
+      this.accepting = false;
+
+      if (this.idleTimer) clearInterval(this.idleTimer);
+
+      for (const socket of this.sockets) socket.destroy();
+      this.sockets.clear();
+      await closeServer(this.server).catch(() => undefined);
       this.server = undefined;
+      this.startedAt = undefined;
       this.authToken = undefined;
 
       if (lockAcquired) {
-        this.lock.release();
-        this.ownsLock = false;
-        removeLocalAgentDaemonFiles(this.paths);
+        try {
+          removeLocalAgentDaemonFiles(this.paths);
+        } catch {
+          // A cleanup failure must not replace the startup failure.
+        } finally {
+          this.ownsLock = false;
+          this.lock.release();
+        }
       }
 
-      if (error instanceof LocalAgentDaemonAlreadyRunningError) throw error;
       throw error;
     }
   }
@@ -216,6 +235,7 @@ export class LocalAgentDaemon {
     if (!this.startedAt) throw new Error("Local agent daemon is not started.");
 
     return {
+      version: `${DEVSPACE_VERSION}-${FORK_REVISION}`,
       state: this.stopping ? "stopping" : "ready",
       protocolVersion: LOCAL_AGENT_DAEMON_PROTOCOL_VERSION,
       pid: process.pid,
@@ -230,7 +250,7 @@ export class LocalAgentDaemon {
     };
   }
 
-  async close(): Promise<void> {
+  async close(reason: LocalAgentDaemonStopReason = "stop_requested"): Promise<void> {
     if (this.closePromise) return this.closePromise;
 
     if (!this.ownsLock && !this.server) return;
@@ -240,6 +260,7 @@ export class LocalAgentDaemon {
     if (this.idleTimer) clearInterval(this.idleTimer);
     this.closePromise = (async () => {
       writeLocalAgentDaemonLog(this.paths, "info", "daemon_stopping", {
+        reason,
         activeTurns: this.manager.activeTurnCount,
         runtimeCount: this.manager.runtimeCount,
       });
@@ -458,11 +479,12 @@ export class LocalAgentDaemon {
 
           if (this.activeTurnRequests > 0 || this.manager.activeTurnCount > 0 || (this.workflows?.activeRunCount ?? 0) > 0) {
             this.accepting = true;
-            throw new AgentDaemonUnavailableError({
-              code: "DAEMON_UNAVAILABLE",
+            throw new AgentDaemonBusyError({
+              code: "DAEMON_BUSY",
               operation: "daemon.stop",
               retryable: true,
-              message: "Local agent daemon became busy before it could be replaced.",
+              activeTurns: this.manager.activeTurnCount,
+              message: "Local agent daemon has active turns or workflows; retry after they finish, or stop it with --force.",
             });
           }
         }
@@ -537,7 +559,7 @@ export class LocalAgentDaemon {
     const now = this.now();
     this.idleSince ??= now;
 
-    if (now - this.idleSince >= this.idleShutdownMs) await this.close();
+    if (now - this.idleSince >= this.idleShutdownMs) await this.close("idle_timeout");
   }
 }
 

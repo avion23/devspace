@@ -285,8 +285,9 @@ export class LocalAgentClient {
     return decodeRequestResult(result, "daemon.status", decodeDaemonStatus);
   }
 
-  async stop(): Promise<BetterResult<LocalAgentDaemonStatus, AgentDaemonError>> {
-    const result = await this.requestExisting("daemon.stop", {});
+  /** Refuses with DAEMON_BUSY while turns or workflows run, unless `force`. */
+  async stop(force = false): Promise<BetterResult<LocalAgentDaemonStatus, AgentDaemonError>> {
+    const result = await this.requestExisting("daemon.stop", force ? {} : { ifIdle: true });
 
     return decodeRequestResult(result, "daemon.stop", decodeDaemonStatus);
   }

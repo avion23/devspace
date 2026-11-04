@@ -1,4 +1,5 @@
-import type { WireInput } from "./json-value.js";
+import { isObjectValue, type WireInput } from "./json-value.js";
+import { openSqlite, type SqliteDatabase } from "./db/sqlite.js";
 import { createHash, randomBytes } from "node:crypto";
 import {
   chmodSync,
@@ -7,7 +8,6 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
-  renameSync,
   rmSync,
   writeSync,
 } from "node:fs";
@@ -65,13 +65,37 @@ export class LocalAgentDaemonAlreadyRunningError extends Error {
 }
 
 export class LocalAgentDaemonLock {
-  private acquired = false;
+  private ownership?: SqliteDatabase;
 
   constructor(readonly paths: LocalAgentDaemonPaths) {}
 
+  /**
+   * Ownership is an exclusive transaction on a database at a stable path:
+   * SQLite's OS lock serializes contenders and is released by the kernel if
+   * the owner crashes, so recovery never depends on PID liveness checks.
+   * The PID files stay as diagnostics and for older clients.
+   */
   acquire(): void {
+    if (this.ownership) throw new LocalAgentDaemonAlreadyRunningError(process.pid);
     ensureLocalAgentDaemonStateDir(this.paths.stateDir);
+    const ownershipPath = `${this.paths.lockPath}.sqlite`;
+    const ownership = openSqlite(ownershipPath, { timeout: 0 });
 
+    try {
+      chmodSync(ownershipPath, 0o600);
+      ownership.exec("begin exclusive");
+      this.publish();
+      this.ownership = ownership;
+    } catch (error) {
+      if (isSqliteBusy(error)) throw new LocalAgentDaemonAlreadyRunningError(readDaemonPid(this.paths.lockPath));
+
+      throw error;
+    } finally {
+      if (this.ownership !== ownership) ownership.close();
+    }
+  }
+
+  private publish(): void {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const temporaryPath = `${this.paths.lockPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
       let published = false;
@@ -85,7 +109,6 @@ export class LocalAgentDaemonLock {
         rmSync(temporaryPath, { force: true });
         chmodSync(this.paths.lockPath, 0o600);
         writeFileSecure(this.paths.pidPath, `${process.pid}\n`);
-        this.acquired = true;
 
         return;
       } catch (error) {
@@ -108,7 +131,9 @@ export class LocalAgentDaemonLock {
           throw new LocalAgentDaemonAlreadyRunningError();
         }
 
-        if (!removeStaleLock(this.paths.lockPath)) continue;
+        // The exclusive transaction is held, so no contender can replace the
+        // dead owner's record between the read above and this removal.
+        rmSync(this.paths.lockPath, { force: true });
       }
     }
 
@@ -116,18 +141,31 @@ export class LocalAgentDaemonLock {
   }
 
   release(): void {
-    if (!this.acquired) return;
-    this.acquired = false;
+    const ownership = this.ownership;
 
-    if (readDaemonPid(this.paths.pidPath) === process.pid) {
-      rmSync(this.paths.pidPath, { force: true });
-    }
+    if (!ownership) return;
+    this.ownership = undefined;
 
-    if (readDaemonPid(this.paths.lockPath) === process.pid) {
-      rmSync(this.paths.lockPath, { force: true });
+    try {
+      if (readDaemonPid(this.paths.pidPath) === process.pid) {
+        rmSync(this.paths.pidPath, { force: true });
+      }
+
+      if (readDaemonPid(this.paths.lockPath) === process.pid) {
+        rmSync(this.paths.lockPath, { force: true });
+      }
+    } finally {
+      ownership.close();
     }
   }
 }
+
+function isSqliteBusy(error: WireInput): boolean {
+  // SAFETY: node:sqlite errors carry SQLite's numeric result code as errcode.
+  return isObjectValue(error) && (error as { errcode?: unknown }).errcode === SQLITE_BUSY;
+}
+
+const SQLITE_BUSY = 5;
 
 export function ensureLocalAgentDaemonSecret(paths: LocalAgentDaemonPaths): string {
   ensureLocalAgentDaemonStateDir(paths.stateDir);
@@ -217,24 +255,6 @@ function writeFileSecure(path: string, content: string): void {
 function isFileExistsError(error: WireInput): boolean {
   // SAFETY: The surrounding checks or construction already match this type.
   return (error as NodeJS.ErrnoException).code === "EEXIST";
-}
-
-function removeStaleLock(path: string): boolean {
-  const stalePath = `${path}.stale-${process.pid}-${randomBytes(8).toString("hex")}`;
-
-  try {
-    // Rename moves the exact lock we inspected out of the ownership path. If
-    // another contender publishes a new lock after this point, it is never
-    // removed with the stale one.
-    renameSync(path, stalePath);
-    rmSync(stalePath, { force: true });
-
-    return true;
-  } catch (error) {
-    // SAFETY: The surrounding checks or construction already match this type.
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    throw error;
-  }
 }
 
 function isDaemonSecret(secret: string): boolean {

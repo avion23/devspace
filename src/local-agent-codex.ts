@@ -504,17 +504,24 @@ export class CodexAppServerRuntime implements LocalAgentRuntime {
   async close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     this.closePromise = (async () => {
-      this.alive = false;
-      this.rpc.fail(new Error("codex app-server closed."));
+      try {
+        this.alive = false;
+        this.rpc.fail(new Error("codex app-server closed."));
 
-      if (!this.child.stdin.destroyed) this.child.stdin.end();
+        if (!this.child.stdin.destroyed) this.child.stdin.end();
 
-      if (this.child.exitCode === null) {
-        terminateProcessTree(this.child, "SIGTERM", process.platform !== "win32");
+        if (this.child.exitCode === null && this.child.signalCode === null) {
+          terminateProcessTree(this.child, "SIGTERM", process.platform !== "win32");
 
-        if (!await waitForProcessExit(this.child, 1_000)) {
-          terminateProcessTree(this.child, "SIGKILL", process.platform !== "win32");
+          if (!await waitForProcessExit(this.child, 1_000)) {
+            terminateProcessTree(this.child, "SIGKILL", process.platform !== "win32");
+          }
         }
+      } finally {
+        // Descendants may keep our pipes open after the leader exits.
+        this.child.stdin.destroy();
+        this.child.stdout.destroy();
+        this.child.stderr.destroy();
       }
     })();
 
@@ -723,6 +730,10 @@ class CodexAppServerRpc {
       resolveTurn = resolve;
       rejectTurn = reject;
     });
+
+    // fail() can reject completion while turn/start is still pending. Observe
+    // it now; awaiting the original promise below still surfaces the error.
+    void completion.catch(() => undefined);
 
     const turn: CodexTurnAccumulator = {
       threadId,

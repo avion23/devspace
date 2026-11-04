@@ -5,7 +5,7 @@ import { createLocalAgentDrivers } from "./local-agent-adapters.js";
 import { getLinuxSandboxProbeState } from "./local-agent-codex.js";
 import { localAgentProviderAvailability } from "./local-agent-availability.js";
 import { loadLocalAgentProfiles } from "./local-agent-profiles.js";
-import { LocalAgentDaemon, writeLocalAgentDaemonLog } from "./local-agent-daemon.js";
+import { LocalAgentDaemon, writeLocalAgentDaemonLog, type LocalAgentDaemonStopReason } from "./local-agent-daemon.js";
 import {
   LocalAgentDaemonAlreadyRunningError,
   localAgentDaemonPaths,
@@ -42,9 +42,8 @@ const manager = new LocalAgentManager({
   logger: log,
   subagents: config.subagents,
   providerAvailability: (providerInstanceId) => localAgentProviderAvailability(providerInstanceId, process.env, config.subagents),
-  authorizeManagedWorkspace: workflowsEnabled()
-    ? (workspaceRoot, workspaceId) => isManagedWorkflowWorkspace(config, workspaceRoot, workspaceId)
-    : undefined,
+  // Managed worktree workspaces are admitted by their durable session record.
+  authorizeManagedWorkspace: (workspaceRoot, workspaceId) => isManagedWorkflowWorkspace(config, workspaceRoot, workspaceId),
 });
 
 // Hidden in v1.1: without the flag the daemon has no workflow manager and rejects workflow requests.
@@ -78,7 +77,7 @@ const daemon = new LocalAgentDaemon({
 
 let shuttingDown = false;
 
-const shutdown = () => {
+const shutdown = (reason: LocalAgentDaemonStopReason) => {
   if (shuttingDown) return;
   shuttingDown = true;
 
@@ -94,12 +93,28 @@ const shutdown = () => {
   }, parseShutdownTimeoutMs(process.env.DEVSPACE_AGENTD_SHUTDOWN_TIMEOUT_MS));
 
   forceTimer.unref();
-  void daemon.close().finally(() => process.exit(0));
+  void daemon.close(reason).finally(() => process.exit(0));
 };
 
-process.once("SIGINT", shutdown);
+process.once("SIGINT", () => shutdown("SIGINT"));
 
-process.once("SIGTERM", shutdown);
+process.once("SIGTERM", () => shutdown("SIGTERM"));
+
+// The daemon runs detached with stdio ignored, so a fatal error Node prints to
+// stderr is lost. Record it before exiting; active runs stay durable and are
+// reconciled by the next daemon start.
+const exitOnFatal = (event: "uncaught_exception" | "unhandled_rejection") => (error: unknown) => {
+  log("error", `daemon_${event}`, {
+    error: error instanceof Error ? (error.stack ?? error.message) : String(error),
+    activeTurns: manager.activeTurnCount,
+    runtimeCount: manager.runtimeCount,
+  });
+  process.exit(1);
+};
+
+process.once("uncaughtException", exitOnFatal("uncaught_exception"));
+
+process.once("unhandledRejection", exitOnFatal("unhandled_rejection"));
 
 try {
   await daemon.start();

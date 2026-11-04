@@ -708,7 +708,7 @@ function printHelp(): void {
       "  devspace agents stop <id> [--json]",
       "  devspace agents events <id> [--turn <turn-id>] [--follow] [--json]",
       "  devspace agents skill [--install <claude-code|codex|cursor|opencode|agents> [--project]]",
-      "  devspace agents daemon <status|stop|logs>",
+      "  devspace agents daemon <status|stop [--force]|logs>",
       ...(workflowsEnabled() ? ["  devspace workflow <run|status|wait|calls|call|events|cancel|ls> [--json]"] : []),
       "  devspace -v, --version   Print the installed version",
       "",
@@ -812,12 +812,14 @@ async function runAgentsCommand(args: string[]): Promise<void> {
   }
 }
 
+// A managed worktree workspace lives under worktreeRoot, which need not be
+// inside an allowed root; its durable session record vouches for it.
 function resolveAgentCliWorkspaceContext(config: AgentConfig) {
   return resolveCliWorkspaceContext(
     config.allowedRoots,
     process.env,
     process.cwd(),
-    workflowsEnabled() ? (root, id) => isManagedWorkflowWorkspace(config, root, id) : undefined,
+    (root, id) => isManagedWorkflowWorkspace(config, root, id),
   );
 }
 
@@ -1186,9 +1188,11 @@ function runAgentsSkill(args: string[]): void {
 }
 
 async function runAgentsDaemon(args: string[], json: boolean): Promise<void> {
-  const [subcommand, ...extra] = args;
+  const [subcommand, ...rest] = args;
+  const force = subcommand === "stop" && rest.includes("--force");
+  const extra = rest.filter((argument) => !(force && argument === "--force"));
 
-  if (extra.length > 0) throw new Error("Usage: devspace agents daemon <status|stop|logs> [--json]");
+  if (extra.length > 0) throw new Error("Usage: devspace agents daemon <status|stop [--force]|logs> [--json]");
   const config = loadAgentConfig();
   const client = createLocalAgentClient(config);
 
@@ -1203,7 +1207,7 @@ async function runAgentsDaemon(args: string[], json: boolean): Promise<void> {
     }
 
     case "stop": {
-      const status = presentAgentResult(await client.stop(), json);
+      const status = presentAgentResult(await client.stop(force), json);
 
       if (!status) return;
 
@@ -1225,7 +1229,7 @@ async function runAgentsDaemon(args: string[], json: boolean): Promise<void> {
     }
 
     default:
-      throw new Error("Usage: devspace agents daemon <status|stop|logs>");
+      throw new Error("Usage: devspace agents daemon <status|stop [--force]|logs>");
   }
 }
 
@@ -1322,7 +1326,7 @@ function printAgentsHelp(): void {
       "  devspace agents targets [--json]",
       "  devspace agents models [provider] [--json]",
       "  devspace agents skill [--install <claude-code|codex|cursor|opencode|agents> [--project]]",
-      "  devspace agents daemon <status|stop|logs> [--json]",
+      "  devspace agents daemon <status|stop [--force]|logs> [--json]",
       "",
       "Options for run and continue:",
       "  --model <model>  --effort <level>",
