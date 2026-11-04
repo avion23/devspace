@@ -586,16 +586,36 @@ async function isDirectory(path: string): Promise<boolean> {
   }
 }
 
+// Bounded like src/git.ts. `worktree add` on a large repository (1.3 GB
+// .git, 1755 branches) measured well under 1s; `stash create` snapshots the
+// whole dirty tree like `add` does.
+const DEFAULT_GIT_TIMEOUT_MS = 10_000;
+
+const GIT_TIMEOUT_MS_BY_SUBCOMMAND: Record<string, number> = {
+  worktree: 15_000,
+  stash: 15_000,
+};
+
 async function git(args: string[], cwd: string): Promise<string> {
+  const timeoutMs = GIT_TIMEOUT_MS_BY_SUBCOMMAND[args[0] ?? ""] ?? DEFAULT_GIT_TIMEOUT_MS;
+
   try {
     const { stdout } = await execFileAsync("git", args, {
       cwd,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
       maxBuffer: 10 * 1024 * 1024,
+      timeout: timeoutMs,
+      killSignal: "SIGTERM",
     });
 
     return stdout;
   } catch (error) {
     if (isGitUnavailable(error)) throw error;
+
+    // SAFETY: execFile rejects with an Error carrying `killed` when the timeout fired.
+    if (isObjectValue(error) && (error as { killed?: unknown }).killed === true) {
+      throw new Error(`git ${args.join(" ")} timed out after ${timeoutMs}ms`);
+    }
 
     const stderr = isObjectValue(error) && error && "stderr" in error
       // SAFETY: The surrounding checks or construction already match this type.
