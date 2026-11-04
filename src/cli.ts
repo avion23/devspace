@@ -497,6 +497,7 @@ async function serve(): Promise<void> {
   await runStartupWorktreeCleanup(config);
   const { configureHttpServer, createServer } = await import("./server.js");
   const { workspaceWebUrl } = await import("./workspace-web.js");
+  const { BASH_TOOL_DEFAULT_TIMEOUT_SECONDS, BASH_TOOL_MAX_TIMEOUT_SECONDS } = await import("./tool-surfaces/claude.js");
   const { app, close, localAgentProviders } = createServer(config);
 
   const httpServer = app.listen(config.port, config.host, (error?: Error) => {
@@ -522,6 +523,7 @@ async function serve(): Promise<void> {
     console.log(`workspace pages: ${workspaceWebUrl(config)} (sign in with the owner password)`);
     console.log(`logging: ${config.logging.level} ${config.logging.format}`);
     console.log(`subagent providers: ${formatLocalAgentProviderStatusSummary(localAgentProviders)}`);
+    console.log(`bash timeout: default ${BASH_TOOL_DEFAULT_TIMEOUT_SECONDS}s, max ${BASH_TOOL_MAX_TIMEOUT_SECONDS}s`);
   });
 
   configureHttpServer(httpServer);
