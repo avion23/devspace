@@ -11,7 +11,6 @@
   "engines": {
     "node": ">=22.19 <27"
   },
-  "packageManager": "pnpm@11.25.0",
   "bin": {
     "devspace": "bin/devspace.js",
     "devspace-agentd": "bin/devspace-agentd.js"
@@ -23,20 +22,20 @@
     "schema",
     "scripts",
     "skills",
-    "README.md"
+    "README.md",
+    "package-lock.json"
   ],
   "publishConfig": {
     "access": "public"
   },
   "scripts": {
     "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
-    "build": "pnpm clean && pnpm build:app && pnpm build:web && tsc -p tsconfig.build.json",
+    "build": "npm run clean && npm run build:app && npm run build:web && tsc -p tsconfig.build.json",
     "build:app": "vite build",
     "build:web": "vite build -c vite.web.config.ts",
     "dev": "tsx scripts/dev.ts",
     "dev:seed": "tsx scripts/dev-state.ts seed",
     "dev:reset": "tsx scripts/dev-state.ts reset",
-    "prepack": "pnpm build",
     "schema:config": "tsx scripts/generate-config-schema.ts",
     "start": "node --import ./bin/silence-sqlite-warning.js dist/cli.js serve",
     "test": "tsx --import ./bin/silence-sqlite-warning.js --test --test-concurrency=1 \"src/**/*.test.ts\"",
@@ -44,7 +43,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p scripts/qa/tsconfig.json && tsc -p test/agents-replay/tsconfig.json",
     "lint": "oxlint",
     "qa": "tsx scripts/qa/run.ts",
-    "qa:agents": "tsx test/agents-replay/conformance.ts"
+    "qa:agents": "tsx test/agents-replay/conformance.ts",
+    "prepare": "npm run build"
   },
   "keywords": [],
   "author": "",
@@ -95,7 +95,8 @@
   "overrides": {
     "protobufjs": "7.6.4",
     "ws": "8.21.0",
-    "undici": "8.5.0"
+    "undici": "8.5.0",
+    "effect": "4.0.0-rc.112"
   },
   "optionalDependencies": {
     "@lydell/node-pty": "1.2.0-beta.18"
