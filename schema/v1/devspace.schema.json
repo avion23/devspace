@@ -263,6 +263,14 @@
                   }
                 },
                 "additionalProperties": false
+              },
+              "sandboxMode": {
+                "description": "Codex only. \"full-access\" runs every turn without an OS sandbox; \"auto\" (default) picks the sandbox from the write mode.",
+                "type": "string",
+                "enum": [
+                  "auto",
+                  "full-access"
+                ]
               }
             },
             "required": [
@@ -271,6 +279,14 @@
             ],
             "additionalProperties": false
           }
+        },
+        "sandboxFallback": {
+          "description": "When Linux user namespaces are denied: \"fail\" (default) refuses sandboxed Codex turns; \"worktree-embedded\" runs write turns from a managed worktree without an OS sandbox.",
+          "type": "string",
+          "enum": [
+            "fail",
+            "worktree-embedded"
+          ]
         }
       },
       "required": [

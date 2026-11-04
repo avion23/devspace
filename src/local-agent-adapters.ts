@@ -18,7 +18,7 @@ import {
   claudeCommandEnvironment,
   type ClaudeQueryFactory,
 } from "./local-agent-claude.js";
-import { CodexLocalAgentDriver } from "./local-agent-codex.js";
+import { CodexLocalAgentDriver, resolveCodexCommand, type SandboxProbe } from "./local-agent-codex.js";
 import {
   OpencodeLocalAgentDriver,
   extractOpenCodeFinalResponse,
@@ -41,6 +41,9 @@ export interface LocalAgentDriverOptions {
   claudeQueryFactory?: ClaudeQueryFactory;
   opencodeFactory?: OpencodeFactory;
   piRpcFactory?: PiRpcFactory;
+  /** Root the Codex worktree-embedded sandbox fallback confines a turn's working directory to. */
+  worktreeRoot?: string;
+  codexSandboxProbe?: SandboxProbe;
 }
 
 export function createLocalAgentDrivers(
@@ -63,7 +66,12 @@ export function createLocalAgentProviderRegistry(
   options: LocalAgentDriverOptions = {},
 ): LocalAgentProviderRegistry {
   return new LocalAgentProviderRegistry()
-    .register("codex", ({ env }) => new CodexLocalAgentDriver(env))
+    .register("codex", ({ instance, env }) => new CodexLocalAgentDriver(env, resolveCodexCommand, {
+      mode: instance.sandboxMode,
+      fallback: options.subagents?.sandboxFallback,
+      worktreeRoot: options.worktreeRoot,
+      probe: options.codexSandboxProbe,
+    }))
     .register("claude", ({ env, envOverrides }) => new ClaudeLocalAgentDriver(options.claudeQueryFactory, env, envOverrides))
     .register("opencode", ({ env }) => new OpencodeLocalAgentDriver({ factory: options.opencodeFactory, env }))
     .register("pi", ({ env }) => new PiLocalAgentDriver(options.piRpcFactory, env))

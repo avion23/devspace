@@ -146,6 +146,7 @@ export class LocalAgentRuntimePool {
         await inputCallbacks?.onSessionId?.(providerSessionId);
       },
       ...optionalFields(inputCallbacks?.onEvent ? { onEvent: inputCallbacks.onEvent } : undefined),
+      ...optionalFields(inputCallbacks?.onSandboxFallback ? { onSandboxFallback: inputCallbacks.onSandboxFallback } : undefined),
     };
 
     const startedAt = this.now();

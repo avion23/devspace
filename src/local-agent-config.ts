@@ -37,12 +37,22 @@ const acpConfigSchema = z.object({
 
 const inputDriverKinds = [...LOCAL_AGENT_DRIVER_KINDS, ...LEGACY_ACP_DRIVER_KINDS] as const;
 
+export const SUBAGENT_SANDBOX_MODES = ["auto", "full-access"] as const;
+
+export type SubagentSandboxMode = typeof SUBAGENT_SANDBOX_MODES[number];
+
+export const SUBAGENT_SANDBOX_FALLBACKS = ["fail", "worktree-embedded"] as const;
+
+export type SubagentSandboxFallback = typeof SUBAGENT_SANDBOX_FALLBACKS[number];
+
 const providerSchema = z.object({
   id: z.string().trim().min(1),
   driver: z.enum(inputDriverKinds).optional(),
   ...providerFields,
   command: commandSchema,
   config: acpConfigSchema.optional(),
+  sandboxMode: z.enum(SUBAGENT_SANDBOX_MODES).optional()
+    .describe("Codex only. \"full-access\" runs every turn without an OS sandbox; \"auto\" (default) picks the sandbox from the write mode."),
 }).strict().superRefine((provider, context) => {
   const driver = provider.driver
     ? (isLegacyAcpDriverKind(provider.driver) ? "acp" : provider.driver)
@@ -56,6 +66,14 @@ const providerSchema = z.object({
     });
 
     return;
+  }
+
+  if (driver !== "codex" && provider.sandboxMode !== undefined) {
+    context.addIssue({
+      code: "custom",
+      path: ["sandboxMode"],
+      message: `${driver} does not support sandboxMode; it applies to codex providers only.`,
+    });
   }
 
   if (driver !== "acp" && provider.config !== undefined) {
@@ -91,6 +109,8 @@ export const subagentsConfigSchema = z.object({
   enabled: z.boolean(),
   instructions: z.enum(["on-demand", "preload"]).default("on-demand"),
   providers: z.array(providerSchema),
+  sandboxFallback: z.enum(SUBAGENT_SANDBOX_FALLBACKS).optional()
+    .describe("When Linux user namespaces are denied: \"fail\" (default) refuses sandboxed Codex turns; \"worktree-embedded\" runs write turns from a managed worktree without an OS sandbox."),
 }).strict().superRefine((value, context) => {
   const seen = new Set<LocalAgentProviderInstanceId>();
 
@@ -244,9 +264,14 @@ export function localAgentProviderConfigRevision(config: SubagentsConfig): strin
             ),
           } : undefined),
       ...optionalFields(provider.config ? { config: provider.config } : undefined),
+      ...optionalFields(provider.sandboxMode ? { sandboxMode: provider.sandboxMode } : undefined),
     }));
 
   return createHash("sha256")
-    .update(JSON.stringify({ enabled: config.enabled, providers }))
+    .update(JSON.stringify({
+      enabled: config.enabled,
+      providers,
+      ...optionalFields(config.sandboxFallback ? { sandboxFallback: config.sandboxFallback } : undefined),
+    }))
     .digest("hex");
 }

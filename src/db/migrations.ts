@@ -112,7 +112,37 @@ const migrations: Migration[] = [
     name: "workspace-activity",
     up: migrateWorkspaceActivity,
   },
+  // Fork migrations live at 1000+ so upstream's own numbering can grow
+  // without colliding with them.
+  {
+    version: 1007,
+    name: "local-agent-sandbox-metadata",
+    up: (sqlite) => addColumnIfMissing(sqlite, "local_agent_sessions", "metadata_json", "text"),
+  },
+  {
+    version: 1008,
+    name: "local-agent-sandbox-exposure",
+    up: (sqlite) => {
+      addColumnIfMissing(sqlite, "local_agent_sessions", "previously_unsandboxed", "text");
+      addColumnIfMissing(sqlite, "local_agent_sessions", "last_unsandboxed_at", "text");
+    },
+  },
 ];
+
+/**
+ * Fork releases up to r22 (on upstream 1.0.8) recorded the two sandbox
+ * migrations as versions 7 and 8, which upstream later assigned to its own
+ * migrations. Move exactly those records to the fork's 1007/1008 so the
+ * history check accepts the database and upstream 7 and later still run.
+ * Their columns are already present; the moved migrations do not rerun.
+ */
+function renumberLegacyForkMigrations(sqlite: SqliteDatabase): void {
+  for (const [legacy, name] of [[7, "local-agent-sandbox-metadata"], [8, "local-agent-sandbox-exposure"]] as const) {
+    sqlite
+      .prepare("update devspace_schema_migrations set version = ? where version = ? and name = ?")
+      .run(legacy + 1000, legacy, name);
+  }
+}
 
 export function migrateDatabase(sqlite: SqliteDatabase): void {
   transaction(sqlite, () => {
@@ -123,6 +153,8 @@ export function migrateDatabase(sqlite: SqliteDatabase): void {
         applied_at text not null
       );
     `);
+
+    renumberLegacyForkMigrations(sqlite);
 
     // SAFETY: The surrounding checks or construction already match this type.
     const appliedRows = sqlite

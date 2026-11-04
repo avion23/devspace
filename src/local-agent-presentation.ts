@@ -1,7 +1,12 @@
 import { optionalFields } from "./json-value.js";
 import type { LocalAgentCatalog } from "./local-agent-catalog.js";
 import type { LocalAgentTurnEvent } from "./local-agent-events.js";
-import type { LocalAgentRecord, LocalAgentStatus } from "./local-agent-store.js";
+import {
+  sandboxExposure,
+  type LocalAgentRecord,
+  type LocalAgentSandboxExposure,
+  type LocalAgentStatus,
+} from "./local-agent-store.js";
 import type { LocalAgentModel } from "./local-agent-runtime.js";
 
 export type AgentCommandStatus = "running" | "completed" | "failed" | "stopped";
@@ -58,7 +63,7 @@ export interface AgentCommandErrorOutput {
   agentId?: string;
 }
 
-export type AgentObservationOutput = { turnId?: string; worktree?: string; branch?: string } & (
+export type AgentObservationOutput = { turnId?: string; worktree?: string; branch?: string } & LocalAgentSandboxExposure & (
   | { id: string; status: "running"; wait?: "timeout" }
   | { id: string; status: "completed"; response?: string }
   | { id: string; status: "failed"; error: AgentFailureOutput }
@@ -126,7 +131,7 @@ export function presentAgentSummary(record: LocalAgentRecord): AgentSummaryOutpu
 }
 
 export function presentAgentObservation(record: LocalAgentRecord): AgentObservationOutput {
-  const receipt = presentAgentReceipt(record);
+  const receipt = { ...presentAgentReceipt(record), ...sandboxExposure(record) };
 
   switch (receipt.status) {
     case "completed":
@@ -203,22 +208,34 @@ export function formatAgentSummary(summary: AgentSummaryOutput): string {
 }
 
 export function formatAgentObservation(observation: AgentObservationOutput): string {
+  const exposure = {
+    sandbox: observation.sandbox,
+    "previously-unsandboxed": observation.previouslyUnsandboxed ? "true" : undefined,
+    "last-unsandboxed-at": observation.lastUnsandboxedAt,
+  };
+
+  const warnings = (observation.warnings ?? []).map((warning) => `<warning>${escapeXmlText(warning)}</warning>`).join("");
+
   if (observation.status === "running" && observation.wait) {
-    return `<agent${agentAttributes(observation, { wait: observation.wait })}/>`;
+    return warnings
+      ? `<agent${agentAttributes(observation, { wait: observation.wait, ...exposure })}>${warnings}</agent>`
+      : `<agent${agentAttributes(observation, { wait: observation.wait, ...exposure })}/>`;
   }
 
   if (observation.status === "completed" && observation.response !== undefined) {
-    return `<agent${agentAttributes(observation)}>${escapeXmlText(observation.response)}</agent>`;
+    return `<agent${agentAttributes(observation, exposure)}>${escapeXmlText(observation.response)}${warnings}</agent>`;
   }
 
   if ((observation.status === "failed" || observation.status === "stopped") && observation.error) {
     const { code, retryable, message, detail } = observation.error;
     const cause = detail ? `<cause>${escapeXmlText(detail)}</cause>` : "";
 
-    return `<agent${agentAttributes(observation, { code, retryable: String(retryable) })}>${escapeXmlText(message)}${cause}</agent>`;
+    return `<agent${agentAttributes(observation, { code, retryable: String(retryable), ...exposure })}>${escapeXmlText(message)}${cause}${warnings}</agent>`;
   }
 
-  return formatAgentReceipt(observation);
+  return warnings
+    ? `<agent${agentAttributes(observation, exposure)}>${warnings}</agent>`
+    : `<agent${agentAttributes(observation, exposure)}/>`;
 }
 
 export function formatAgentTurnEvent(event: LocalAgentTurnEvent): string {

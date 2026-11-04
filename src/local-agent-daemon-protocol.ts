@@ -14,7 +14,7 @@ import type {
   StartLocalAgentInput,
 } from "./local-agent-manager.js";
 import type { LocalAgentTurnEvent } from "./local-agent-events.js";
-import type { LocalAgentWriteMode } from "./local-agent-runtime.js";
+import type { LocalAgentSandboxMetadata, LocalAgentWriteMode } from "./local-agent-runtime.js";
 import type {
   WorkflowAgentOptions,
   WorkflowCall,
@@ -94,6 +94,10 @@ export interface LocalAgentDaemonStatus {
   activeWorkflows?: number;
   runtimeCount: number;
   clientConnections: number;
+  /** `subagents.sandboxFallback` the daemon runs with. */
+  sandboxFallback?: "fail" | "worktree-embedded";
+  /** Last Linux user-namespace probe; "unknown" until a sandboxed Codex turn ran. */
+  sandboxProbe?: { outcome: "ok" | "denied" | "indeterminate" | "unknown"; at?: string };
 }
 
 export interface LocalAgentDaemonHello {
@@ -110,6 +114,11 @@ export interface LocalAgentDaemonErrorPayload {
   workspaceId?: string;
   operation?: string;
   target?: string;
+  backend?: string;
+  stage?: string;
+  detail?: string;
+  fallbackAvailable?: boolean;
+  activeTurns?: number;
 }
 
 export type LocalAgentDaemonResponse =
@@ -323,6 +332,7 @@ export function decodeLocalAgentDaemonResponse(value: WireInput): LocalAgentDaem
         workspaceId: optionalString(error?.workspaceId),
         operation: optionalString(error?.operation),
         target: optionalString(error?.target),
+        ...optionalFields(decodeErrorExtras(error)),
       },
     };
   }
@@ -361,6 +371,9 @@ export function decodeAgentRecord(value: WireInput): LocalAgentRecord {
     errorRetryable: optionalBoolean(record?.errorRetryable),
     errorDetail: optionalContentString(record?.errorDetail),
     latestTurnId: optionalString(record?.latestTurnId),
+    ...optionalFields(decodeSandboxMetadata(record?.sandbox)),
+    ...optionalFields(record?.previouslyUnsandboxed === true ? { previouslyUnsandboxed: true } : undefined),
+    ...optionalFields(optionalString(record?.lastUnsandboxedAt) ? { lastUnsandboxedAt: optionalString(record?.lastUnsandboxedAt)! } : undefined),
     createdAt: requiredString(record?.createdAt, "createdAt"),
     updatedAt: requiredString(record?.updatedAt, "updatedAt"),
   };
@@ -382,9 +395,14 @@ export function decodeAgentWaitResults(value: WireInput): LocalAgentWaitResult[]
     const turnId = optionalString(record?.turnId);
     const worktree = optionalString(record?.worktree);
     const branch = optionalString(record?.branch);
+    const sandbox = decodeSandboxMetadata(record ? { sandbox: record.sandbox, warnings: record.warnings } : undefined);
+    const lastUnsandboxedAt = optionalString(record?.lastUnsandboxedAt);
 
     return {
       ...decodeWaitBody(record),
+      ...optionalFields(sandbox ? { sandbox: sandbox.sandbox.sandbox, warnings: sandbox.sandbox.warnings } : undefined),
+      ...optionalFields(record?.previouslyUnsandboxed === true ? { previouslyUnsandboxed: true as const } : undefined),
+      ...optionalFields(lastUnsandboxedAt === undefined ? undefined : { lastUnsandboxedAt }),
       ...optionalFields(turnId === undefined ? undefined : { turnId }),
       ...optionalFields(worktree === undefined ? undefined : { worktree }),
       ...optionalFields(branch === undefined ? undefined : { branch }),
@@ -618,6 +636,7 @@ export function decodeDaemonStatus(value: WireInput): LocalAgentDaemonStatus {
     }),
     runtimeCount: requiredInteger(record?.runtimeCount, "runtimeCount"),
     clientConnections: requiredInteger(record?.clientConnections, "clientConnections"),
+    ...optionalFields(decodeSandboxStatus(record)),
   };
 }
 
@@ -700,6 +719,43 @@ function decodeWorkspaceScope(value: WireInput): LocalAgentWorkspaceScope {
 
 function decodeListScope(value: WireInput): LocalAgentWorkspaceScope {
   return decodeWorkspaceScope(value);
+}
+
+function decodeSandboxStatus(record: JsonObject | undefined): Pick<LocalAgentDaemonStatus, "sandboxFallback" | "sandboxProbe"> {
+  const fallback = record?.sandboxFallback;
+  const probe = asRecord(record?.sandboxProbe);
+  const outcome = probe?.outcome;
+  const at = optionalString(probe?.at);
+
+  return {
+    ...optionalFields(fallback === "fail" || fallback === "worktree-embedded" ? { sandboxFallback: fallback } : undefined),
+    ...optionalFields(outcome === "ok" || outcome === "denied" || outcome === "indeterminate" || outcome === "unknown"
+      // SAFETY: narrowed by the comparison above.
+      ? { sandboxProbe: { outcome: outcome as "ok" | "denied" | "indeterminate" | "unknown", ...optionalFields(at ? { at } : undefined) } }
+      : undefined),
+  };
+}
+
+function decodeSandboxMetadata(value: WireInput): { sandbox: LocalAgentSandboxMetadata } | undefined {
+  const record = asRecord(value);
+  const sandbox = record?.sandbox;
+
+  if (sandbox !== "full-access" && sandbox !== "worktree-embedded") return undefined;
+  const warnings = Array.isArray(record?.warnings) ? record.warnings.filter(isJsonString) : [];
+
+  return { sandbox: { sandbox, warnings } };
+}
+
+function decodeErrorExtras(error: JsonObject | undefined) {
+  const activeTurns = error?.activeTurns;
+
+  return {
+    ...optionalFields(optionalString(error?.backend) ? { backend: optionalString(error?.backend)! } : undefined),
+    ...optionalFields(optionalString(error?.stage) ? { stage: optionalString(error?.stage)! } : undefined),
+    ...optionalFields(optionalContentString(error?.detail) ? { detail: optionalContentString(error?.detail)! } : undefined),
+    ...optionalFields(optionalBoolean(error?.fallbackAvailable) === undefined ? undefined : { fallbackAvailable: optionalBoolean(error?.fallbackAvailable)! }),
+    ...optionalFields(isJsonNumber(activeTurns) && Number.isSafeInteger(activeTurns) ? { activeTurns } : undefined),
+  };
 }
 
 function decodeStopParams(value: WireInput) {

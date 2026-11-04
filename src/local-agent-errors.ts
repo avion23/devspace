@@ -81,11 +81,26 @@ export class AgentProviderExecutionError extends TaggedError(
   "AgentProviderExecutionError",
 )<AgentProviderErrorFields & { code: "PROVIDER_EXECUTION_ERROR" }>() {}
 
+/**
+ * The OS sandbox a turn's write mode requires cannot be set up, and no
+ * configured fallback applies. `detail` says why and how to resolve it.
+ */
+export class AgentSandboxUnavailableError extends TaggedError(
+  "AgentSandboxUnavailableError",
+)<AgentProviderErrorFields & {
+  code: "SANDBOX_UNAVAILABLE";
+  backend: string;
+  stage: string;
+  detail: string;
+  fallbackAvailable: boolean;
+}>() {}
+
 export type AgentProviderError =
   | AgentProviderUnavailableError
   | AgentProviderCancelledError
   | AgentProviderProtocolError
-  | AgentProviderExecutionError;
+  | AgentProviderExecutionError
+  | AgentSandboxUnavailableError;
 
 interface AgentDaemonErrorFields extends Record<string, unknown> {
   operation: string;
@@ -97,6 +112,11 @@ interface AgentDaemonErrorFields extends Record<string, unknown> {
 export class AgentDaemonUnavailableError extends TaggedError(
   "AgentDaemonUnavailableError",
 )<AgentDaemonErrorFields & { code: "DAEMON_UNAVAILABLE" }>() {}
+
+/** `daemon stop` without `--force` while turns are running. */
+export class AgentDaemonBusyError extends TaggedError(
+  "AgentDaemonBusyError",
+)<AgentDaemonErrorFields & { code: "DAEMON_BUSY"; activeTurns?: number }>() {}
 
 export class AgentDaemonStartupError extends TaggedError(
   "AgentDaemonStartupError",
@@ -132,6 +152,7 @@ export class AgentDaemonInternalError extends TaggedError(
 
 export type AgentDaemonError =
   | AgentDaemonUnavailableError
+  | AgentDaemonBusyError
   | AgentDaemonStartupError
   | AgentDaemonTimeoutError
   | AgentDaemonProtocolMismatchError
@@ -177,17 +198,24 @@ export interface AgentErrorPayload {
   workspaceId?: string;
   operation?: string;
   target?: string;
+  backend?: string;
+  stage?: string;
+  detail?: string;
+  fallbackAvailable?: boolean;
+  activeTurns?: number;
 }
 
 export function isAgentProviderError(error: unknown): error is AgentProviderError {
   return AgentProviderUnavailableError.is(error)
     || AgentProviderCancelledError.is(error)
     || AgentProviderProtocolError.is(error)
-    || AgentProviderExecutionError.is(error);
+    || AgentProviderExecutionError.is(error)
+    || AgentSandboxUnavailableError.is(error);
 }
 
 export function isAgentDaemonError(error: unknown): error is AgentDaemonError {
   return AgentDaemonUnavailableError.is(error)
+    || AgentDaemonBusyError.is(error)
     || AgentDaemonStartupError.is(error)
     || AgentDaemonTimeoutError.is(error)
     || AgentDaemonProtocolMismatchError.is(error)
@@ -216,7 +244,9 @@ export function toAgentErrorPayload(error: LocalAgentError): AgentErrorPayload {
     AgentProviderCancelledError: providerErrorPayload,
     AgentProviderProtocolError: providerErrorPayload,
     AgentProviderExecutionError: providerErrorPayload,
+    AgentSandboxUnavailableError: sandboxErrorPayload,
     AgentDaemonUnavailableError: daemonErrorPayload,
+    AgentDaemonBusyError: daemonErrorPayload,
     AgentDaemonStartupError: daemonErrorPayload,
     AgentDaemonTimeoutError: daemonErrorPayload,
     AgentDaemonProtocolMismatchError: daemonErrorPayload,
@@ -238,6 +268,11 @@ export function agentErrorFromPayload(payload: {
   workspaceId?: string;
   operation?: string;
   target?: string;
+  backend?: string;
+  stage?: string;
+  detail?: string;
+  fallbackAvailable?: boolean;
+  activeTurns?: number;
 }): LocalAgentError | undefined {
   const retryable = payload.retryable ?? false;
 
@@ -311,8 +346,31 @@ export function agentErrorFromPayload(payload: {
       return new AgentProviderExecutionError({ code: payload.code, ...fields });
     }
 
+    case "SANDBOX_UNAVAILABLE":
+      if (!provider) return undefined;
+
+      return new AgentSandboxUnavailableError({
+        code: payload.code,
+        provider,
+        agentId: payload.agentId,
+        operation: payload.operation ?? "run",
+        retryable,
+        message: payload.message,
+        backend: payload.backend ?? "unknown",
+        stage: payload.stage ?? "unknown",
+        detail: payload.detail ?? payload.message,
+        fallbackAvailable: payload.fallbackAvailable ?? false,
+      });
     case "AGENT_STORE_ERROR":
       return new AgentStoreError(payload.operation ?? "request", undefined, payload.message);
+    case "DAEMON_BUSY":
+      return new AgentDaemonBusyError({
+        code: payload.code,
+        operation: payload.operation ?? "daemon.stop",
+        retryable,
+        message: payload.message,
+        ...optionalFields(payload.activeTurns === undefined ? undefined : { activeTurns: payload.activeTurns }),
+      });
     case "DAEMON_UNAVAILABLE":
       return new AgentDaemonUnavailableError({
         code: payload.code,
@@ -543,12 +601,23 @@ function providerErrorPayload(error: AgentProviderError): AgentErrorPayload {
   };
 }
 
+function sandboxErrorPayload(error: AgentSandboxUnavailableError): AgentErrorPayload {
+  return {
+    ...providerErrorPayload(error),
+    backend: error.backend,
+    stage: error.stage,
+    detail: error.detail,
+    fallbackAvailable: error.fallbackAvailable,
+  };
+}
+
 function daemonErrorPayload(error: AgentDaemonError): AgentErrorPayload {
   return {
     code: error.code,
     message: error.message,
     retryable: error.retryable,
     operation: error.operation,
+    ...optionalFields(AgentDaemonBusyError.is(error) && error.activeTurns !== undefined ? { activeTurns: error.activeTurns } : undefined),
   };
 }
 

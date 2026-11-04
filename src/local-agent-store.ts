@@ -3,11 +3,12 @@ import { resolve } from "node:path";
 import { Result, type Result as BetterResult } from "better-result";
 import { openDatabase, transaction, type DatabaseHandle } from "./db/client.js";
 import { unsafeNarrow } from "./unsafe-narrow.js";
+import { isJsonString, isObjectValue, optionalFields, type WireInput } from "./json-value.js";
 import { AgentStoreError, isProgrammerDefect } from "./local-agent-errors.js";
 import type { LocalAgentTurnEvent, LocalAgentTurnEventBody } from "./local-agent-events.js";
 import { validateAgentId } from "./local-agent-id.js";
 import type { LocalAgentDriverKind } from "./local-agent-provider.js";
-import type { LocalAgentWriteMode } from "./local-agent-runtime.js";
+import type { LocalAgentSandboxMetadata, LocalAgentWriteMode } from "./local-agent-runtime.js";
 
 export type LocalAgentStatus = "starting" | "running" | "idle" | "error" | "stopped";
 
@@ -35,8 +36,29 @@ export interface LocalAgentRecord {
   errorRetryable?: boolean;
   errorDetail?: string;
   latestTurnId?: string;
+  /** Set while the latest turn runs, or ran, without an OS sandbox. */
+  sandbox?: LocalAgentSandboxMetadata;
+  /** Sticky audit flag: some turn of this agent ran without an OS sandbox. */
+  previouslyUnsandboxed?: boolean;
+  lastUnsandboxedAt?: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/** Shown with every result of an agent whose turns ran without an OS sandbox. */
+export interface LocalAgentSandboxExposure {
+  sandbox?: "full-access" | "worktree-embedded";
+  warnings?: string[];
+  previouslyUnsandboxed?: true;
+  lastUnsandboxedAt?: string;
+}
+
+export function sandboxExposure(record: LocalAgentRecord): LocalAgentSandboxExposure {
+  return {
+    ...optionalFields(record.sandbox ? { sandbox: record.sandbox.sandbox, warnings: record.sandbox.warnings } : undefined),
+    ...optionalFields(record.previouslyUnsandboxed ? { previouslyUnsandboxed: true as const } : undefined),
+    ...optionalFields(record.previouslyUnsandboxed && record.lastUnsandboxedAt ? { lastUnsandboxedAt: record.lastUnsandboxedAt } : undefined),
+  };
 }
 
 export interface CreateLocalAgentRecordInput {
@@ -125,6 +147,9 @@ interface LocalAgentRow {
   error_retryable: string | null;
   error_detail: string | null;
   latest_turn_id: string | null;
+  metadata_json: string | null;
+  previously_unsandboxed: string | null;
+  last_unsandboxed_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -351,6 +376,9 @@ export class LocalAgentStore {
           error_retryable = ?,
           error_detail = ?,
           latest_turn_id = ?,
+          metadata_json = ?,
+          previously_unsandboxed = ?,
+          last_unsandboxed_at = ?,
           updated_at = ?
          where id = ?`,
       )
@@ -373,6 +401,9 @@ export class LocalAgentStore {
         updated.errorRetryable === undefined ? null : String(updated.errorRetryable),
         updated.errorDetail ?? null,
         updated.latestTurnId ?? null,
+        updated.sandbox === undefined ? null : JSON.stringify(updated.sandbox),
+        updated.previouslyUnsandboxed === undefined ? null : String(updated.previouslyUnsandboxed),
+        updated.lastUnsandboxedAt ?? null,
         updated.updatedAt,
         updated.id,
       );
@@ -417,6 +448,7 @@ export class LocalAgentStore {
         errorRetryable: undefined,
         errorDetail: undefined,
         latestTurnId: input.turnId,
+        sandbox: undefined,
       });
 
       const result = this.database.sqlite
@@ -692,9 +724,32 @@ function rowToLocalAgentRecord(row: LocalAgentRow): LocalAgentRecord {
     errorRetryable: readOptionalBoolean(row.error_retryable),
     errorDetail: row.error_detail ?? undefined,
     latestTurnId: row.latest_turn_id ?? undefined,
+    ...optionalFields(readSandboxMetadata(row.metadata_json)),
+    ...optionalFields(row.previously_unsandboxed === "true" ? { previouslyUnsandboxed: true } : undefined),
+    ...optionalFields(row.last_unsandboxed_at ? { lastUnsandboxedAt: row.last_unsandboxed_at } : undefined),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function readSandboxMetadata(value: string | null): { sandbox: LocalAgentSandboxMetadata } | undefined {
+  if (!value) return undefined;
+  let parsed: WireInput;
+
+  try {
+    parsed = JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+
+  if (!isObjectValue(parsed)) return undefined;
+  // SAFETY: Checked field by field below.
+  const record = parsed as { sandbox?: unknown; warnings?: unknown };
+
+  if (record.sandbox !== "full-access" && record.sandbox !== "worktree-embedded") return undefined;
+  const warnings = Array.isArray(record.warnings) ? record.warnings.filter(isJsonString) : [];
+
+  return { sandbox: { sandbox: record.sandbox, warnings } };
 }
 
 function rowToLocalAgentTurnRecord(row: LocalAgentTurnRow): LocalAgentTurnRecord {

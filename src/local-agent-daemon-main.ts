@@ -2,6 +2,7 @@
 import type { JsonObject } from "./json-value.js";
 import { loadAgentConfig } from "./config.js";
 import { createLocalAgentDrivers } from "./local-agent-adapters.js";
+import { getLinuxSandboxProbeState } from "./local-agent-codex.js";
 import { localAgentProviderAvailability } from "./local-agent-availability.js";
 import { loadLocalAgentProfiles } from "./local-agent-profiles.js";
 import { LocalAgentDaemon, writeLocalAgentDaemonLog } from "./local-agent-daemon.js";
@@ -32,7 +33,7 @@ const store = new LocalAgentStore(paths.stateDir);
 
 const manager = new LocalAgentManager({
   store,
-  drivers: createLocalAgentDrivers({ subagents: config.subagents }),
+  drivers: createLocalAgentDrivers({ subagents: config.subagents, worktreeRoot: config.worktreeRoot }),
   pool: new LocalAgentRuntimePool({ logger: log }),
   loadProfiles: (workspaceRoot) => loadLocalAgentProfiles(config, workspaceRoot, { includeDisabled: true }),
   agentDir: config.agentDir,
@@ -71,6 +72,8 @@ const daemon = new LocalAgentDaemon({
   },
   onClosed: () => { if (!shuttingDown) process.exit(0); },
   idleShutdownMs: parseIdleShutdownMs(process.env.DEVSPACE_AGENTD_IDLE_TIMEOUT_MS),
+  sandboxFallback: config.subagents.sandboxFallback,
+  getSandboxProbeState: getLinuxSandboxProbeState,
 });
 
 let shuttingDown = false;

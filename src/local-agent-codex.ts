@@ -1,15 +1,18 @@
 import { isJsonString, isJsonNumber, isObjectValue, optionalFields } from "./json-value.js";
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import type { WireInput, JsonObject } from "./json-value.js";
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { execFile, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { delimiter, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
   AgentProviderExecutionError,
   AgentProviderProtocolError,
   AgentProviderUnavailableError,
+  AgentSandboxUnavailableError,
   captureAgentProviderResult,
 } from "./local-agent-errors.js";
+import type { SubagentSandboxFallback, SubagentSandboxMode } from "./local-agent-config.js";
+import { resolveCanonicalAllowedPath } from "./roots.js";
 import { bindLocalAgentAbort, localAgentCancelledError } from "./local-agent-cancellation.js";
 import { summarizeToolInput, type LocalAgentActivityEvent } from "./local-agent-events.js";
 import { removeDevspaceNodeModulesBinFromPath } from "./local-agent-path.js";
@@ -22,6 +25,8 @@ import type {
   LocalAgentRunResult,
   LocalAgentRuntime,
   LocalAgentRuntimeContext,
+  LocalAgentSandboxFallbackEvent,
+  LocalAgentSandboxMetadata,
   LocalAgentWriteMode,
   LocalAgentModel,
 } from "./local-agent-runtime.js";
@@ -90,10 +95,233 @@ export function parseCodexVersion(output: string | undefined): string | undefine
   return match?.[1];
 }
 
+// Codex sandboxes write and read-only turns on Linux with bubblewrap, which
+// needs unprivileged user namespaces. Probe that once per minute instead of
+// letting every turn fail inside Codex with an opaque bwrap error.
+const SANDBOX_PROBE_TTL_MS = 60_000;
+const LINUX_SANDBOX_PROBE_TIMEOUT_MS = 5_000;
+const LINUX_SANDBOX_PROBE_COMMAND = "unshare -Ur true";
+const MAX_SANDBOX_PROBE_STDERR_BYTES = 8 * 1024;
+
+export type LinuxSandboxProbeOutcome = "ok" | "denied" | "indeterminate";
+
+export interface LinuxSandboxProbeResult {
+  outcome: LinuxSandboxProbeOutcome;
+  /** Why an indeterminate probe could not decide: not_found, timeout, exit N, signal S, spawn_error. */
+  reason?: string;
+  code?: number;
+  stderr?: string;
+}
+
+export interface LinuxSandboxProbeState {
+  outcome: LinuxSandboxProbeOutcome | "unknown";
+  at?: string;
+}
+
+export type SandboxProbe = () => Promise<LinuxSandboxProbeResult>;
+
+let linuxSandboxProbeCache: { result: LinuxSandboxProbeResult; at: number } | undefined;
+let linuxSandboxProbeInFlight: Promise<LinuxSandboxProbeResult> | undefined;
+
+/** The last probe outcome, reported by `devspace agents daemon status`. */
+export function getLinuxSandboxProbeState(): LinuxSandboxProbeState {
+  if (!linuxSandboxProbeCache) return { outcome: "unknown" };
+
+  return {
+    outcome: linuxSandboxProbeCache.result.outcome,
+    at: new Date(linuxSandboxProbeCache.at).toISOString(),
+  };
+}
+
+/** Cached, de-duplicated `unshare -Ur true`; always "ok" off Linux. */
+export function probeLinuxUserNamespace(now: () => number = Date.now): Promise<LinuxSandboxProbeResult> {
+  if (process.platform !== "linux") return Promise.resolve({ outcome: "ok" });
+  const cached = linuxSandboxProbeCache;
+
+  if (cached && now() - cached.at < SANDBOX_PROBE_TTL_MS) return Promise.resolve(cached.result);
+
+  if (linuxSandboxProbeInFlight) return linuxSandboxProbeInFlight;
+
+  const probe = new Promise<LinuxSandboxProbeResult>((resolveProbe) => {
+    try {
+      execFile("unshare", ["-Ur", "true"], {
+        timeout: LINUX_SANDBOX_PROBE_TIMEOUT_MS,
+        windowsHide: true,
+      }, (error, _stdout, stderr) => resolveProbe(classifySandboxProbe(error, stderr)));
+    } catch (error) {
+      resolveProbe(classifySandboxProbe(error));
+    }
+  });
+
+  const inFlight = probe
+    .then((result) => {
+      linuxSandboxProbeCache = { result, at: now() };
+
+      return result;
+    })
+    .finally(() => {
+      if (linuxSandboxProbeInFlight === inFlight) linuxSandboxProbeInFlight = undefined;
+    });
+
+  linuxSandboxProbeInFlight = inFlight;
+
+  return inFlight;
+}
+
+/**
+ * Only a clean "Operation not permitted" exit is a denial; everything else
+ * (unshare missing, a timeout, a signal, another exit code) is indeterminate
+ * and must not be mistaken for either a working sandbox or a known denial.
+ */
+export function classifySandboxProbe(error: WireInput, stderr?: string): LinuxSandboxProbeResult {
+  if (!error) return { outcome: "ok" };
+  // SAFETY: execFile reports spawn and exit failures as Error objects with these optional fields.
+  const failure = error as { code?: unknown; signal?: unknown; killed?: unknown; stderr?: unknown };
+
+  if (failure.code === "ENOENT") return { outcome: "indeterminate", reason: "not_found" };
+
+  if (failure.killed === true || failure.code === "ETIMEDOUT") return { outcome: "indeterminate", reason: "timeout" };
+
+  if (isJsonString(failure.signal)) return { outcome: "indeterminate", reason: `signal ${failure.signal}` };
+
+  if (!isJsonNumber(failure.code)) return { outcome: "indeterminate", reason: "spawn_error" };
+  const captured = boundedProbeStderr(stderr ?? (isJsonString(failure.stderr) ? failure.stderr : ""));
+
+  if (failure.code === 1 && /Operation not permitted|\bEPERM\b/i.test(captured)) {
+    return { outcome: "denied", code: failure.code, ...optionalFields(captured ? { stderr: captured } : undefined) };
+  }
+
+  return { outcome: "indeterminate", reason: `exit ${failure.code}` };
+}
+
+function boundedProbeStderr(text: string): string {
+  const bytes = Buffer.from(text, "utf8");
+
+  if (bytes.length <= MAX_SANDBOX_PROBE_STDERR_BYTES) return text;
+
+  return bytes.subarray(bytes.length - MAX_SANDBOX_PROBE_STDERR_BYTES).toString("utf8");
+}
+
+export interface CodexSandboxOptions {
+  /** `full-access` runs every turn of this provider instance without an OS sandbox. */
+  mode?: SubagentSandboxMode;
+  /** What to do when user namespaces are denied. */
+  fallback?: SubagentSandboxFallback;
+  /** The worktree-embedded fallback admits only turns whose cwd resolves under this root. */
+  worktreeRoot?: string;
+  probe?: SandboxProbe;
+}
+
+interface CodexSandboxResolution {
+  sandbox: string;
+  sandboxPolicy: JsonObject;
+  metadata?: LocalAgentSandboxMetadata;
+}
+
+const FULL_ACCESS_WARNING = "Codex is running WITHOUT an OS sandbox as the daemon account: unrestricted filesystem and network access. This is the operator-configured sandboxMode \"full-access\" for this provider.";
+
+const WORKTREE_FALLBACK_WARNING = "Codex is running WITHOUT an OS sandbox as the daemon account: unrestricted filesystem and network access. The worktree check authorized only the starting directory; it does not confine execution. Enable this fallback for trusted workloads only.";
+
+/** Picks the Codex sandbox for one turn, applying the operator's sandbox mode and fallback. */
+export async function resolveCodexSandbox(
+  input: Pick<LocalAgentRunInput, "workspaceRoot" | "writeMode">,
+  options: CodexSandboxOptions = {},
+): Promise<CodexSandboxResolution> {
+  const normal = { sandbox: sandboxFor(input.writeMode), sandboxPolicy: sandboxPolicyFor(input.writeMode) };
+  const unsandboxed = { sandbox: sandboxFor("full_access"), sandboxPolicy: sandboxPolicyFor("full_access") };
+
+  if (options.mode === "full-access") {
+    return { ...unsandboxed, metadata: { sandbox: "full-access", warnings: [FULL_ACCESS_WARNING] } };
+  }
+
+  if (process.platform !== "linux" || normal.sandbox === "danger-full-access") return normal;
+
+  let probe: LinuxSandboxProbeResult;
+
+  try {
+    probe = await (options.probe ?? probeLinuxUserNamespace)();
+  } catch (error) {
+    probe = classifySandboxProbe(error);
+  }
+
+  if (probe.outcome === "ok") return normal;
+
+  if (probe.outcome === "indeterminate") {
+    throw sandboxUnavailable("probe", indeterminateProbeDetail(probe), false, true);
+  }
+
+  if (options.fallback !== "worktree-embedded") {
+    throw sandboxUnavailable("probe", deniedProbeDetail(probe), true, false);
+  }
+
+  if (normal.sandbox === "read-only") {
+    throw sandboxUnavailable(
+      "policy",
+      "Read-only turns are not eligible for the unsandboxed fallback; fix user namespaces or run with write access.",
+      false,
+      false,
+    );
+  }
+
+  try {
+    if (!options.worktreeRoot) throw new Error("No worktree root is configured.");
+    await resolveCanonicalAllowedPath(input.workspaceRoot, input.workspaceRoot, [options.worktreeRoot]);
+  } catch (cause) {
+    throw sandboxUnavailable(
+      "worktree-confinement",
+      "The unsandboxed fallback requires the turn's working directory to resolve under the configured worktree root.",
+      false,
+      false,
+      cause,
+    );
+  }
+
+  return { ...unsandboxed, metadata: { sandbox: "worktree-embedded", warnings: [WORKTREE_FALLBACK_WARNING] } };
+}
+
+function indeterminateProbeDetail(probe: LinuxSandboxProbeResult): string {
+  switch (probe.reason) {
+    case "not_found":
+      return `Linux user namespace probe could not run: unshare not found in PATH (probe command: ${LINUX_SANDBOX_PROBE_COMMAND}).`;
+    case "timeout":
+      return `Linux user namespace probe timed out after ${LINUX_SANDBOX_PROBE_TIMEOUT_MS}ms (probe command: ${LINUX_SANDBOX_PROBE_COMMAND}).`;
+    default:
+      return `Linux user namespace probe failed (${probe.reason ?? "spawn_error"}; probe command: ${LINUX_SANDBOX_PROBE_COMMAND}).`;
+  }
+}
+
+function deniedProbeDetail(probe: LinuxSandboxProbeResult): string {
+  const stderr = probe.stderr?.trim() ? ` stderr: ${JSON.stringify(probe.stderr.trim())}` : "";
+
+  return `Linux user namespace probe denied: ${LINUX_SANDBOX_PROBE_COMMAND} exited with code ${probe.code ?? "unknown"}.${stderr} Set subagents.sandboxFallback to "worktree-embedded" to permit unsandboxed execution from an eligible worktree, or a provider's sandboxMode to "full-access". After fixing the host, run: devspace agents daemon stop`;
+}
+
+function sandboxUnavailable(
+  stage: string,
+  detail: string,
+  fallbackAvailable: boolean,
+  retryable: boolean,
+  cause?: unknown,
+): AgentSandboxUnavailableError {
+  return new AgentSandboxUnavailableError({
+    code: "SANDBOX_UNAVAILABLE",
+    provider: "codex",
+    backend: "linux-user-namespace",
+    stage,
+    detail,
+    fallbackAvailable,
+    operation: "run",
+    retryable,
+    cause,
+    message: detail,
+  });
+}
+
 export interface CodexAppServerRuntimeOptions {
   command: string;
   env: NodeJS.ProcessEnv;
   version?: string;
+  sandbox?: CodexSandboxOptions;
 }
 
 const CODEX_LIST_MODELS_TIMEOUT_MS = 30_000;
@@ -183,9 +411,19 @@ export class CodexAppServerRuntime implements LocalAgentRuntime {
           });
         }
 
+        const sandbox = await resolveCodexSandbox(input, this.options.sandbox);
+
+        if (sandbox.metadata) {
+          await callbacks?.onSandboxFallback?.({
+            provider: this.provider,
+            workspaceRoot: input.workspaceRoot,
+            metadata: sandbox.metadata,
+          });
+        }
+
         const threadResponse = await this.rpc.request(
           input.providerSessionId ? "thread/resume" : "thread/start",
-          threadParams(input),
+          threadParams(input, sandbox),
         );
 
         const threadId = readString(asRecord(threadResponse)?.thread, "id");
@@ -207,7 +445,7 @@ export class CodexAppServerRuntime implements LocalAgentRuntime {
         let completed: CodexTurnResult;
 
         try {
-          completed = await this.rpc.runTurn(threadId, turnParams(input, threadId), input.signal, callbacks?.onEvent);
+          completed = await this.rpc.runTurn(threadId, turnParams(input, threadId, sandbox), input.signal, callbacks?.onEvent);
         } catch (cause) {
           if (input.signal?.aborted) throw localAgentCancelledError(this.provider, "run", cause);
           throw cause;
@@ -243,6 +481,7 @@ export class CodexAppServerRuntime implements LocalAgentRuntime {
           providerSessionId: threadId,
           finalResponse: parsed.finalResponse.trim(),
           items: parsed.items,
+          ...optionalFields(sandbox.metadata ? { sandbox: sandbox.metadata } : undefined),
         };
       },
     });
@@ -324,6 +563,7 @@ export class CodexLocalAgentDriver implements LocalAgentDriver {
   constructor(
     private readonly env: NodeJS.ProcessEnv = process.env,
     private readonly commandResolver: CodexCommandResolver = resolveCodexCommand,
+    private readonly sandbox: CodexSandboxOptions = {},
   ) {}
 
   async createRuntime(_context: LocalAgentRuntimeContext) {
@@ -357,6 +597,7 @@ export class CodexLocalAgentDriver implements LocalAgentDriver {
           command: command.executable,
           env: codexCommandEnvironment(this.env),
           version: command.version,
+          sandbox: this.sandbox,
         });
 
         try {
@@ -663,22 +904,22 @@ function codexTool(item: JsonObject): { tool: string; summary?: string } | undef
   }
 }
 
-function threadParams(input: LocalAgentRunInput): JsonObject {
+function threadParams(input: LocalAgentRunInput, sandbox: CodexSandboxResolution): JsonObject {
   return {
     ...optionalFields(input.providerSessionId ? { threadId: input.providerSessionId } : undefined),
     cwd: input.workspaceRoot,
     approvalPolicy: "never",
-    sandbox: sandboxFor(input.writeMode),
+    sandbox: sandbox.sandbox,
     ...optionalFields(input.model ? { model: input.model } : undefined),
   };
 }
 
-function turnParams(input: LocalAgentRunInput, threadId: string): JsonObject {
+function turnParams(input: LocalAgentRunInput, threadId: string, sandbox: CodexSandboxResolution): JsonObject {
   return {
     threadId,
     input: [{ type: "text", text: input.prompt }],
     approvalPolicy: "never",
-    sandboxPolicy: sandboxPolicyFor(input.writeMode),
+    sandboxPolicy: sandbox.sandboxPolicy,
     ...optionalFields(input.model ? { model: input.model } : undefined),
     ...optionalFields(input.effort ? { effort: input.effort } : undefined),
   };

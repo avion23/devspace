@@ -37,6 +37,8 @@ import {
 } from "./local-agent-targets.js";
 import {
   LocalAgentDispatchConflictError,
+  sandboxExposure,
+  type LocalAgentSandboxExposure,
   type LocalAgentRecord,
   type LocalAgentStore,
   type LocalAgentTurnRecord,
@@ -128,7 +130,7 @@ export interface LocalAgentFailure {
   detail?: string;
 }
 
-export type LocalAgentWaitResult = { turnId?: string; worktree?: string; branch?: string } & (
+export type LocalAgentWaitResult = { turnId?: string; worktree?: string; branch?: string } & LocalAgentSandboxExposure & (
   | { id: string; status: "running"; wait?: "timeout" }
   | { id: string; status: "completed"; response?: string }
   | { id: string; status: "failed"; error: LocalAgentFailure }
@@ -433,9 +435,17 @@ export class LocalAgentManager {
     const results: LocalAgentWaitResult[] = [];
 
     for (const capture of captures) {
-      const worktree = capture.agent.worktreePath
-        ? { worktree: capture.agent.worktreePath, branch: capture.agent.branch }
-        : {};
+      // Re-read: a turn that ran during the wait may have recorded a sandbox fallback.
+      const current = this.store.getByIdResult(capture.agent.id);
+
+      if (current.isErr()) return current;
+
+      const worktree = {
+        ...(capture.agent.worktreePath
+          ? { worktree: capture.agent.worktreePath, branch: capture.agent.branch }
+          : {}),
+        ...sandboxExposure(current.value ?? capture.agent),
+      };
 
       if (!capture.turn) {
         results.push({ ...waitResultFromAgent(capture.agent, timedOut), ...worktree });
@@ -734,6 +744,23 @@ export class LocalAgentManager {
           if (updated.isErr()) throw updated.error;
         },
         onEvent: (event) => events.recordActivity(event),
+        // Persisted before the unsandboxed turn starts, so the exposure stays on record if it fails.
+        onSandboxFallback: (event) => {
+          const updated = this.store.updateResult(record.id, {
+            sandbox: event.metadata,
+            previouslyUnsandboxed: true,
+            lastUnsandboxedAt: new Date().toISOString(),
+          });
+
+          if (updated.isErr()) throw updated.error;
+          this.log("warn", "agent_run_unsandboxed", {
+            providerInstanceId: record.providerInstanceId,
+            driver: record.driver,
+            agentId: record.id,
+            turnId: turn.turnId,
+            sandbox: event.metadata.sandbox,
+          });
+        },
       };
 
       // A stop that lands while the turn is still queued must not launch a provider runtime.

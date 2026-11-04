@@ -1,4 +1,4 @@
-import { isObjectValue, isJsonString } from "./json-value.js";
+import { isObjectValue, isJsonString, optionalFields } from "./json-value.js";
 import type { WireInput, JsonObject } from "./json-value.js";
 import { timingSafeEqual } from "node:crypto";
 import { appendFileSync, chmodSync, readFileSync, rmSync } from "node:fs";
@@ -105,6 +105,8 @@ export interface LocalAgentDaemonOptions {
   paths?: LocalAgentDaemonPaths;
   onLockAcquired?: () => void | Promise<void>;
   onClosed?: () => void;
+  sandboxFallback?: "fail" | "worktree-embedded";
+  getSandboxProbeState?: () => NonNullable<LocalAgentDaemonStatus["sandboxProbe"]>;
 }
 
 export class LocalAgentDaemon {
@@ -120,6 +122,8 @@ export class LocalAgentDaemon {
   private readonly now: () => number;
   private readonly onLockAcquired?: () => void | Promise<void>;
   private readonly onClosed?: () => void;
+  private readonly sandboxFallback: "fail" | "worktree-embedded";
+  private readonly getSandboxProbeState?: () => NonNullable<LocalAgentDaemonStatus["sandboxProbe"]>;
   private readonly sockets = new Set<Socket>();
   private server?: NetServer;
   private idleTimer?: NodeJS.Timeout;
@@ -145,6 +149,8 @@ export class LocalAgentDaemon {
     this.now = options.now ?? Date.now;
     this.onLockAcquired = options.onLockAcquired;
     this.onClosed = options.onClosed;
+    this.sandboxFallback = options.sandboxFallback ?? "fail";
+    this.getSandboxProbeState = options.getSandboxProbeState;
 
     if (!Number.isFinite(this.idleShutdownMs) || this.idleShutdownMs < 0) {
       throw new Error("Agent daemon idle shutdown must be a non-negative finite duration.");
@@ -219,6 +225,8 @@ export class LocalAgentDaemon {
       activeWorkflows: this.workflows?.activeRunCount ?? 0,
       runtimeCount: this.manager.runtimeCount,
       clientConnections: this.sockets.size,
+      sandboxFallback: this.sandboxFallback,
+      ...optionalFields(this.getSandboxProbeState ? { sandboxProbe: this.getSandboxProbeState() } : undefined),
     };
   }
 

@@ -8,6 +8,22 @@ import type {
 
 export type LocalAgentWriteMode = "read_only" | "allowed" | "full_access";
 
+/**
+ * How a turn ran when it did not get the OS sandbox its write mode asks for:
+ * `full-access` is the operator-configured `sandboxMode`, `worktree-embedded`
+ * is the `sandboxFallback` taken because Linux user namespaces were denied.
+ */
+export interface LocalAgentSandboxMetadata {
+  sandbox: "full-access" | "worktree-embedded";
+  warnings: string[];
+}
+
+export interface LocalAgentSandboxFallbackEvent {
+  provider: LocalAgentDriverKind;
+  workspaceRoot: string;
+  metadata: LocalAgentSandboxMetadata;
+}
+
 export interface LocalAgentRunInput {
   prompt: string;
   workspaceRoot: string;
@@ -25,6 +41,7 @@ export interface LocalAgentRunResult {
   providerSessionId: string | null;
   finalResponse: string;
   items: unknown[];
+  sandbox?: LocalAgentSandboxMetadata;
 }
 
 export interface LocalAgentRunCallbacks {
@@ -39,6 +56,8 @@ export interface LocalAgentRunCallbacks {
    * drivers may call it inline from their provider event loop.
    */
   onEvent?: (event: LocalAgentActivityEvent) => void;
+  /** Awaited before an unsandboxed turn starts, so the exposure is recorded even if the turn fails. */
+  onSandboxFallback?: (event: LocalAgentSandboxFallbackEvent) => void | Promise<void>;
 }
 
 export interface LocalAgentRuntimeContext {
