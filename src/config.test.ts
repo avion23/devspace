@@ -35,7 +35,7 @@ test("an empty config dir loads secure-by-default server config", (t) => {
   assert.deepEqual(defaults.oauth.allowedRedirectHosts, ["chatgpt.com", "claude.ai", "claude.com", "localhost", "127.0.0.1"]);
   assert.equal(defaults.oauth.refreshTokenGraceSeconds, 0);
   assert.equal(defaults.logging.shellCommands, false);
-  assert.equal(defaults.logging.trustProxy, false);
+  assert.equal(defaults.logging.trustProxy, "loopback");
 });
 
 test("DEVSPACE_EXPERIMENTAL_CODE_MODE toggles experimental code mode", (t) => {

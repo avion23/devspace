@@ -50,7 +50,7 @@
           }
         },
         "trustProxy": {
-          "default": false,
+          "default": "loopback",
           "anyOf": [
             {
               "type": "boolean"
@@ -116,7 +116,7 @@
       "type": "object",
       "properties": {
         "enabled": {
-          "default": true,
+          "default": false,
           "type": "boolean"
         }
       },

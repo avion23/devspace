@@ -9,7 +9,7 @@ import type { Server as HttpServer } from "node:http";
 import { fileURLToPath } from "node:url";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { hostHeaderValidation, localhostHostValidation } from "@modelcontextprotocol/sdk/server/middleware/hostHeaderValidation.js";
-import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
+import { createOAuthMetadata, mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
 import { createMcpHandler } from "@modelcontextprotocol/server";
@@ -20,7 +20,7 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import express from "express";
-import type { Request, Response } from "express";
+import type { NextFunction, Request, Response } from "express";
 import * as z from "zod/v4";
 import { CodeModeRegistry } from "./code-mode-registry.js";
 import { CodeModeExecutions, MAX_CODE_MODE_YIELD_MS, type ExecutionSnapshot } from "./code-mode-executions.js";
@@ -1095,9 +1095,23 @@ export function createServer(
 
   const app = createMcpApp(config.host, allowedHosts);
 
+  const issuerUrl = new URL(config.publicBaseUrl);
   const mcpUrl = new URL("/mcp", config.publicBaseUrl);
   const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
   const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir);
+
+  // RFC 9207: advertise that authorization responses carry `iss`.
+  const oauthMetadata = {
+    ...createOAuthMetadata({
+      provider: oauthProvider,
+      issuerUrl,
+      baseUrl: issuerUrl,
+      scopesSupported: config.oauth.scopes,
+    }),
+    authorization_response_iss_parameter_supported: true,
+  };
+
+  const protectedResourceMetadataPath = new URL(getOAuthProtectedResourceMetadataUrl(resourceServerUrl)).pathname;
 
   const bearerAuth = requireBearerAuth({
     verifier: oauthProvider,
@@ -1259,11 +1273,59 @@ export function createServer(
     next();
   });
 
+  // ChatGPT's strict discovery also probes the bare protected-resource path
+  // and the /mcp-suffixed authorization-server path. Rewrite those GETs to
+  // the canonical documents the SDK router serves (RFC 9728/8414 paths).
+  app.use((req, _res, next) => {
+    if (req.method !== "GET") return next();
+    const query = req.url.includes("?") ? req.url.slice(req.url.indexOf("?")) : "";
+
+    if (req.path === "/.well-known/oauth-protected-resource" && protectedResourceMetadataPath !== req.path) {
+      req.url = protectedResourceMetadataPath + query;
+    } else if (req.path === "/.well-known/oauth-authorization-server/mcp") {
+      req.url = `/.well-known/oauth-authorization-server${query}`;
+    }
+
+    next();
+  });
+
+  app.get("/.well-known/oauth-authorization-server", (_req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.json(oauthMetadata);
+  });
+
+  // RFC 9207 requires `iss` on every authorization response redirect,
+  // including the SDK's error redirects, which bypass the provider.
+  app.use("/authorize", (_req: Request, res: Response, next: NextFunction) => {
+    const redirect = res.redirect.bind(res);
+
+    // SAFETY: Express overloads redirect(url) and redirect(status, url); both pass through.
+    res.redirect = ((...args: [string] | [number, string]) => {
+      const status = args.length === 2 ? args[0] : undefined;
+      let url = args[args.length - 1] as string;
+
+      try {
+        const target = new URL(url, issuerUrl);
+
+        if (!target.searchParams.has("iss")) {
+          target.searchParams.set("iss", issuerUrl.href);
+          url = target.href;
+        }
+      } catch {
+        // Not a URL: leave the redirect unchanged.
+      }
+
+      return status === undefined ? redirect(url) : redirect(status, url);
+    }) as Response["redirect"];
+
+    next();
+  });
+
   app.use(
     mcpAuthRouter({
       provider: oauthProvider,
-      issuerUrl: new URL(config.publicBaseUrl),
-      baseUrl: new URL(config.publicBaseUrl),
+      issuerUrl,
+      baseUrl: issuerUrl,
       resourceServerUrl,
       scopesSupported: config.oauth.scopes,
       resourceName: "DevSpace",

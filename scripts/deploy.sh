@@ -41,5 +41,6 @@ check() {
 }
 check 200 "http://127.0.0.1:$port/healthz"
 check 200 "$public/healthz"
-check 405 "$public/mcp"
+# Unauthenticated: 401 with a resource-metadata challenge (authenticated GET is 405).
+check 401 "$public/mcp"
 echo "deployed $tag ($(ps -o comm= -p "$(systemctl show -p MainPID --value "$unit")"))"

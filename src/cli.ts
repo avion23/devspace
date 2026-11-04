@@ -491,13 +491,24 @@ function printInteractiveInitResult(result: InitResult): void {
 }
 
 async function serve(): Promise<void> {
+  // A distinct name, so host OOM or kill policies that match `node` do not pick the server.
+  process.title = "devspace-serve";
   const config = loadConfig();
   await runStartupWorktreeCleanup(config);
   const { configureHttpServer, createServer } = await import("./server.js");
   const { workspaceWebUrl } = await import("./workspace-web.js");
   const { app, close, localAgentProviders } = createServer(config);
 
-  const httpServer = app.listen(config.port, config.host, () => {
+  const httpServer = app.listen(config.port, config.host, (error?: Error) => {
+    // Express passes a bind failure (e.g. EADDRINUSE) here. Exit non-zero so
+    // a supervisor such as systemd `Restart=on-failure` retries.
+    if (error) {
+      console.error(`devspace could not listen on ${config.host}:${config.port}: ${error.message}`);
+      void close().finally(() => process.exit(1));
+
+      return;
+    }
+
     console.log(`devspace listening on http://${config.host}:${config.port}/mcp`);
     console.log(`public base url: ${config.publicBaseUrl}`);
     console.log(`allowed roots: ${config.allowedRoots.join(", ")}`);
