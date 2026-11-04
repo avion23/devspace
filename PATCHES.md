@@ -1,0 +1,182 @@
+# Fork deltas vs upstream `@waishnav/devspace` 1.1.1
+
+This file describes what this fork currently changes relative to the
+upstream `v1.1.1` tag (`package.json` version `1.1.0`), not how each change
+was applied over time; `git log v1.1.1..` has that history. The TypeScript in
+`src/` is the source of truth; `dist/` is build output (`npm run build`, also
+run by the `prepare` script on `npm ci`, before `npm pack`, and on install
+from a git tag) and is not committed.
+
+## Build, release, and tests (`package.json`, `scripts/`, `.github/`)
+
+- npm instead of pnpm: no `packageManager` field, `build` runs through
+  `npm run`, `prepare` builds `dist/`. `package-lock.json` replaces
+  `pnpm-lock.yaml`/`pnpm-workspace.yaml`; it pins the versions upstream's
+  pnpm lock resolved, and ships in the package. `overrides.effect` pins
+  `4.0.0-rc.112` (the version pnpm resolved), without which npm's root
+  install fails with ERESOLVE (drizzle-orm's optional peer `effect>=4.0.0`).
+- `src/fork-revision.ts` holds the fork revision (`r22` until the next
+  release); `devspace agents daemon status` reports
+  `<package version>-<FORK_REVISION>`.
+- `scripts/release.sh rN` cuts a release from a clean `main` equal to
+  `origin/main`: bumps the revision in `src/fork-revision.ts` (and any
+  `<version>-<revision>` string in `README.md` and this file), runs `npm ci`,
+  `npm test` and `scripts/smoke.mjs` against a packed install, commits, tags
+  `v<version>-rN`, pushes, and runs `scripts/deploy.sh`.
+- `scripts/deploy.sh <tag>` clones the tag, builds and packs it, installs the
+  tarball globally, restarts `devspace.service`, and checks local and public
+  `/healthz` (200) and an unauthenticated `GET /mcp` (401). Revert: run it
+  with the previous tag.
+- `scripts/smoke.mjs [package-dir]` starts `serve` on a free port with a
+  temporary HOME and config dir and checks OAuth discovery and `iss`, a 1 MB
+  write, exec_command and bash yields, the bash deadline, bounded output with
+  the full log kept, the process title, and that SIGTERM finishes an
+  in-flight call, refuses new connections and exits 0.
+- `npm test` runs `behavior-tests/*.test.mjs` (fork deltas, against `dist/`)
+  and then upstream's `src/**/*.test.ts`. CI (`.github/workflows/test.yml`,
+  Node 22 and 24) runs `npm ci`, typecheck, `npm test` and the smoke script;
+  upstream's pnpm CI, installer and release workflows are removed.
+- Upstream tests edited for intentional fork behavior: the claude surface's
+  tool list includes `exec_command`/`write_stdin`; the default `trustProxy`
+  and `ui.enabled` assertions; the Codex app-server test fixture injects an
+  `ok` sandbox probe so it does not depend on the host's user namespaces.
+
+## HTTP body limit (`src/server.ts`)
+
+- The MCP app is built locally (`createMcpApp`) with the SDK's Host
+  validation middleware and `express.json({ limit: "16mb" })` instead of
+  `createMcpExpressApp`, whose `express.json()` keeps body-parser's 100 KB
+  default and answered large tool calls (file writes, edits, long stdin)
+  with 413 PayloadTooLargeError. A disallowed Host is still answered 403
+  before the body is read; bodies over 16 MB still get 413.
+
+## Read (`src/pi-tools.ts`, `src/workspaces.ts`)
+
+- Text reads stream the requested `offset`/`limit` range (same line and byte
+  caps and continuation hints as the dependency's read tool) instead of
+  loading the whole file, so files larger than a V8 string can be read in
+  ranges. Only images keep a 5 MiB cap; non-regular files are rejected.
+- The image/text split uses a local signature sniff (JPEG, PNG/APNG, GIF,
+  WEBP, BMP) because the dependency does not export its mime helper.
+- `read` also accepts the exact file `~/.claude/CLAUDE.md` (the operator's
+  global Claude instructions) from every workspace: not its directory, not
+  siblings, and not a symlink that redirects it elsewhere. Write tools stay
+  workspace-confined.
+- Edit stats count only unified-patch hunk lines, so changed content lines
+  that start with `++`/`--` are not mistaken for file headers.
+
+## Processes and bash (`src/process-sessions.ts`, `src/tool-surfaces/`)
+
+- The claude surface's `bash` runs through the process-session manager: it
+  returns after the 10 s initial yield with `session_id` when still running,
+  and its `timeout` is an execution deadline kept across polls (default
+  300 s, max 900 s). It runs bash (`getShellConfig()`), and a failed exit is
+  `isError`. `exec_command` and `write_stdin` are registered on the claude
+  surface as well as the codex surface.
+- Each session's complete output is logged under
+  `<storage.stateDir>/process-logs` (kept 15 minutes after exit; stale logs
+  are reaped on start). Truncated output names that log and its size.
+  Default output budget is 3000 tokens per response (`max_output_tokens`
+  up to 100000). Timed-out runs report `timed_out` and `timeout_seconds`.
+- Ctrl-C, terminate, the deadline and shutdown escalate to SIGKILL and close
+  our pipe ends after 1 s; `shutdown()` waits for that. A stdin/stdout/stderr
+  stream error fails only its session ("Process I/O failed").
+
+## OAuth (`src/server.ts`)
+
+- RFC 9207: the authorization-server metadata advertises
+  `authorization_response_iss_parameter_supported`, and every `/authorize`
+  redirect, including the SDK's error redirects, carries `iss`.
+- ChatGPT's strict discovery also probes the bare
+  `/.well-known/oauth-protected-resource` and the suffixed
+  `/.well-known/oauth-authorization-server/mcp`; a GET-only `req.url`
+  rewrite aliases both to the canonical documents the SDK serves.
+
+## Defaults and serve (`src/config-schema.ts`, `src/cli.ts`)
+
+- `ui.enabled` defaults to `false` (host-rendered widgets are opt-in) and
+  `server.trustProxy` to `"loopback"` (one local reverse proxy);
+  `schema/v1/devspace.schema.json` is regenerated.
+- `serve` sets the process title `devspace-serve`, so host OOM or kill
+  policies that match `node` do not pick it, and logs the effective bash
+  timeout bounds.
+- `serve` exits 1 with "devspace could not listen on ..." when it cannot
+  bind, instead of first printing the "listening" banner, so systemd
+  `Restart=on-failure` and `scripts/deploy.sh` see a failed start.
+
+## Git (`src/git.ts`, `src/git-worktrees.ts`)
+
+- Every git call has a timeout (10 s default; `add` 15 s, `diff` 20 s,
+  `worktree` 15 s, `stash` 15 s), SIGTERM on expiry, `GIT_TERMINAL_PROMPT=0`
+  and `LC_ALL=C`. A timeout fails with `git <args> timed out after <ms>ms`.
+- `isInsideGitWorkTree` runs one `rev-parse --is-inside-work-tree`; only
+  git's "not a git repository" answer means "not git", any other failure
+  (git missing, timeout, dubious ownership) propagates. `getGitEligibility`
+  uses it.
+
+## Nested instruction discovery (`src/workspaces.ts`)
+
+- Inside a git work tree, `findAvailableAgentsFiles` asks
+  `git ls-files -co --exclude-standard` with a `:(glob)**/<name>` pathspec
+  per instruction-file name, so `.gitignore` is honored and nested
+  repositories and worktrees are not entered. Index entries that are not
+  regular files on disk are dropped. No directory walk runs.
+- Outside git, the walk reads each directory once (`readdir` with file
+  types), skips subdirectories that are repository or worktree roots (a
+  `.git` entry), and skips only directories it may not read
+  (`EACCES`/`EPERM`); other errors propagate.
+
+## Codex subagents (`src/local-agent-*.ts`, `src/db/migrations.ts`)
+
+The other upstream providers (claude, opencode, pi, ACP) are unchanged.
+
+- Model policy: `gpt-5.6-terra` and any `gpt-<version>` below `gpt-5.6` are
+  refused with `MODEL_BLOCKED` at start, at continue, and when a turn's run
+  input is built (persisted records, edited profiles). Codex turns with no
+  model or effort from the request, profile or provider config use
+  `gpt-5.6-luna` / `max`. Effort passes through to Codex unmodified. The
+  Codex example profiles use admitted models.
+- Sandbox: a codex provider instance may set `sandboxMode: "full-access"`
+  (every turn runs with `danger-full-access`; default `"auto"`).
+  Otherwise, before a sandboxed turn on Linux, a cached (60 s),
+  de-duplicated `unshare -Ur true` probe classifies user namespaces as
+  ok, denied or indeterminate. Denied fails with `SANDBOX_UNAVAILABLE`
+  (the probe's stderr and the fix in `detail`) unless
+  `subagents.sandboxFallback` is `"worktree-embedded"`, which runs write
+  turns whose working directory resolves under `workspaces.worktreeRoot`
+  without an OS sandbox (read-only turns are refused). Indeterminate always
+  fails (retryable). Other drivers reject `sandboxMode`.
+- Exposure: every unsandboxed turn is recorded before it starts. The agent
+  record keeps the sandbox kind and warning plus a sticky
+  `previouslyUnsandboxed`/`lastUnsandboxedAt`; the daemon logs
+  `agent_run_unsandboxed`; observations and wait results carry `sandbox`,
+  `previously-unsandboxed`, `last-unsandboxed-at` and `<warning>` elements.
+  `devspace agents daemon status` reports `sandboxFallback` and the last
+  probe outcome.
+- Migrations: the fork's two sandbox migrations are versions 1007
+  (`local-agent-sandbox-metadata`) and 1008 (`local-agent-sandbox-exposure`).
+  Fork releases up to r22 recorded them as 7 and 8, which upstream later
+  assigned to its own migrations; `migrateDatabase` first moves exactly
+  those two history rows to 1007/1008 so the history check accepts the
+  database and upstream's 7..15 apply. Such databases keep the unused
+  `error_backend`, `error_stage` and `error_fallback_available` columns.
+
+## Agent daemon (`src/local-agent-daemon*.ts`, `src/local-agent-codex.ts`, `src/cli.ts`)
+
+- Ownership is an exclusive transaction on `<stateDir>/agentd.lock.sqlite`
+  held for the daemon's lifetime. The kernel releases it if the owner
+  crashes, so a contender never decides ownership from PID liveness alone;
+  the PID lock file is still published inside that transaction.
+- A failed start tears down its socket server, timers and files while it
+  still owns the lock, then releases it.
+- `devspace agents daemon stop` refuses with `DAEMON_BUSY` (and the active
+  turn count) while turns or workflows run; `--force` stops anyway.
+- `daemon_stopping` records the reason (`idle_timeout`, `stop_requested`,
+  `SIGINT`, `SIGTERM`); uncaught exceptions and unhandled rejections are
+  written to `agentd.log` before exit 1.
+- Managed worktree workspaces (under `worktreeRoot`, possibly outside the
+  allowed roots) are admitted for agent commands and daemon runs by their
+  durable session record, without `DEVSPACE_EXPERIMENTAL_WORKFLOWS`.
+- The Codex app-server's `close()` destroys our pipe ends even when
+  descendants keep them open, and a turn rejected while `turn/start` is
+  pending is observed instead of becoming an unhandled rejection.
