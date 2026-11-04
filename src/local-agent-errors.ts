@@ -17,7 +17,8 @@ export type AgentTargetErrorCode =
   | "AGENT_NOT_FOUND"
   | "PROVIDER_DISABLED"
   | "PROVIDER_NOT_CONFIGURED"
-  | "TARGET_RESOLUTION_FAILED";
+  | "TARGET_RESOLUTION_FAILED"
+  | "MODEL_BLOCKED";
 
 export class AgentTargetError extends TaggedError("AgentTargetError")<{
   code: AgentTargetErrorCode;
@@ -250,6 +251,7 @@ export function agentErrorFromPayload(payload: {
     case "PROVIDER_DISABLED":
     case "PROVIDER_NOT_CONFIGURED":
     case "TARGET_RESOLUTION_FAILED":
+    case "MODEL_BLOCKED":
       return new AgentTargetError({
         code: payload.code,
         target: payload.target ?? payload.agentId ?? payload.provider ?? "unknown",

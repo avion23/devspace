@@ -1,9 +1,59 @@
 import { optionalFields } from "./json-value.js";
 import type { LocalAgentProfile } from "./local-agent-profiles.js";
-import type { LocalAgentProviderInstanceId } from "./local-agent-provider.js";
+import type { LocalAgentDriverKind, LocalAgentProviderInstanceId } from "./local-agent-provider.js";
 import type { SubagentProviderConfig } from "./local-agent-config.js";
 import { validateAgentId } from "./local-agent-id.js";
 import type { LocalAgentWriteMode } from "./local-agent-runtime.js";
+
+export type BlockedLocalAgentModelReason = "blocked" | "below-minimum";
+
+/** Used for a Codex turn when neither the request, the profile, nor the provider config names one. */
+export const CODEX_DEFAULT_MODEL = "gpt-5.6-luna";
+export const CODEX_DEFAULT_EFFORT = "max";
+
+const BLOCKED_MODEL_IDS = new Set(["gpt-5.6-terra", "gpt-5-6-terra"]);
+const MIN_GPT_MAJOR = 5;
+const MIN_GPT_MINOR = 6;
+
+/**
+ * Why DevSpace refuses a model, or undefined when it is admissible. Terra is
+ * always refused, and so is any gpt-<version> below gpt-5.6. Other model
+ * names (including ones without a gpt version) are left to the provider.
+ */
+export function blockedModelReason(model: string | undefined): BlockedLocalAgentModelReason | undefined {
+  if (model === undefined) return undefined;
+  const modelId = model.trim().toLowerCase().split(/[/:]/).at(-1) ?? "";
+
+  if (BLOCKED_MODEL_IDS.has(modelId)) return "blocked";
+  const match = modelId.match(/^gpt-(\d+)(?:[.-](\d+))?/);
+
+  if (!match) return undefined;
+  const major = Number(match[1]);
+  const minor = match[2] === undefined ? 0 : Number(match[2]);
+
+  if (major < MIN_GPT_MAJOR || (major === MIN_GPT_MAJOR && minor < MIN_GPT_MINOR)) return "below-minimum";
+
+  return undefined;
+}
+
+export function isBlockedLocalAgentModel(model: string | undefined): boolean {
+  return blockedModelReason(model) !== undefined;
+}
+
+export function blockedModelMessage(model: string | undefined): string {
+  return `Model '${model}' is blocked by DevSpace policy. Use gpt-5.6 or newer models, e.g. ${CODEX_DEFAULT_MODEL} with ${CODEX_DEFAULT_EFFORT} effort.`;
+}
+
+/** Fills Codex's unset model and effort with the DevSpace defaults; other drivers keep their own defaults. */
+export function resolveLocalAgentSettings(
+  driver: LocalAgentDriverKind,
+  model: string | undefined,
+  effort: string | undefined,
+): { model?: string; effort?: string } {
+  if (driver !== "codex") return { ...optionalFields(model ? { model } : undefined), ...optionalFields(effort ? { effort } : undefined) };
+
+  return { model: model ?? CODEX_DEFAULT_MODEL, effort: effort ?? CODEX_DEFAULT_EFFORT };
+}
 
 export interface ParsedLocalAgentContinueArgs {
   agentId: string;

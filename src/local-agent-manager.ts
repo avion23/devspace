@@ -30,6 +30,9 @@ import { localAgentCancelledError } from "./local-agent-cancellation.js";
 import type { LocalAgentProviderAvailability } from "./local-agent-availability.js";
 import type { LocalAgentDriverKind } from "./local-agent-provider.js";
 import {
+  blockedModelMessage,
+  isBlockedLocalAgentModel,
+  resolveLocalAgentSettings,
   resolveLocalAgentTarget,
 } from "./local-agent-targets.js";
 import {
@@ -236,6 +239,12 @@ export class LocalAgentManager {
 
       yield* this.providerEnabledResult(target.provider, target.name, "start");
       const driver = yield* this.driverResult(target.provider, "start");
+      const settings = resolveLocalAgentSettings(driver.provider, target.model, target.effort);
+
+      if (isBlockedLocalAgentModel(settings.model)) {
+        return Result.err(blockedModelError(target.name, target.provider, settings.model, "start"));
+      }
+
       yield* this.providerAvailableResult(target.provider, driver, "start");
 
       const createdResult = this.store.createResult({
@@ -245,10 +254,10 @@ export class LocalAgentManager {
         profileName: target.name,
         providerInstanceId: target.provider,
         driver: driver.provider,
-        model: target.model,
-        effort: target.effort,
+        model: settings.model,
+        effort: settings.effort,
         writeMode: input.writeMode ?? "allowed",
-        dispatchSignature: dispatchSignature(input, workspaceRoot, target.model, target.effort),
+        dispatchSignature: dispatchSignature(input, workspaceRoot, settings.model, settings.effort),
       });
 
       if (
@@ -283,8 +292,8 @@ export class LocalAgentManager {
       }
 
       return this.begin(record, input.prompt, {
-        model: target.model,
-        effort: target.effort,
+        model: settings.model,
+        effort: settings.effort,
         writeMode: input.writeMode,
       }, input.workspaceId);
     }.bind(this));
@@ -325,9 +334,20 @@ export class LocalAgentManager {
       if (missingWorktree) return Result.err(missingWorktree);
       yield* this.writeModeResult(record, overrides.writeMode);
       const profiles = yield* Result.await(this.loadProfilesResult(record.workspaceRoot, record.profileName));
-      yield* this.profileForRecordResult(record, profiles);
+      const profile = yield* this.profileForRecordResult(record, profiles);
       yield* this.providerEnabledResult(record.providerInstanceId, record.profileName, "continue");
       const driver = yield* this.driverResult(record.providerInstanceId, "continue", agentId, record.driver);
+
+      const settings = resolveLocalAgentSettings(
+        driver.provider,
+        overrides.model ?? record.model ?? profile?.model,
+        overrides.effort ?? record.effort ?? profile?.effort,
+      );
+
+      if (isBlockedLocalAgentModel(settings.model)) {
+        return Result.err(blockedModelError(record.profileName, record.providerInstanceId, settings.model, "continue"));
+      }
+
       yield* this.providerAvailableResult(record.providerInstanceId, driver, "continue", agentId);
 
       return this.begin(record, prompt, overrides, scope.workspaceId);
@@ -837,14 +857,19 @@ export class LocalAgentManager {
 
     const body = profile?.body.trim();
     const fullPrompt = body ? `${body}\n\nTask:\n${prompt}` : prompt;
+    const settings = resolveLocalAgentSettings(record.driver, record.model ?? profile?.model, record.effort ?? profile?.effort);
+
+    // Also covers records persisted before the policy or a profile edited since.
+    if (isBlockedLocalAgentModel(settings.model)) {
+      return Result.err(blockedModelError(record.profileName, record.providerInstanceId, settings.model, "run"));
+    }
 
     return Result.ok({
       prompt: fullPrompt,
       workspaceRoot: record.worktreePath ?? record.workspaceRoot,
       providerSessionId: record.providerSessionId,
       writeMode: overrides.writeMode ?? record.writeMode,
-      model: record.model ?? profile?.model,
-      effort: record.effort ?? profile?.effort,
+      ...settings,
       modelOverrideRequested: overrides.model !== undefined,
       effortOverrideRequested: overrides.effort !== undefined,
     });
@@ -1081,6 +1106,22 @@ export class LocalAgentManager {
   ): void {
     this.logger?.(level, event, fields);
   }
+}
+
+function blockedModelError(
+  target: string,
+  provider: string,
+  model: string | undefined,
+  operation: string,
+): AgentTargetError {
+  return new AgentTargetError({
+    code: "MODEL_BLOCKED",
+    target,
+    provider,
+    operation,
+    retryable: false,
+    message: blockedModelMessage(model),
+  });
 }
 
 export function createLocalAgentManager(options: LocalAgentManagerOptions): LocalAgentManager {
