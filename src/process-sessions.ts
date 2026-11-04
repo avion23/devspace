@@ -109,6 +109,8 @@ interface ProcessSession {
   deadlineTimer?: NodeJS.Timeout;
   terminationPromise?: Promise<void>;
   terminationComplete: boolean;
+  /** Set once the exit is known and the full-output log is being flushed. */
+  finishing: boolean;
   exitPromise: Promise<void>;
   resolveExit: () => void;
   cleanupTimer?: NodeJS.Timeout;
@@ -519,8 +521,10 @@ export class ProcessSessionManager {
       }
 
       const stream = createWriteStream(path, { flags: "a", mode: 0o600 });
+      // The open is asynchronous: if it fails, stop logging and stop naming the file.
       stream.on("error", () => {
         session.logStream = undefined;
+        session.logPath = undefined;
       });
       session.logStream = stream;
 
@@ -577,6 +581,7 @@ export class ProcessSessionManager {
       running: true,
       timedOut: false,
       terminationComplete: false,
+      finishing: false,
       exitPromise,
       resolveExit,
     };
@@ -675,7 +680,7 @@ export class ProcessSessionManager {
   }
 
   private finish(session: ProcessSession, exitCode?: number, signal?: string): void {
-    if (!session.running) return;
+    if (!session.running || session.finishing) return;
 
     // Do not publish completion while descendants still have the kill grace.
     if (session.terminationPromise && !session.terminationComplete) {
@@ -687,6 +692,32 @@ export class ProcessSessionManager {
       return;
     }
 
+    session.finishing = true;
+    const logStream = session.logStream;
+    session.logStream = undefined;
+
+    if (!logStream) {
+      this.complete(session, exitCode, signal);
+
+      return;
+    }
+
+    // Report the exit only once the log is complete on disk: the model may
+    // read it right after seeing running=false.
+    let completed = false;
+
+    const complete = () => {
+      if (completed) return;
+      completed = true;
+      this.complete(session, exitCode, signal);
+    };
+
+    logStream.once("close", complete);
+    logStream.once("error", complete);
+    logStream.end();
+  }
+
+  private complete(session: ProcessSession, exitCode?: number, signal?: string): void {
     session.running = false;
 
     if (session.deadlineTimer) clearTimeout(session.deadlineTimer);
@@ -694,8 +725,6 @@ export class ProcessSessionManager {
     session.exitCode = exitCode;
     session.signal = signal;
     session.resolveExit();
-    session.logStream?.end();
-    session.logStream = undefined;
 
     if (session.logPath) {
       const logPath = session.logPath;

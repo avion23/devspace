@@ -153,13 +153,16 @@ The other upstream providers (claude, opencode, pi, ACP) are unchanged.
   `previously-unsandboxed`, `last-unsandboxed-at` and `<warning>` elements.
   `devspace agents daemon status` reports `sandboxFallback` and the last
   probe outcome.
-- Migrations: the fork's two sandbox migrations are versions 1007
-  (`local-agent-sandbox-metadata`) and 1008 (`local-agent-sandbox-exposure`).
-  Fork releases up to r22 recorded them as 7 and 8, which upstream later
-  assigned to its own migrations; `migrateDatabase` first moves exactly
-  those two history rows to 1007/1008 so the history check accepts the
-  database and upstream's 7..15 apply. Such databases keep the unused
-  `error_backend`, `error_stage` and `error_fallback_available` columns.
+- Migrations: the fork's two sandbox migrations (`local-agent-sandbox-metadata`,
+  `local-agent-sandbox-exposure`) are numbered right after upstream's last
+  migration, currently 16 and 17. Fork releases up to r22 recorded them as
+  7 and 8, which upstream later assigned to its own migrations;
+  `migrateDatabase` first moves recorded fork migrations, by name, to their
+  current numbers, so the history check accepts the database and upstream's
+  migrations at the old numbers run. A future rebase that adds upstream
+  migrations renumbers the fork's the same way. Databases from r22 keep the
+  unused `error_backend`, `error_stage` and `error_fallback_available`
+  columns.
 
 ## Agent daemon (`src/local-agent-daemon*.ts`, `src/local-agent-codex.ts`, `src/cli.ts`)
 

@@ -112,15 +112,14 @@ const migrations: Migration[] = [
     name: "workspace-activity",
     up: migrateWorkspaceActivity,
   },
-  // Fork migrations live at 1000+ so upstream's own numbering can grow
-  // without colliding with them.
+  // Fork migrations: always numbered after upstream's last migration.
   {
-    version: 1007,
+    version: 16,
     name: "local-agent-sandbox-metadata",
     up: (sqlite) => addColumnIfMissing(sqlite, "local_agent_sessions", "metadata_json", "text"),
   },
   {
-    version: 1008,
+    version: 17,
     name: "local-agent-sandbox-exposure",
     up: (sqlite) => {
       addColumnIfMissing(sqlite, "local_agent_sessions", "previously_unsandboxed", "text");
@@ -129,19 +128,22 @@ const migrations: Migration[] = [
   },
 ];
 
+const FORK_MIGRATIONS = migrations.filter((migration) =>
+  migration.name === "local-agent-sandbox-metadata" || migration.name === "local-agent-sandbox-exposure");
+
 /**
- * Fork releases up to r22 (on upstream 1.0.8) recorded the two sandbox
- * migrations as versions 7 and 8, which upstream later assigned to its own
- * migrations. Move exactly those records to the fork's 1007/1008 so the
- * history check accepts the database and upstream 7 and later still run.
- * Their columns are already present; the moved migrations do not rerun.
+ * Fork migrations follow upstream's, so a rebase onto a release with new
+ * upstream migrations renumbers them; fork releases up to r22 recorded them
+ * as 7 and 8. Move recorded fork migrations, by name, to their current
+ * versions (through negative versions, so no step collides) before the
+ * history check. Their columns exist already; they do not run again, while
+ * upstream migrations now at those old numbers do.
  */
-function renumberLegacyForkMigrations(sqlite: SqliteDatabase): void {
-  for (const [legacy, name] of [[7, "local-agent-sandbox-metadata"], [8, "local-agent-sandbox-exposure"]] as const) {
-    sqlite
-      .prepare("update devspace_schema_migrations set version = ? where version = ? and name = ?")
-      .run(legacy + 1000, legacy, name);
-  }
+function renumberForkMigrations(sqlite: SqliteDatabase): void {
+  const move = sqlite.prepare("update devspace_schema_migrations set version = ? where name = ? and version != ?");
+
+  for (const migration of FORK_MIGRATIONS) move.run(-migration.version, migration.name, migration.version);
+  sqlite.exec("update devspace_schema_migrations set version = -version where version < 0");
 }
 
 export function migrateDatabase(sqlite: SqliteDatabase): void {
@@ -154,7 +156,7 @@ export function migrateDatabase(sqlite: SqliteDatabase): void {
       );
     `);
 
-    renumberLegacyForkMigrations(sqlite);
+    renumberForkMigrations(sqlite);
 
     // SAFETY: The surrounding checks or construction already match this type.
     const appliedRows = sqlite
