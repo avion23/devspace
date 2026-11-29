@@ -60,6 +60,33 @@ import {
   subagentProviderConfig,
   type SubagentsConfig,
 } from "./local-agent-config.js";
+import { canTransition, transition, type TransitionTable } from "./fsm.js";
+
+export type LocalAgentManagerState = "open" | "closing" | "closed";
+
+export type LocalAgentManagerEvent = "close" | "closed";
+
+export const LOCAL_AGENT_MANAGER_TRANSITIONS: TransitionTable<
+  LocalAgentManagerState,
+  LocalAgentManagerEvent
+> = {
+  open: { close: "closing" },
+  closing: { closed: "closed" },
+  closed: {},
+};
+
+export type ActiveLocalAgentTurnState = "running" | "stopping" | "settled";
+
+export type ActiveLocalAgentTurnEvent = "stop" | "settle";
+
+export const ACTIVE_LOCAL_AGENT_TURN_TRANSITIONS: TransitionTable<
+  ActiveLocalAgentTurnState,
+  ActiveLocalAgentTurnEvent
+> = {
+  running: { stop: "stopping", settle: "settled" },
+  stopping: { settle: "settled" },
+  settled: {},
+};
 
 export interface StartLocalAgentInput {
   agentId?: string;
@@ -152,6 +179,7 @@ export interface LocalAgentTurnEvents {
 
 interface ActiveLocalAgentTurn {
   turnRowId: number;
+  state: ActiveLocalAgentTurnState;
   completion: Promise<void>;
   abortController: AbortController;
 }
@@ -175,7 +203,7 @@ export class LocalAgentManager {
   private readonly stopTimeoutMs: number;
   private readonly providerAvailability?: (providerInstanceId: string) => LocalAgentProviderAvailability;
   private readonly activeTurns = new Map<string, ActiveLocalAgentTurn>();
-  private accepting = true;
+  private state: LocalAgentManagerState = "open";
   private closePromise?: Promise<void>;
 
   constructor(options: LocalAgentManagerOptions) {
@@ -534,7 +562,11 @@ export class LocalAgentManager {
       }));
     }
 
-    active.abortController.abort();
+    if (canTransition(ACTIVE_LOCAL_AGENT_TURN_TRANSITIONS, active.state, "stop")) {
+      active.state = transition(ACTIVE_LOCAL_AGENT_TURN_TRANSITIONS, active.state, "stop", "ActiveLocalAgentTurn");
+      active.abortController.abort();
+    }
+
     const settled = await this.settledWithin(active.completion, this.stopTimeoutMs);
     const refreshed = this.get(agentId, scope);
 
@@ -564,21 +596,31 @@ export class LocalAgentManager {
 
   async close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
-    this.accepting = false;
+
+    if (canTransition(LOCAL_AGENT_MANAGER_TRANSITIONS, this.state, "close")) {
+      this.state = transition(LOCAL_AGENT_MANAGER_TRANSITIONS, this.state, "close", "LocalAgentManager");
+    }
+
     const turns = Array.from(this.activeTurns.values(), (turn) => turn.completion);
     this.closePromise = (async () => {
-      // Closing pooled runtimes is what interrupts provider turns. Waiting for
-      // those turns first can strand a provider process indefinitely.
-      await this.pool.close();
-      const turnResults = await Promise.allSettled(turns);
+      try {
+        // Closing pooled runtimes is what interrupts provider turns. Waiting for
+        // those turns first can strand a provider process indefinitely.
+        await this.pool.close();
+        const turnResults = await Promise.allSettled(turns);
 
-      for (const result of turnResults) {
-        if (result.status === "rejected") {
-          this.log("warn", "local_agent_close_failed", { error: errorMessage(result.reason) });
+        for (const result of turnResults) {
+          if (result.status === "rejected") {
+            this.log("warn", "local_agent_close_failed", { error: errorMessage(result.reason) });
+          }
+        }
+
+        this.store.close();
+      } finally {
+        if (canTransition(LOCAL_AGENT_MANAGER_TRANSITIONS, this.state, "closed")) {
+          this.state = transition(LOCAL_AGENT_MANAGER_TRANSITIONS, this.state, "closed", "LocalAgentManager");
         }
       }
-
-      this.store.close();
     })();
 
     return this.closePromise;
@@ -645,6 +687,7 @@ export class LocalAgentManager {
 
     this.activeTurns.set(record.id, {
       turnRowId: begun.value.turn.id,
+      state: "running",
       completion: turn,
       abortController,
     });
@@ -828,7 +871,15 @@ export class LocalAgentManager {
       });
       throw error;
     } finally {
-      this.activeTurns.delete(record.id);
+      const active = this.activeTurns.get(record.id);
+
+      if (active && active.turnRowId === turnId) {
+        if (canTransition(ACTIVE_LOCAL_AGENT_TURN_TRANSITIONS, active.state, "settle")) {
+          active.state = transition(ACTIVE_LOCAL_AGENT_TURN_TRANSITIONS, active.state, "settle", "ActiveLocalAgentTurn");
+        }
+
+        this.activeTurns.delete(record.id);
+      }
     }
   }
 
@@ -1024,7 +1075,7 @@ export class LocalAgentManager {
     operation: string,
     agentId?: string,
   ): BetterResult<void, AgentConflictError> {
-    if (this.accepting) return Result.ok(undefined);
+    if (this.state === "open") return Result.ok(undefined);
 
     return Result.err(new AgentConflictError({
       code: "AGENT_CONFLICT",

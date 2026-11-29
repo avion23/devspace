@@ -9,10 +9,45 @@ import type { LocalAgentTurnEvent, LocalAgentTurnEventBody } from "./local-agent
 import { validateAgentId } from "./local-agent-id.js";
 import type { LocalAgentDriverKind } from "./local-agent-provider.js";
 import type { LocalAgentSandboxMetadata, LocalAgentWriteMode } from "./local-agent-runtime.js";
+import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
 export type LocalAgentStatus = "starting" | "running" | "idle" | "error" | "stopped";
 
 export type LocalAgentTurnStatus = "running" | "completed" | "failed" | "stopped";
+
+export const LOCAL_AGENT_STATUS_TRANSITIONS: TransitionTable<LocalAgentStatus, LocalAgentStatus> = {
+  starting: {
+    running: "running",
+    idle: "idle",
+    error: "error",
+    stopped: "stopped",
+  },
+  running: {
+    idle: "idle",
+    error: "error",
+    stopped: "stopped",
+  },
+  idle: {
+    running: "running",
+  },
+  error: {
+    running: "running",
+  },
+  stopped: {
+    running: "running",
+  },
+};
+
+export const LOCAL_AGENT_TURN_TRANSITIONS: TransitionTable<LocalAgentTurnStatus, LocalAgentTurnStatus> = {
+  running: {
+    completed: "completed",
+    failed: "failed",
+    stopped: "stopped",
+  },
+  completed: {},
+  failed: {},
+  stopped: {},
+};
 
 export interface LocalAgentRecord {
   id: string;
@@ -349,9 +384,14 @@ export class LocalAgentStore {
 
     if (!current) throw new Error(`Unknown subagent id: ${id}`);
 
+    const status = patch.status !== undefined && patch.status !== current.status
+      ? transition(LOCAL_AGENT_STATUS_TRANSITIONS, current.status, patch.status, "LocalAgent")
+      : current.status;
+
     const updated: LocalAgentRecord = {
       ...current,
       ...patch,
+      status,
       updatedAt: new Date().toISOString(),
     };
 
@@ -433,7 +473,7 @@ export class LocalAgentStore {
 
       if (!current) throw new Error(`Unknown subagent id: ${agentId}`);
 
-      if (current.status === "running") {
+      if (!canTransition(LOCAL_AGENT_STATUS_TRANSITIONS, current.status, "running")) {
         throw new Error(`Subagent ${agentId} already has a running turn.`);
       }
 
@@ -499,9 +539,16 @@ export class LocalAgentStore {
         throw new Error(`Unknown turn ${turnId} for subagent ${agentId}.`);
       }
 
-      if (turn.status !== "running") {
+      if (!canTransition(LOCAL_AGENT_TURN_TRANSITIONS, turn.status, completion.status)) {
         throw new Error(`Turn ${turnId} for subagent ${agentId} is already ${turn.status}.`);
       }
+
+      const nextTurnStatus = transition(
+        LOCAL_AGENT_TURN_TRANSITIONS,
+        turn.status,
+        completion.status,
+        "LocalAgentTurn",
+      );
 
       const currentAgent = this.getById(agentId);
 
@@ -521,7 +568,7 @@ export class LocalAgentStore {
            where id = ? and agent_id = ?`,
         )
         .run(
-          completion.status,
+          nextTurnStatus,
           completion.status === "completed" ? completion.response ?? null : null,
           completion.status === "completed" ? null : completion.error ?? null,
           completion.status === "completed" ? null : completion.errorCode ?? null,

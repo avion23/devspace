@@ -16,7 +16,8 @@ import { workflowContextHash, workflowHash } from "./workflow-context.js";
 import { runWorkflowScript } from "./workflow-runner.js";
 import { parseWorkflowScript } from "./workflow-script.js";
 import { compileWorkflowSchema, parseWorkflowOutput } from "./workflow-schema.js";
-import type { WorkflowStore } from "./workflow-store.js";
+import { WORKFLOW_RUN_TRANSITIONS, type WorkflowStore } from "./workflow-store.js";
+import { canTransition } from "./fsm.js";
 import {
   WorkflowError, workflowFailure, workflowTerminal,
   type WorkflowAgentOptions, type WorkflowCall, type WorkflowEvent, type WorkflowRun, type WorkflowRunInput, type WorkflowSnapshot,
@@ -187,8 +188,13 @@ export class WorkflowManager {
     const active = this.active.get(id);
 
     if (active) {
-      this.options.store.update(id, { status: "stopping" });
-      active.controller.abort(new WorkflowError("WORKFLOW_CANCELLED", "Workflow cancellation requested."));
+      if (canTransition(WORKFLOW_RUN_TRANSITIONS, run.status, "stopping")) {
+        this.options.store.transitionRun(id, "stopping");
+      }
+
+      if (!workflowTerminal(run.status)) {
+        active.controller.abort(new WorkflowError("WORKFLOW_CANCELLED", "Workflow cancellation requested."));
+      }
     }
 
     return active ? this.get(id, scope) : run;
@@ -201,14 +207,14 @@ export class WorkflowManager {
         if (call.status !== "queued" && call.status !== "running") continue;
         // Recover a crash between durable agent dispatch and saving the turn link.
         const turn = this.options.agents.getTurn(call.agentId, call);
-        this.options.store.updateCall(run.id, call.index, {
-          status: "interrupted", turnId: turn.isOk() ? turn.value?.turnId : call.turnId,
+        this.options.store.transitionCall(run.id, call.index, "interrupted", {
+          turnId: turn.isOk() ? turn.value?.turnId : call.turnId,
           error: { code: "WORKFLOW_INTERRUPTED", message: "Daemon stopped before this call was finalized. Inspect the agent before retrying.", retryable: false },
         });
       }
 
-      this.options.store.update(run.id, {
-        status: "interrupted", error: { code: "WORKFLOW_INTERRUPTED", message: "Daemon stopped. Explicit resume is required; no calls were automatically dispatched.", retryable: false },
+      this.options.store.transitionRun(run.id, "interrupted", {
+        error: { code: "WORKFLOW_INTERRUPTED", message: "Daemon stopped. Explicit resume is required; no calls were automatically dispatched.", retryable: false },
       });
     }
   }
@@ -227,7 +233,13 @@ export class WorkflowManager {
     let failure: WireInput | undefined;
 
     try {
-      this.options.store.update(run.id, { status: "running" });
+      const current = this.options.store.get(run.id);
+
+      if (current && canTransition(WORKFLOW_RUN_TRANSITIONS, current.status, "running")) {
+        this.options.store.transitionRun(run.id, "running");
+      }
+
+      if (controller.signal.aborted) throw controller.signal.reason;
       result = await this.script(active, run.source, run.args, 0);
 
       if (active.pending.size) throw new WorkflowError("UNAWAITED_CALLS", "Workflow returned while agent calls were still pending. Await all calls before returning.");
@@ -240,16 +252,23 @@ export class WorkflowManager {
 
       try {
         if (active.pending.size) {
-          try { this.options.store.update(run.id, { status: "stopping" }); } catch { /* Still stop children if persistence is unavailable. */ }
+          try {
+            const current = this.options.store.get(run.id);
+
+            if (current && canTransition(WORKFLOW_RUN_TRANSITIONS, current.status, "stopping")) {
+              this.options.store.transitionRun(run.id, "stopping");
+            }
+          } catch { /* Still stop children if persistence is unavailable. */ }
         }
 
         await Promise.allSettled(active.pending);
 
         if (!active.unconfirmedStops) {
           const error = failure ? workflowFailure(failure) : undefined;
-          this.options.store.update(run.id, {
-            status: error ? (error.code === "WORKFLOW_CANCELLED" ? "cancelled" : "failed") : "completed",
-            result: error ? undefined : result, error,
+          const terminalStatus = error ? (error.code === "WORKFLOW_CANCELLED" ? "cancelled" : "failed") : "completed";
+          this.options.store.transitionRun(run.id, terminalStatus, {
+            result: error ? undefined : result,
+            error,
           });
         }
       } finally { this.active.delete(run.id); }
@@ -367,7 +386,7 @@ export class WorkflowManager {
 
       if (!turn.value) throw new WorkflowError("WORKFLOW_INTERNAL", "Agent dispatch returned without a durable turn.");
       call.turnId = turn.value.turnId;
-      this.options.store.updateCall(call.runId, call.index, { status: "running", turnId: turn.value.turnId });
+      this.options.store.transitionCall(call.runId, call.index, "running", { turnId: turn.value.turnId });
       this.options.store.event(call.runId, "agent_turn", { index, agentId: call.agentId, turnId: turn.value.turnId, repair: false });
       let response = await this.awaitTurn(active, call, turn.value.turnId);
       let output: JsonValue = jsonValue(response, 262_144, "agent result");
@@ -399,13 +418,13 @@ export class WorkflowManager {
       }
 
       output = jsonValue(output, 262_144, "agent result");
-      this.options.store.updateCall(call.runId, index, { status: "completed", result: output });
+      this.options.store.transitionCall(call.runId, index, "completed", { result: output });
 
       return output;
     } catch (error) {
       // Resolve ownership again if cancellation raced dispatch or the turn-link write.
       await this.stopOwnedCall(active, call);
-      this.options.store.updateCall(call.runId, index, { status: signal.aborted ? "cancelled" : "failed", error: workflowFailure(error) });
+      this.options.store.transitionCall(call.runId, index, signal.aborted ? "cancelled" : "failed", { error: workflowFailure(error) });
 
       if (workflowFailure(error).code === "WORKFLOW_INTERNAL" || workflowFailure(error).code.includes("LIMIT")) this.fatal(active, error);
       throw error;
@@ -464,7 +483,14 @@ export class WorkflowManager {
       this.fatal(active, error);
 
       try {
-        this.options.store.update(active.run.id, { status: "stopping", error: workflowFailure(error) });
+        const current = this.options.store.get(active.run.id);
+
+        if (current && canTransition(WORKFLOW_RUN_TRANSITIONS, current.status, "stopping")) {
+          this.options.store.transitionRun(active.run.id, "stopping", { error: workflowFailure(error) });
+        } else {
+          this.options.store.update(active.run.id, { error: workflowFailure(error) });
+        }
+
         this.options.store.updateCall(call.runId, call.index, { error: workflowFailure(error) });
       } catch { /* Keep ownership in memory until persistence returns or the daemon restarts. */ }
 

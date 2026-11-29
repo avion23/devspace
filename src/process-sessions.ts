@@ -4,11 +4,42 @@ import { spawn } from "node:child_process";
 import { createWriteStream, mkdirSync, readdirSync, statSync, unlinkSync, type WriteStream } from "node:fs";
 import { join } from "node:path";
 import { resolveShellCommand, terminateProcessTree, type KillableProcess } from "./process-platform.js";
+import { canTransition, transition, type TransitionTable } from "./fsm.js";
+
+export type ProcessSessionState =
+  | "spawning"
+  | "running"
+  | "stopping"
+  | "flushing_log"
+  | "completed"
+  | "failed";
+
+export type ProcessSessionEvent =
+  | "spawned"
+  | "stop"
+  | "exited"
+  | "fail"
+  | "log_flushed"
+  | "spawn_failed";
+
+export const PROCESS_SESSION_TRANSITIONS: TransitionTable<ProcessSessionState, ProcessSessionEvent> = {
+  spawning: { spawned: "running", spawn_failed: "failed", exited: "flushing_log", fail: "flushing_log" },
+  running: { stop: "stopping", exited: "flushing_log", fail: "flushing_log" },
+  stopping: { exited: "flushing_log", fail: "flushing_log" },
+  flushing_log: { log_flushed: "completed", fail: "failed" },
+  completed: {},
+  failed: {},
+};
+
+function isSessionActive(state: ProcessSessionState): boolean {
+  return state !== "completed" && state !== "failed";
+}
 
 const DEFAULT_EXEC_YIELD_MS = 10_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
 const DEFAULT_POLL_YIELD_MS = 5_000;
 export const MAX_PROCESS_YIELD_MS = 12_000;
+
 // ChatGPT web has far less per-call headroom than a CLI/editor host; at 10k
 // tokens a handful of build/test logs dominate the conversation. 3k tokens
 // (~12 KB) still carries a command's head plus the tail where errors live,
@@ -16,9 +47,11 @@ export const MAX_PROCESS_YIELD_MS = 12_000;
 export const DEFAULT_MAX_OUTPUT_TOKENS = 3_000;
 const DEFAULT_BUFFER_CHARACTERS = 1_000_000;
 const COMPLETED_SESSION_TTL_MS = 5 * 60 * 1_000;
+
 // How long a session's full-output log survives after the process exits:
 // long enough to inspect it in a follow-up call, short enough to bound disk use.
 const DEFAULT_LOG_RETENTION_MS = 15 * 60 * 1_000;
+
 // Grace between the requested signal and SIGKILL for the owned process group.
 const STOP_ESCALATION_MS = 1_000;
 const DEFAULT_COLUMNS = 80;
@@ -100,7 +133,8 @@ interface ProcessSession {
   loggedBytes: number;
   logStream?: WriteStream;
   logPath?: string;
-  running: boolean;
+  state: ProcessSessionState;
+  exitRecorded: boolean;
   exitCode?: number;
   signal?: string;
   failure?: Error;
@@ -109,8 +143,6 @@ interface ProcessSession {
   deadlineTimer?: NodeJS.Timeout;
   terminationPromise?: Promise<void>;
   terminationComplete: boolean;
-  /** Set once the exit is known and the full-output log is being flushed. */
-  finishing: boolean;
   exitPromise: Promise<void>;
   resolveExit: () => void;
   cleanupTimer?: NodeJS.Timeout;
@@ -304,7 +336,7 @@ export class ProcessOwner {
     this.sessions.add(session);
     void session.exitPromise.then(() => this.sessions.delete(session));
 
-    if (this.terminated && session.running) session.process?.kill("SIGTERM");
+    if (this.terminated && isSessionActive(session.state)) session.process?.kill("SIGTERM");
   }
 
   /**
@@ -315,16 +347,16 @@ export class ProcessOwner {
    */
   async terminate(): Promise<number> {
     this.terminated = true;
-    const running = [...this.sessions].filter((session) => session.running);
+    const running = [...this.sessions].filter((session) => isSessionActive(session.state));
 
     for (const session of running) session.process?.kill("SIGTERM");
 
     if (await allExitWithin(running, OWNER_TERMINATE_GRACE_MS)) return 0;
 
-    for (const session of running) if (session.running) session.process?.kill("SIGKILL");
+    for (const session of running) if (isSessionActive(session.state)) session.process?.kill("SIGKILL");
     await allExitWithin(running, OWNER_KILL_WAIT_MS);
 
-    return running.filter((session) => session.running).length;
+    return running.filter((session) => isSessionActive(session.state)).length;
   }
 }
 
@@ -371,9 +403,17 @@ export class ProcessSessionManager {
       if (input.tty && process.platform !== "win32") await this.startPty(session, input);
       else this.startPipe(session, input);
     } catch (error) {
+      if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "spawn_failed")) {
+        session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, "spawn_failed", "ProcessSession");
+      }
+
       this.discardLog(session);
       this.sessions.delete(session.id);
       throw error;
+    }
+
+    if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "spawned")) {
+      session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, "spawned", "ProcessSession");
     }
 
     owner?.adopt(session);
@@ -381,8 +421,9 @@ export class ProcessSessionManager {
     if (input.timeoutSeconds !== undefined) {
       session.timeoutSeconds = input.timeoutSeconds;
 
-      if (session.running) {
+      if (session.state === "running") {
         session.deadlineTimer = setTimeout(() => {
+          if (session.state !== "running") return;
           session.timedOut = true;
           this.stop(session, "SIGTERM");
         }, Math.max(0, input.timeoutSeconds * 1_000 - (Date.now() - session.startedAt)));
@@ -393,7 +434,7 @@ export class ProcessSessionManager {
 
     const snapshot = this.consume(session, input.maxOutputTokens);
 
-    if (!session.running) this.removeSession(session.id);
+    if (!isSessionActive(session.state)) this.removeSession(session.id);
     this.throwIfFailed(session, snapshot.output);
 
     return snapshot;
@@ -406,7 +447,7 @@ export class ProcessSessionManager {
     const interactionRequested =
       chars.length > 0 || input.columns !== undefined || input.rows !== undefined;
 
-    if (!session.failure && (input.columns !== undefined || input.rows !== undefined)) {
+    if (session.state === "running" && !session.failure && (input.columns !== undefined || input.rows !== undefined)) {
       session.columns = terminalSize(input.columns, session.columns);
       session.rows = terminalSize(input.rows, session.rows);
 
@@ -417,7 +458,7 @@ export class ProcessSessionManager {
       session.process.resize(session.columns, session.rows);
     }
 
-    const interruptRequested = chars.includes("\u0003") && session.running && !session.failure;
+    const interruptRequested = chars.includes("\u0003") && session.state === "running" && !session.failure;
 
     if (interruptRequested) {
       this.stop(session, "SIGINT");
@@ -425,7 +466,7 @@ export class ProcessSessionManager {
 
     const writableChars = chars.replaceAll("\u0003", "");
 
-    if (writableChars && session.running && !session.failure) {
+    if (writableChars && session.state === "running" && !session.failure) {
       try {
         session.process?.write(writableChars);
       } catch (error) {
@@ -433,7 +474,7 @@ export class ProcessSessionManager {
       }
     }
 
-    if ((session.failure || interactionRequested || !session.buffer.hasOutput()) && session.running) {
+    if ((session.failure || interactionRequested || !session.buffer.hasOutput()) && isSessionActive(session.state)) {
       const fallback = interactionRequested ? DEFAULT_INTERACTIVE_YIELD_MS : DEFAULT_POLL_YIELD_MS;
       const yieldTimeMs = boundedInteger(input.yieldTimeMs, fallback, MAX_PROCESS_YIELD_MS);
       await this.waitForExit(session, yieldTimeMs);
@@ -441,7 +482,7 @@ export class ProcessSessionManager {
 
     const snapshot = this.consume(session, input.maxOutputTokens);
 
-    if (!session.running) this.removeSession(session.id);
+    if (!isSessionActive(session.state)) this.removeSession(session.id);
     this.throwIfFailed(session, snapshot.output);
 
     return snapshot;
@@ -450,7 +491,7 @@ export class ProcessSessionManager {
   terminate(workspaceId: string, sessionId: number): void {
     const session = this.getOwnedSession(workspaceId, sessionId);
 
-    if (session.running) this.stop(session, "SIGTERM");
+    if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "stop")) this.stop(session, "SIGTERM");
   }
 
   /** Stops every session and waits for its owned process group to be gone. */
@@ -458,7 +499,7 @@ export class ProcessSessionManager {
     const sessions = [...this.sessions.values()];
 
     for (const session of sessions) {
-      if (session.running) this.stop(session, "SIGTERM");
+      if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "stop")) this.stop(session, "SIGTERM");
     }
 
     await Promise.all(sessions.map(async (session) => {
@@ -472,6 +513,14 @@ export class ProcessSessionManager {
   }
 
   private stop(session: ProcessSession, signal: NodeJS.Signals): void {
+    if (!canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "stop")) return;
+    session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, "stop", "ProcessSession");
+
+    if (session.deadlineTimer) {
+      clearTimeout(session.deadlineTimer);
+      session.deadlineTimer = undefined;
+    }
+
     session.process?.kill(signal);
     // Escalate even if the shell exits: descendants can ignore the signal
     // and keep our pipes open. Shutdown awaits this cleanup too.
@@ -479,7 +528,9 @@ export class ProcessSessionManager {
       setTimeout(() => {
         session.process?.kill("SIGKILL");
         session.process?.closeStdio?.();
+        session.terminationComplete = true;
         resolve();
+        this.maybeBeginLogFlush(session);
       }, STOP_ESCALATION_MS);
     });
   }
@@ -578,10 +629,10 @@ export class ProcessSessionManager {
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
       loggedBytes: 0,
-      running: true,
+      state: "spawning",
+      exitRecorded: false,
       timedOut: false,
       terminationComplete: false,
-      finishing: false,
       exitPromise,
       resolveExit,
     };
@@ -596,6 +647,7 @@ export class ProcessSessionManager {
     const detached = process.platform !== "win32";
     const shellConfig = input.shellConfig;
     const commandFromStdin = shellConfig?.commandTransport === "stdin";
+
     const env = processEnvironment({
       workspaceId: input.workspaceId,
       workspaceRoot: input.workspaceRoot,
@@ -680,50 +732,54 @@ export class ProcessSessionManager {
   }
 
   private finish(session: ProcessSession, exitCode?: number, signal?: string): void {
-    if (!session.running || session.finishing) return;
+    if (session.exitRecorded || session.state === "flushing_log" || !isSessionActive(session.state)) return;
+    session.exitRecorded = true;
+    session.exitCode = exitCode;
+    session.signal = signal;
+    this.maybeBeginLogFlush(session);
+  }
 
-    // Do not publish completion while descendants still have the kill grace.
-    if (session.terminationPromise && !session.terminationComplete) {
-      void session.terminationPromise.then(() => {
-        session.terminationComplete = true;
-        this.finish(session, exitCode, signal);
-      });
+  private maybeBeginLogFlush(session: ProcessSession): void {
+    if (!session.exitRecorded) return;
 
-      return;
+    if (session.state === "stopping" && !session.terminationComplete) return;
+
+    const event: ProcessSessionEvent = session.failure ? "fail" : "exited";
+
+    if (!canTransition(PROCESS_SESSION_TRANSITIONS, session.state, event)) return;
+    session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, event, "ProcessSession");
+
+    if (session.deadlineTimer) {
+      clearTimeout(session.deadlineTimer);
+      session.deadlineTimer = undefined;
     }
 
-    session.finishing = true;
     const logStream = session.logStream;
     session.logStream = undefined;
 
     if (!logStream) {
-      this.complete(session, exitCode, signal);
+      this.complete(session);
 
       return;
     }
 
     // Report the exit only once the log is complete on disk: the model may
     // read it right after seeing running=false.
-    let completed = false;
+    const onDone = () => this.complete(session);
 
-    const complete = () => {
-      if (completed) return;
-      completed = true;
-      this.complete(session, exitCode, signal);
-    };
-
-    logStream.once("close", complete);
-    logStream.once("error", complete);
+    logStream.once("close", onDone);
+    logStream.once("error", onDone);
     logStream.end();
   }
 
-  private complete(session: ProcessSession, exitCode?: number, signal?: string): void {
-    session.running = false;
+  private complete(session: ProcessSession): void {
+    const event: ProcessSessionEvent = session.failure ? "fail" : "log_flushed";
+
+    if (!canTransition(PROCESS_SESSION_TRANSITIONS, session.state, event)) return;
+    session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, event, "ProcessSession");
 
     if (session.deadlineTimer) clearTimeout(session.deadlineTimer);
     session.deadlineTimer = undefined;
-    session.exitCode = exitCode;
-    session.signal = signal;
     session.resolveExit();
 
     if (session.logPath) {
@@ -746,7 +802,7 @@ export class ProcessSessionManager {
   }
 
   private fail(session: ProcessSession, error: WireInput): void {
-    if (!session.running || session.failure) return;
+    if (session.state === "flushing_log" || !isSessionActive(session.state) || session.failure) return;
     session.failure = error instanceof Error ? error : new Error(String(error));
     this.append(session, `${session.failure.message}\n`);
 
@@ -784,6 +840,7 @@ export class ProcessSessionManager {
     const limit = boundedInteger(maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
     const maxCharacters = Math.max(256, limit * 4);
     const buffered = session.buffer.drain(maxCharacters);
+    const running = isSessionActive(session.state);
 
     // The model gets head and tail; this note says where the rest is, so it
     // can rg/sed -n the log instead of rerunning the command.
@@ -794,10 +851,10 @@ export class ProcessSessionManager {
         : "\n... full output was not retained on disk ...";
 
     return {
-      sessionId: session.running ? session.id : undefined,
+      sessionId: running ? session.id : undefined,
       output: buffered.output + logNote,
       outputTruncated: buffered.truncated,
-      running: session.running,
+      running,
       exitCode: session.exitCode,
       signal: session.signal,
       timedOut: session.timedOut,

@@ -5,8 +5,20 @@ import { fork, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WorkflowError, type WorkflowAgentOptions } from "./workflow-types.js";
 import { parseWorkflowScript } from "./workflow-script.js";
+import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
 export type { JsonValue } from "./json-value.js";
+
+export type WorkflowRunnerState = "running" | "draining_events" | "settled_ok" | "settled_err";
+
+export type WorkflowRunnerEvent = "result" | "drained" | "fail";
+
+export const WORKFLOW_RUNNER_TRANSITIONS: TransitionTable<WorkflowRunnerState, WorkflowRunnerEvent> = {
+  running: { result: "draining_events", fail: "settled_err" },
+  draining_events: { drained: "settled_ok", fail: "settled_err" },
+  settled_ok: {},
+  settled_err: {},
+};
 
 export interface WorkflowRunnerLimits {
   timeoutMs: number;
@@ -92,20 +104,21 @@ export async function runWorkflowScript(input: RunWorkflowScriptInput): Promise<
     env: {},
   });
 
-  let settled = false;
+  let state: WorkflowRunnerState = "running";
   let outstanding = 0;
   let eventBytes = 0;
   let eventEntries = 0;
   let stderr = "";
   let eventChain = Promise.resolve();
-  let resultReceived = false;
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (chunk: string) => { stderr = (stderr + chunk).slice(-8_192); });
 
   return await new Promise<JsonValue>((resolve, reject) => {
     const finish = (error?: WireInput, value?: JsonValue) => {
-      if (settled) return;
-      settled = true;
+      const event: WorkflowRunnerEvent = error ? "fail" : "drained";
+
+      if (!canTransition(WORKFLOW_RUNNER_TRANSITIONS, state, event)) return;
+      state = transition(WORKFLOW_RUNNER_TRANSITIONS, state, event, "WorkflowRunner");
       clearTimeout(timer);
       input.signal?.removeEventListener("abort", abort);
       child.removeAllListeners();
@@ -136,7 +149,7 @@ export async function runWorkflowScript(input: RunWorkflowScriptInput): Promise<
     // message is delivered, so report the exit only once the IPC channel has drained.
     child.once("exit", (code, signal) => {
       const report = () => {
-        if (settled || resultReceived) return;
+        if (state !== "running") return;
         const detail = stderr.trim() ? `: ${stderr.trim()}` : "";
         fatal(new WorkflowError(
           "WORKFLOW_RUNNER_EXITED",
@@ -150,7 +163,7 @@ export async function runWorkflowScript(input: RunWorkflowScriptInput): Promise<
       child.once("disconnect", () => { clearTimeout(grace); setImmediate(report); });
     });
     child.on("message", (message: WireInput) => {
-      if (settled || !isRecord(message) || !isJsonString(message.type)) return;
+      if (state !== "running" || !isRecord(message) || !isJsonString(message.type)) return;
 
       if (message.type === "host-call") {
         void handleHostCall(unsafeNarrow<HostCallMessage>(message)).catch(fatal);
@@ -204,7 +217,7 @@ export async function runWorkflowScript(input: RunWorkflowScriptInput): Promise<
           return;
         }
 
-        resultReceived = true;
+        state = transition(WORKFLOW_RUNNER_TRANSITIONS, state, "result", "WorkflowRunner");
         void eventChain.then(() => finish(undefined, result), fatal);
       }
     });

@@ -1,7 +1,57 @@
 import type { WireInput } from "./json-value.js";
 import { openDatabase, transaction, type DatabaseHandle } from "./db/client.js";
 import type { LocalAgentWorkspaceScope } from "./local-agent-store.js";
-import { WorkflowError, type WorkflowCall, type WorkflowEvent, type WorkflowSnapshot } from "./workflow-types.js";
+import { WorkflowError, type WorkflowCall, type WorkflowEvent, type WorkflowSnapshot, type WorkflowStatus } from "./workflow-types.js";
+import { transition, type TransitionTable } from "./fsm.js";
+
+export type WorkflowCallStatus = WorkflowCall["status"];
+
+export const WORKFLOW_RUN_TRANSITIONS: TransitionTable<WorkflowStatus, WorkflowStatus> = {
+  starting: {
+    running: "running",
+    stopping: "stopping",
+    failed: "failed",
+    cancelled: "cancelled",
+    interrupted: "interrupted",
+  },
+  running: {
+    stopping: "stopping",
+    completed: "completed",
+    failed: "failed",
+    cancelled: "cancelled",
+    interrupted: "interrupted",
+  },
+  stopping: {
+    completed: "completed",
+    failed: "failed",
+    cancelled: "cancelled",
+    interrupted: "interrupted",
+  },
+  completed: {},
+  failed: {},
+  cancelled: {},
+  interrupted: {},
+};
+
+export const WORKFLOW_CALL_TRANSITIONS: TransitionTable<WorkflowCallStatus, WorkflowCallStatus> = {
+  queued: {
+    running: "running",
+    completed: "completed",
+    failed: "failed",
+    cancelled: "cancelled",
+    interrupted: "interrupted",
+  },
+  running: {
+    completed: "completed",
+    failed: "failed",
+    cancelled: "cancelled",
+    interrupted: "interrupted",
+  },
+  completed: {},
+  failed: {},
+  cancelled: {},
+  interrupted: {},
+};
 
 /** Durable ownership is written before dispatch; a provider session is never an ownership key. */
 export class WorkflowStore {
@@ -24,7 +74,27 @@ export class WorkflowStore {
 
     return rows.map((row) => decode<WorkflowSnapshot>(row)!);
   }
+  transitionRun(
+    id: string,
+    nextStatus: WorkflowStatus,
+    patch?: Partial<Pick<WorkflowSnapshot, "result" | "error">>,
+  ): WorkflowSnapshot {
+    const run = this.get(id);
+
+    if (!run) throw new WorkflowError("WORKFLOW_NOT_FOUND", `Unknown workflow run: ${id}`);
+    const status = transition(WORKFLOW_RUN_TRANSITIONS, run.status, nextStatus, "WorkflowRun");
+    Object.assign(run, patch, { status, updatedAt: new Date().toISOString() });
+    this.database.sqlite.prepare("update workflow_runs set record_json = ? where id = ?").run(JSON.stringify(run), id);
+
+    return run;
+  }
   update(id: string, patch: Partial<Pick<WorkflowSnapshot, "status" | "result" | "error">>): WorkflowSnapshot {
+    if (patch.status !== undefined) {
+      const { status, ...rest } = patch;
+
+      return this.transitionRun(id, status, rest);
+    }
+
     const run = this.get(id);
 
     if (!run) throw new WorkflowError("WORKFLOW_NOT_FOUND", `Unknown workflow run: ${id}`);
@@ -50,7 +120,29 @@ export class WorkflowStore {
   call(runId: string, index: number): WorkflowCall | undefined {
     return decode<WorkflowCall>(this.database.sqlite.prepare("select record_json from workflow_calls where run_id = ? and call_index = ?").get(runId, index));
   }
+  transitionCall(
+    runId: string,
+    index: number,
+    nextStatus: WorkflowCallStatus,
+    patch?: Partial<Omit<WorkflowCall, "status">>,
+  ): WorkflowCall {
+    const call = this.call(runId, index);
+
+    if (!call) throw new WorkflowError("WORKFLOW_CALL_NOT_FOUND", `Unknown workflow call: ${index}`);
+    const status = transition(WORKFLOW_CALL_TRANSITIONS, call.status, nextStatus, "WorkflowCall");
+    Object.assign(call, patch, { status, updatedAt: new Date().toISOString() });
+    this.database.sqlite.prepare("update workflow_calls set record_json = ? where run_id = ? and call_index = ?")
+      .run(JSON.stringify(call), runId, index);
+
+    return call;
+  }
   updateCall(runId: string, index: number, patch: Partial<WorkflowCall>): WorkflowCall {
+    if (patch.status !== undefined) {
+      const { status, ...rest } = patch;
+
+      return this.transitionCall(runId, index, status, rest);
+    }
+
     const call = this.call(runId, index);
 
     if (!call) throw new WorkflowError("WORKFLOW_CALL_NOT_FOUND", `Unknown workflow call: ${index}`);

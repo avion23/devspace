@@ -3,6 +3,7 @@ import type { JsonObject, WireInput } from "./json-value.js";
 import { createRequire } from "node:module";
 import type { ChildProcessWithoutNullStreams } from "node:child_process";
 import { terminateProcessTree } from "./process-platform.js";
+import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
 const require = createRequire(import.meta.url);
 
@@ -13,6 +14,17 @@ const MAX_RECORD_CHARS = 8 * 1024 * 1024;
 const MAX_STDERR_CHARS = 8 * 1024;
 
 export type PiRpcRecord = JsonObject;
+
+export type ConnectionState = "open" | "closing" | "closed" | "failed";
+
+export type ConnectionEvent = "close" | "closed" | "fail";
+
+export const CONNECTION_TRANSITIONS: TransitionTable<ConnectionState, ConnectionEvent> = {
+  open: { close: "closing", fail: "failed" },
+  closing: { closed: "closed" },
+  closed: {},
+  failed: {},
+};
 
 interface PendingRequest {
   resolve(value: WireInput): void;
@@ -30,7 +42,8 @@ export class PiRpcConnection {
   }> = [];
   private nextRequestId = 0;
   private buffer = "";
-  private closed = false;
+  private state: ConnectionState = "open";
+  private closePromise?: Promise<void>;
   private failure?: Error;
   private stderrTail = "";
 
@@ -47,7 +60,13 @@ export class PiRpcConnection {
     child.once("error", (error) => this.fail(error));
     // "close" (not "exit") so stderr is fully drained before it is reported.
     child.once("close", (code) => {
-      if (this.closed) return;
+      if (this.state === "closing") {
+        this.state = transition(CONNECTION_TRANSITIONS, this.state, "closed", "PiRpcConnection");
+
+        return;
+      }
+
+      if (this.state !== "open") return;
       const stderr = this.stderrTail.trim();
       this.fail(new Error(`Pi RPC process exited with code ${code}.${stderr ? `\n${stderr}` : ""}`));
     });
@@ -143,15 +162,48 @@ export class PiRpcConnection {
   }
 
   isAlive(): boolean {
-    return !this.closed && !this.failure && this.child.exitCode === null;
+    return this.state === "open" && this.child.exitCode === null;
   }
 
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
+  get connectionState(): ConnectionState {
+    return this.state;
+  }
+
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+
+    const alreadyClosed = this.state === "closed";
+
+    if (canTransition(CONNECTION_TRANSITIONS, this.state, "close")) {
+      this.state = transition(CONNECTION_TRANSITIONS, this.state, "close", "PiRpcConnection");
+    }
+
+    this.rejectPending(new Error("Pi RPC process closed."));
+
+    if (alreadyClosed || this.child.exitCode !== null) {
+      if (canTransition(CONNECTION_TRANSITIONS, this.state, "closed")) {
+        this.state = transition(CONNECTION_TRANSITIONS, this.state, "closed", "PiRpcConnection");
+      }
+
+      this.closePromise = Promise.resolve();
+
+      return this.closePromise;
+    }
+
     const detached = process.platform !== "win32";
     terminateProcessTree(this.child, "SIGTERM", detached);
-    this.fail(new Error("Pi RPC process closed."));
+
+    this.closePromise = new Promise<void>((resolve) => {
+      this.child.once("close", () => {
+        if (canTransition(CONNECTION_TRANSITIONS, this.state, "closed")) {
+          this.state = transition(CONNECTION_TRANSITIONS, this.state, "closed", "PiRpcConnection");
+        }
+
+        resolve();
+      });
+    });
+
+    return this.closePromise;
   }
 
   private async write(record: PiRpcRecord): Promise<void> {
@@ -216,14 +268,19 @@ export class PiRpcConnection {
   }
 
   private assertOpen(): void {
-    if (this.failure) throw this.failure;
+    if (this.state === "failed") throw this.failure ?? new Error("Pi RPC process failed.");
 
-    if (this.closed) throw new Error("Pi RPC process is closed.");
+    if (this.state !== "open") throw new Error("Pi RPC process is closed.");
   }
 
   private fail(error: Error): void {
-    if (!this.failure) this.failure = error;
+    if (!canTransition(CONNECTION_TRANSITIONS, this.state, "fail")) return;
+    this.state = transition(CONNECTION_TRANSITIONS, this.state, "fail", "PiRpcConnection");
+    this.failure = error;
+    this.rejectPending(error);
+  }
 
+  private rejectPending(error: Error): void {
     for (const [id, pending] of this.pending) {
       this.pending.delete(id);
       clearTimeout(pending.timer);

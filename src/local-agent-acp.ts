@@ -36,6 +36,18 @@ import type {
   LocalAgentWriteMode,
 } from "./local-agent-runtime.js";
 import { resolveExecutableCommand } from "./local-agent-command.js";
+import { canTransition, transition, type TransitionTable } from "./fsm.js";
+
+export type ConnectionState = "open" | "closing" | "closed" | "failed";
+
+export type ConnectionEvent = "close" | "closed" | "fail";
+
+export const CONNECTION_TRANSITIONS: TransitionTable<ConnectionState, ConnectionEvent> = {
+  open: { close: "closing", fail: "failed" },
+  closing: { closed: "closed" },
+  closed: {},
+  failed: {},
+};
 
 export type AcpFlavor = "cursor" | "copilot" | "grok" | "generic";
 
@@ -127,8 +139,8 @@ export class AcpRuntime implements LocalAgentRuntime {
   private readonly env: NodeJS.ProcessEnv;
   private readonly activeSessions = new Set<string>();
   private promptSequence = 0;
-  private alive = true;
-  private closed = false;
+  private state: ConnectionState = "open";
+  private closePromise?: Promise<void>;
 
   constructor(options: AcpRuntimeOptions, connection: AcpConnectionLike) {
     this.flavor = options.flavor;
@@ -144,19 +156,28 @@ export class AcpRuntime implements LocalAgentRuntime {
     this.stderrTail = options.stderrTail;
     this.env = options.env;
     this.cancelGraceMs = options.cancelGraceMs ?? ACP_CANCEL_GRACE_MS;
-    void this.connection.closed.then(() => {
-      if (!this.closed) this.alive = false;
+
+    const onUnexpectedClose = () => {
+      if (canTransition(CONNECTION_TRANSITIONS, this.state, "fail")) {
+        this.state = transition(CONNECTION_TRANSITIONS, this.state, "fail", "AcpRuntime");
+      }
+
       this.grokCompletionRegistry?.rejectAll(new Error(`${acpAgentName(this.flavor)} connection closed.`));
-    }).catch(() => {
-      if (!this.closed) this.alive = false;
-      this.grokCompletionRegistry?.rejectAll(new Error(`${acpAgentName(this.flavor)} connection closed.`));
-    });
+    };
+
+    void this.connection.closed.then(onUnexpectedClose, onUnexpectedClose);
     this.child?.once("exit", () => {
-      this.alive = false;
+      if (canTransition(CONNECTION_TRANSITIONS, this.state, "fail")) {
+        this.state = transition(CONNECTION_TRANSITIONS, this.state, "fail", "AcpRuntime");
+      }
+
       this.connection.close(new Error(`${acpAgentName(this.flavor)} process exited.`));
     });
     this.child?.once("error", (error) => {
-      this.alive = false;
+      if (canTransition(CONNECTION_TRANSITIONS, this.state, "fail")) {
+        this.state = transition(CONNECTION_TRANSITIONS, this.state, "fail", "AcpRuntime");
+      }
+
       this.connection.close(error);
     });
   }
@@ -311,29 +332,42 @@ export class AcpRuntime implements LocalAgentRuntime {
   }
 
   isAlive(): boolean {
-    return this.alive && !this.closed && (!this.child || (this.child.exitCode === null && !this.child.killed));
+    return this.state === "open" && (!this.child || (this.child.exitCode === null && !this.child.killed));
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    this.alive = false;
-    this.queues.clear();
-    this.liveSessions.clear();
-    this.sessionWriteModes.clear();
-    this.sessionMetadata.clear();
-    this.activeSessions.clear();
-    this.grokCompletionRegistry?.rejectAll(new Error(`${acpAgentName(this.flavor)} runtime closed.`));
-    this.connection.close(new Error(`${acpAgentName(this.flavor)} runtime closed.`));
+    if (this.closePromise) return this.closePromise;
 
-    if (this.child && this.child.exitCode === null) {
-      const detached = process.platform !== "win32";
-      terminateProcessTree(this.child, "SIGTERM", detached);
+    if (this.state === "closed") return;
 
-      if (!await waitForProcessExit(this.child, 1_000)) {
-        terminateProcessTree(this.child, "SIGKILL", detached);
-      }
+    if (canTransition(CONNECTION_TRANSITIONS, this.state, "close")) {
+      this.state = transition(CONNECTION_TRANSITIONS, this.state, "close", "AcpRuntime");
     }
+
+    this.closePromise = (async () => {
+      this.queues.clear();
+      this.liveSessions.clear();
+      this.sessionWriteModes.clear();
+      this.sessionMetadata.clear();
+      this.activeSessions.clear();
+      this.grokCompletionRegistry?.rejectAll(new Error(`${acpAgentName(this.flavor)} runtime closed.`));
+      this.connection.close(new Error(`${acpAgentName(this.flavor)} runtime closed.`));
+
+      if (this.child && this.child.exitCode === null) {
+        const detached = process.platform !== "win32";
+        terminateProcessTree(this.child, "SIGTERM", detached);
+
+        if (!await waitForProcessExit(this.child, 1_000)) {
+          terminateProcessTree(this.child, "SIGKILL", detached);
+        }
+      }
+
+      if (canTransition(CONNECTION_TRANSITIONS, this.state, "closed")) {
+        this.state = transition(CONNECTION_TRANSITIONS, this.state, "closed", "AcpRuntime");
+      }
+    })();
+
+    return this.closePromise;
   }
 
   /** Opens a throwaway read-only session in `workspaceRoot` to read the models the agent offers there. */

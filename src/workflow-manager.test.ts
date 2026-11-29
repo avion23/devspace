@@ -315,13 +315,15 @@ test("restart reconciliation preserves durable ownership without dispatching int
   const f = await fixture(async () => "done");
 
   try {
-    const run = await f.workflows.run({ ...f.scope, source: "return null;" });
-    await f.workflows.wait(run.id, f.scope);
+    const run = { id: "wf_interrupted" };
+    f.store.create({
+      id: run.id, ...f.scope, name: "interrupted", source: "return null;", args: {}, contextHash: "ctx",
+      writeMode: "read_only", concurrency: 1, status: "running", createdAt: "now", updatedAt: "now", callCount: 0,
+    });
     f.store.addCall({ runId: run.id, index: 0, agentId: "agt_interrupted", status: "queued", prompt: "pending",
       options: { target: "codex", writeMode: "read_only" }, fingerprint: "old", ...f.scope, createdAt: "now", updatedAt: "now" });
     const child = unwrap(await f.agents.start({ ...f.scope, agentId: "agt_interrupted", target: "codex", prompt: "done", writeMode: "read_only" }));
     await f.agents.wait([child.id], f.scope);
-    f.store.update(run.id, { status: "running" });
     f.workflows.reconcile();
     assert.equal(f.workflows.get(run.id, f.scope).status, "interrupted");
     const recovered = f.workflows.call(run.id, 0, f.scope);

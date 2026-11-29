@@ -15,9 +15,46 @@ import type {
   LocalAgentRuntimeContext,
 } from "./local-agent-runtime.js";
 import type { LocalAgentDriverKind } from "./local-agent-provider.js";
+import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
 const DEFAULT_IDLE_TIMEOUT_MS = 5 * 60_000;
 const DEFAULT_SESSION_IDLE_TIMEOUT_MS = 60_000;
+
+export type PoolState = "open" | "closing" | "closed";
+
+export type PoolEvent = "close" | "closed";
+
+export const POOL_TRANSITIONS: TransitionTable<PoolState, PoolEvent> = {
+  open: { close: "closing" },
+  closing: { closed: "closed" },
+  closed: {},
+};
+
+export type RuntimeEntryState = "creating" | "ready" | "draining" | "force_closing" | "closed";
+
+export type RuntimeEntryEvent = "created" | "create_failed" | "drain" | "force_close" | "closed";
+
+export const RUNTIME_ENTRY_TRANSITIONS: TransitionTable<RuntimeEntryState, RuntimeEntryEvent> = {
+  creating: { created: "ready", create_failed: "closed", drain: "draining", force_close: "force_closing" },
+  ready: { drain: "draining", force_close: "force_closing" },
+  draining: { force_close: "force_closing", closed: "closed" },
+  force_closing: { closed: "closed" },
+  closed: {},
+};
+
+export type SessionEntryState = "active" | "idle" | "releasing";
+
+export type SessionEntryEvent = "acquire" | "idle" | "release" | "release_failed";
+
+export const SESSION_ENTRY_TRANSITIONS: TransitionTable<SessionEntryState, SessionEntryEvent> = {
+  active: { idle: "idle", release: "releasing" },
+  idle: { acquire: "active", release: "releasing" },
+  releasing: { release_failed: "idle" },
+};
+
+function isEntryClosing(state: RuntimeEntryState): boolean {
+  return state === "draining" || state === "force_closing" || state === "closed";
+}
 
 export interface LocalAgentRuntimePoolLogger {
   (level: "info" | "warn" | "error", event: string, fields: JsonObject): void;
@@ -30,16 +67,18 @@ interface RuntimeEntry {
   readonly sessionIdleTimeoutMs: number;
   readonly createPromise: Promise<BetterResult<LocalAgentRuntime, AgentProviderError>>;
   runtime?: LocalAgentRuntime;
+  state: RuntimeEntryState;
   activeRuns: number;
   lastUsedAt: number;
   closePromise?: Promise<void>;
+  shutdownRequested: boolean;
   idleTimer?: NodeJS.Timeout;
-  closing: boolean;
   readonly sessions: Map<string, SessionEntry>;
   readonly activeRunWaiters: Set<() => void>;
 }
 
 interface SessionEntry {
+  state: SessionEntryState;
   activeRuns: number;
   lastUsedAt: number;
   releasePromise?: Promise<void>;
@@ -61,7 +100,7 @@ export class LocalAgentRuntimePool {
   private readonly now: () => number;
   private readonly logger?: LocalAgentRuntimePoolLogger;
   private readonly sessionIdleTimeoutMs: number;
-  private closing = false;
+  private state: PoolState = "open";
   private closePromise?: Promise<void>;
 
   constructor(options: LocalAgentRuntimePoolOptions = {}) {
@@ -80,7 +119,7 @@ export class LocalAgentRuntimePool {
     input: LocalAgentRunInput,
     inputCallbacks?: LocalAgentRunCallbacks,
   ): Promise<BetterResult<LocalAgentRunResult, AgentProviderError>> {
-    if (this.closing) return Result.err(poolClosedError(driver, context));
+    if (this.state !== "open") return Result.err(poolClosedError(driver, context));
 
     let acquired = await this.acquire(driver, context);
 
@@ -122,13 +161,18 @@ export class LocalAgentRuntimePool {
       while (true) {
         const existing = entry.sessions.get(providerSessionId);
 
-        if (existing?.releasePromise) {
+        if (existing?.state === "releasing" && existing.releasePromise) {
           await existing.releasePromise;
           continue;
         }
 
-        if (entry.closing) return poolClosedError(driver, context);
-        const session = existing ?? { activeRuns: 0, lastUsedAt: this.now() };
+        if (isEntryClosing(entry.state)) return poolClosedError(driver, context);
+        const session: SessionEntry = existing ?? { state: "idle", activeRuns: 0, lastUsedAt: this.now() };
+
+        if (session.state === "idle") {
+          session.state = transition(SESSION_ENTRY_TRANSITIONS, session.state, "acquire", "SessionEntry");
+        }
+
         sessionIds.add(providerSessionId);
         session.activeRuns += 1;
         session.lastUsedAt = this.now();
@@ -225,6 +269,11 @@ export class LocalAgentRuntimePool {
 
         if (!session) continue;
         session.activeRuns = Math.max(0, session.activeRuns - 1);
+
+        if (session.activeRuns === 0 && canTransition(SESSION_ENTRY_TRANSITIONS, session.state, "idle")) {
+          session.state = transition(SESSION_ENTRY_TRANSITIONS, session.state, "idle", "SessionEntry");
+        }
+
         session.lastUsedAt = this.now();
       }
 
@@ -237,7 +286,7 @@ export class LocalAgentRuntimePool {
 
       entry.lastUsedAt = this.now();
 
-      if (entry.activeRuns === 0 && !entry.closing) this.scheduleIdleClose(entry);
+      if (entry.activeRuns === 0 && entry.state === "ready") this.scheduleIdleClose(entry);
     }
   }
 
@@ -263,7 +312,7 @@ export class LocalAgentRuntimePool {
     const evictions: Promise<void>[] = [];
 
     for (const entry of this.entries.values()) {
-      if (entry.closing || !entry.runtime) continue;
+      if (entry.state !== "ready" || !entry.runtime) continue;
       await this.releaseIdleSessions(entry, now);
 
       if (entry.activeRuns === 0 && now - entry.lastUsedAt >= entry.idleTimeoutMs) {
@@ -276,11 +325,19 @@ export class LocalAgentRuntimePool {
 
   async close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
-    this.closing = true;
+
+    if (canTransition(POOL_TRANSITIONS, this.state, "close")) {
+      this.state = transition(POOL_TRANSITIONS, this.state, "close", "LocalAgentRuntimePool");
+    }
+
     const entries = Array.from(this.entries.values());
     this.entries.clear();
     this.closePromise = Promise.allSettled(entries.map((entry) => this.closeEntry(entry, "server_shutdown")))
-      .then(() => undefined);
+      .then(() => {
+        if (canTransition(POOL_TRANSITIONS, this.state, "closed")) {
+          this.state = transition(POOL_TRANSITIONS, this.state, "closed", "LocalAgentRuntimePool");
+        }
+      });
 
     return this.closePromise;
   }
@@ -298,7 +355,7 @@ export class LocalAgentRuntimePool {
     while (true) {
       const existing = this.entries.get(key);
 
-      if (existing && !existing.closing) {
+      if (existing && !isEntryClosing(existing.state)) {
         if (!existing.runtime || existing.runtime.isAlive()) {
           this.clearIdleTimer(existing);
 
@@ -315,8 +372,8 @@ export class LocalAgentRuntimePool {
           if (created.isErr()) return created;
 
           if (
-            !this.closing &&
-            !existing.closing &&
+            this.state === "open" &&
+            existing.state === "ready" &&
             this.entries.get(key) === existing &&
             existing.runtime?.isAlive()
           ) {
@@ -328,7 +385,7 @@ export class LocalAgentRuntimePool {
         continue;
       }
 
-      if (this.closing) return Result.err(poolClosedError(driver, context));
+      if (this.state !== "open") return Result.err(poolClosedError(driver, context));
 
       let entry!: RuntimeEntry;
 
@@ -336,6 +393,10 @@ export class LocalAgentRuntimePool {
         .then(() => driver.createRuntime(context))
         .then((result) => {
           if (result.isErr()) {
+            if (canTransition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "create_failed")) {
+              entry.state = transition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "create_failed", "RuntimeEntry");
+            }
+
             if (this.entries.get(key) === entry) this.entries.delete(key);
 
             return result;
@@ -344,6 +405,11 @@ export class LocalAgentRuntimePool {
           const runtime = result.value;
           entry.runtime = runtime;
           entry.lastUsedAt = this.now();
+
+          if (canTransition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "created")) {
+            entry.state = transition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "created", "RuntimeEntry");
+          }
+
           this.log("info", "harness_runtime_started", {
             provider: driver.provider,
             runtimeKeyHash: hashRuntimeKey(key),
@@ -353,6 +419,10 @@ export class LocalAgentRuntimePool {
           return result;
         })
         .catch((error) => {
+          if (canTransition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "create_failed")) {
+            entry.state = transition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "create_failed", "RuntimeEntry");
+          }
+
           if (this.entries.get(key) === entry) this.entries.delete(key);
           throw error;
         });
@@ -363,9 +433,10 @@ export class LocalAgentRuntimePool {
         idleTimeoutMs: driver.runtimePolicy.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS,
         sessionIdleTimeoutMs: driver.runtimePolicy.sessionIdleTimeoutMs ?? this.sessionIdleTimeoutMs,
         createPromise,
+        state: "creating",
         activeRuns: 0,
         lastUsedAt: this.now(),
-        closing: false,
+        shutdownRequested: false,
         sessions: new Map(),
         activeRunWaiters: new Set(),
       };
@@ -374,7 +445,7 @@ export class LocalAgentRuntimePool {
 
       if (created.isErr()) return created;
 
-      if (this.closing || entry.closing || this.entries.get(key) !== entry) {
+      if (this.state !== "open" || entry.state !== "ready" || this.entries.get(key) !== entry) {
         await this.closeEntry(entry, "pool_shutdown_during_creation");
 
         return Result.err(poolClosedError(driver, context));
@@ -413,34 +484,77 @@ export class LocalAgentRuntimePool {
   }
 
   private async closeEntry(entry: RuntimeEntry, reason: string): Promise<void> {
-    if (entry.closePromise) return entry.closePromise;
-    entry.closing = true;
+    const force = reason === "server_shutdown" || reason === "runtime_crashed" || reason === "runtime_not_alive";
+
+    if (reason === "server_shutdown") entry.shutdownRequested = true;
+
+    if (entry.closePromise) {
+      if (force && canTransition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "force_close")) {
+        entry.state = transition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "force_close", "RuntimeEntry");
+
+        for (const resolve of entry.activeRunWaiters) resolve();
+        entry.activeRunWaiters.clear();
+      }
+
+      return entry.closePromise;
+    }
+
+    const event: RuntimeEntryEvent = force ? "force_close" : "drain";
+
+    if (canTransition(RUNTIME_ENTRY_TRANSITIONS, entry.state, event)) {
+      entry.state = transition(RUNTIME_ENTRY_TRANSITIONS, entry.state, event, "RuntimeEntry");
+    }
+
     this.clearIdleTimer(entry);
     entry.closePromise = (async () => {
-      let runtime: LocalAgentRuntime | undefined;
-
       try {
-        const created = await entry.createPromise;
+        let runtime: LocalAgentRuntime | undefined;
 
-        if (created.isErr()) return;
-        runtime = created.value;
-      } catch {
-        return;
-      }
+        try {
+          const created = await entry.createPromise;
 
-      if (!runtime) return;
+          if (created.isErr()) return;
+          runtime = created.value;
+        } catch {
+          return;
+        }
 
-      if (reason !== "server_shutdown" && reason !== "runtime_crashed" && reason !== "runtime_not_alive") {
-        await this.waitForNoActiveRuns(entry);
-      }
+        if (!runtime) return;
 
-      if (reason === "server_shutdown") {
-        // Shutdown is terminal for the provider runtime. Closing it first
-        // aborts stuck turns and avoids waiting forever before process cleanup.
-        // Do not start new individual releases here: that would race an active
-        // turn, and the provider runtime owns their final cleanup. Existing
-        // idle-release work is awaited so provider cleanup never overlaps it.
-        await this.waitForSessionReleases(entry);
+        if (entry.state === "draining") {
+          await this.waitForNoActiveRuns(entry);
+        }
+
+        if (entry.shutdownRequested) {
+          // Shutdown is terminal for the provider runtime. Closing it first
+          // aborts stuck turns and avoids waiting forever before process cleanup.
+          // Do not start new individual releases here: that would race an active
+          // turn, and the provider runtime owns their final cleanup. Existing
+          // idle-release work is awaited so provider cleanup never overlaps it.
+          await this.waitForSessionReleases(entry);
+
+          try {
+            await runtime.close();
+            this.log("info", "harness_runtime_closed", {
+              provider: entry.driver.provider,
+              runtimeKeyHash: hashRuntimeKey(entry.key),
+              reason: "server_shutdown",
+            });
+          } catch (error) {
+            this.log("warn", "harness_runtime_close_failed", {
+              provider: entry.driver.provider,
+              runtimeKeyHash: hashRuntimeKey(entry.key),
+              reason: "server_shutdown",
+              error: errorMessage(error),
+            });
+          }
+
+          entry.sessions.clear();
+
+          return;
+        }
+
+        await this.releaseSessions(entry, runtime, reason);
 
         try {
           await runtime.close();
@@ -456,30 +570,12 @@ export class LocalAgentRuntimePool {
             reason,
             error: errorMessage(error),
           });
+          throw error;
         }
-
-        entry.sessions.clear();
-
-        return;
-      }
-
-      await this.releaseSessions(entry, runtime, reason);
-
-      try {
-        await runtime.close();
-        this.log("info", "harness_runtime_closed", {
-          provider: entry.driver.provider,
-          runtimeKeyHash: hashRuntimeKey(entry.key),
-          reason,
-        });
-      } catch (error) {
-        this.log("warn", "harness_runtime_close_failed", {
-          provider: entry.driver.provider,
-          runtimeKeyHash: hashRuntimeKey(entry.key),
-          reason,
-          error: errorMessage(error),
-        });
-        throw error;
+      } finally {
+        if (canTransition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "closed")) {
+          entry.state = transition(RUNTIME_ENTRY_TRANSITIONS, entry.state, "closed", "RuntimeEntry");
+        }
       }
     })();
 
@@ -490,7 +586,7 @@ export class LocalAgentRuntimePool {
     const releases: Promise<void>[] = [];
 
     for (const [providerSessionId, session] of entry.sessions) {
-      if (session.activeRuns > 0 || now - session.lastUsedAt < entry.sessionIdleTimeoutMs) continue;
+      if (session.state !== "idle" || now - session.lastUsedAt < entry.sessionIdleTimeoutMs) continue;
       releases.push(this.releaseSession(entry, providerSessionId));
     }
 
@@ -519,9 +615,12 @@ export class LocalAgentRuntimePool {
 
     if (!runtime || !session) return;
 
-    if (entry.closing && reason === "idle_timeout") return;
+    if (isEntryClosing(entry.state) && reason === "idle_timeout") return;
 
-    if (session.releasePromise) return session.releasePromise;
+    if (session.state === "releasing" && session.releasePromise) return session.releasePromise;
+
+    if (!canTransition(SESSION_ENTRY_TRANSITIONS, session.state, "release")) return;
+    session.state = transition(SESSION_ENTRY_TRANSITIONS, session.state, "release", "SessionEntry");
 
     const releasePromise = (async () => {
       try {
@@ -546,7 +645,13 @@ export class LocalAgentRuntimePool {
     try {
       await releasePromise;
     } finally {
-      if (entry.sessions.get(providerSessionId) === session) session.releasePromise = undefined;
+      if (entry.sessions.get(providerSessionId) === session) {
+        session.releasePromise = undefined;
+
+        if (session.activeRuns === 0 && canTransition(SESSION_ENTRY_TRANSITIONS, session.state, "release_failed")) {
+          session.state = transition(SESSION_ENTRY_TRANSITIONS, session.state, "release_failed", "SessionEntry");
+        }
+      }
     }
   }
 

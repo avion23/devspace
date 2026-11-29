@@ -51,11 +51,25 @@ import type {
 import type { LocalAgentRecord, LocalAgentWorkspaceScope } from "./local-agent-store.js";
 import { WORKFLOWS_ENV } from "./workflow-flag.js";
 import { WorkflowError, type WorkflowCall, type WorkflowEvent, type WorkflowRun, type WorkflowRunInput } from "./workflow-types.js";
+import { canTransition, transition, type TransitionTable } from "./fsm.js";
+
+export type DaemonState = "unstarted" | "starting" | "ready" | "stopping" | "stopped";
+
+export type DaemonEvent = "start" | "ready" | "start_failed" | "stop" | "stopped";
+
+export const DAEMON_TRANSITIONS: TransitionTable<DaemonState, DaemonEvent> = {
+  unstarted: { start: "starting", stop: "stopped" },
+  starting: { ready: "ready", start_failed: "unstarted", stop: "stopping" },
+  ready: { stop: "stopping" },
+  stopping: { stopped: "stopped" },
+  stopped: {},
+};
 
 const MAX_REQUEST_BYTES = 512 * 1024;
 
 /** Recorded in daemon_stopping so every stop in agentd.log says why. */
 export type LocalAgentDaemonStopReason = "idle_timeout" | "stop_requested" | "SIGINT" | "SIGTERM";
+
 const DEFAULT_DAEMON_IDLE_SHUTDOWN_MS = 30_000;
 const DEFAULT_IDLE_CHECK_INTERVAL_MS = 1_000;
 const DEFAULT_REQUEST_READ_TIMEOUT_MS = 5_000;
@@ -133,10 +147,10 @@ export class LocalAgentDaemon {
   private server?: NetServer;
   private idleTimer?: NodeJS.Timeout;
   private idleSince?: number;
+  private state: DaemonState = "unstarted";
+  private startPromise?: Promise<LocalAgentDaemonStatus>;
   private closePromise?: Promise<void>;
   private startedAt?: string;
-  private accepting = false;
-  private stopping = false;
   private activeTurnRequests = 0;
   private authToken?: string;
   private ownsLock = false;
@@ -171,64 +185,93 @@ export class LocalAgentDaemon {
   }
 
   async start(): Promise<LocalAgentDaemonStatus> {
-    if (this.server) return this.status();
-    ensureLocalAgentDaemonStateDir(this.paths.stateDir);
-    let lockAcquired = false;
+    if (this.state === "ready") return this.status();
 
-    try {
-      this.lock.acquire();
-      lockAcquired = true;
-      this.ownsLock = true;
-      this.authToken = ensureLocalAgentDaemonSecret(this.paths);
-      await this.onLockAcquired?.();
+    if (this.state === "starting" && this.startPromise) return this.startPromise;
 
-      if (process.platform !== "win32") rmSync(this.paths.socketPath, { force: true });
-      const server = createServer((socket) => this.handleConnection(socket));
-      this.server = server;
-      await listen(server, this.paths.endpoint);
-
-      if (process.platform !== "win32") chmodSync(this.paths.socketPath, 0o600);
-      this.startedAt = new Date(this.now()).toISOString();
-      this.accepting = true;
-      this.stopping = false;
-      this.idleTimer = setInterval(() => {
-        void this.maintainIdle().catch((error) => {
-          writeLocalAgentDaemonLog(this.paths, "warn", "daemon_idle_check_failed", {
-            error: errorMessage(error),
-          });
-        });
-      }, this.idleCheckIntervalMs);
-      this.idleTimer.unref();
-      writeLocalAgentDaemonLog(this.paths, "info", "daemon_started", { pid: process.pid });
-
-      return this.status();
-    } catch (error) {
-      // Tear down everything this attempt created while it still owns the
-      // lock; releasing first would let a new daemon publish files we delete.
-      this.accepting = false;
-
-      if (this.idleTimer) clearInterval(this.idleTimer);
-
-      for (const socket of this.sockets) socket.destroy();
-      this.sockets.clear();
-      await closeServer(this.server).catch(() => undefined);
-      this.server = undefined;
-      this.startedAt = undefined;
-      this.authToken = undefined;
-
-      if (lockAcquired) {
-        try {
-          removeLocalAgentDaemonFiles(this.paths);
-        } catch {
-          // A cleanup failure must not replace the startup failure.
-        } finally {
-          this.ownsLock = false;
-          this.lock.release();
-        }
-      }
-
-      throw error;
+    if (this.state === "stopping" || this.state === "stopped") {
+      throw new Error("Local agent daemon is stopping or stopped and cannot be started.");
     }
+
+    this.state = transition(DAEMON_TRANSITIONS, this.state, "start", "LocalAgentDaemon");
+
+    const attempt = (async () => {
+      ensureLocalAgentDaemonStateDir(this.paths.stateDir);
+      let lockAcquired = false;
+
+      try {
+        this.lock.acquire();
+        lockAcquired = true;
+        this.ownsLock = true;
+        this.authToken = ensureLocalAgentDaemonSecret(this.paths);
+        await this.onLockAcquired?.();
+
+        if (this.state !== "starting") {
+          throw new Error("Local agent daemon was stopped during startup.");
+        }
+
+        if (process.platform !== "win32") rmSync(this.paths.socketPath, { force: true });
+        const server = createServer((socket) => this.handleConnection(socket));
+        this.server = server;
+        await listen(server, this.paths.endpoint);
+
+        if (this.state !== "starting") {
+          throw new Error("Local agent daemon was stopped during startup.");
+        }
+
+        if (process.platform !== "win32") chmodSync(this.paths.socketPath, 0o600);
+        this.startedAt = new Date(this.now()).toISOString();
+        this.state = transition(DAEMON_TRANSITIONS, this.state, "ready", "LocalAgentDaemon");
+        this.idleTimer = setInterval(() => {
+          void this.maintainIdle().catch((error) => {
+            writeLocalAgentDaemonLog(this.paths, "warn", "daemon_idle_check_failed", {
+              error: errorMessage(error),
+            });
+          });
+        }, this.idleCheckIntervalMs);
+        this.idleTimer.unref();
+        writeLocalAgentDaemonLog(this.paths, "info", "daemon_started", { pid: process.pid });
+
+        return this.status();
+      } catch (error) {
+        // Tear down everything this attempt created while it still owns the
+        // lock; releasing first would let a new daemon publish files we delete.
+        if (this.idleTimer) {
+          clearInterval(this.idleTimer);
+          this.idleTimer = undefined;
+        }
+
+        for (const socket of this.sockets) socket.destroy();
+        this.sockets.clear();
+        await closeServer(this.server).catch(() => undefined);
+        this.server = undefined;
+        this.startedAt = undefined;
+        this.authToken = undefined;
+
+        if (lockAcquired) {
+          try {
+            removeLocalAgentDaemonFiles(this.paths);
+          } catch {
+            // A cleanup failure must not replace the startup failure.
+          } finally {
+            this.ownsLock = false;
+            this.lock.release();
+          }
+        }
+
+        if (canTransition(DAEMON_TRANSITIONS, this.state, "start_failed")) {
+          this.state = transition(DAEMON_TRANSITIONS, this.state, "start_failed", "LocalAgentDaemon");
+        }
+
+        throw error;
+      } finally {
+        this.startPromise = undefined;
+      }
+    })();
+
+    this.startPromise = attempt;
+
+    return attempt;
   }
 
   status(): LocalAgentDaemonStatus {
@@ -236,7 +279,7 @@ export class LocalAgentDaemon {
 
     return {
       version: `${DEVSPACE_VERSION}-${FORK_REVISION}`,
-      state: this.stopping ? "stopping" : "ready",
+      state: this.state === "stopping" || this.state === "stopped" ? "stopping" : "ready",
       protocolVersion: LOCAL_AGENT_DAEMON_PROTOCOL_VERSION,
       pid: process.pid,
       endpoint: this.paths.endpoint,
@@ -253,12 +296,29 @@ export class LocalAgentDaemon {
   async close(reason: LocalAgentDaemonStopReason = "stop_requested"): Promise<void> {
     if (this.closePromise) return this.closePromise;
 
-    if (!this.ownsLock && !this.server) return;
-    this.accepting = false;
-    this.stopping = true;
+    if (this.state === "stopped") return;
 
-    if (this.idleTimer) clearInterval(this.idleTimer);
+    if (this.state === "unstarted") {
+      this.state = transition(DAEMON_TRANSITIONS, this.state, "stop", "LocalAgentDaemon");
+      this.closePromise = Promise.resolve();
+
+      return this.closePromise;
+    }
+
+    const inFlightStart = this.startPromise;
+
+    if (canTransition(DAEMON_TRANSITIONS, this.state, "stop")) {
+      this.state = transition(DAEMON_TRANSITIONS, this.state, "stop", "LocalAgentDaemon");
+    }
+
+    if (this.idleTimer) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = undefined;
+    }
+
     this.closePromise = (async () => {
+      if (inFlightStart) await inFlightStart.catch(() => undefined);
+
       writeLocalAgentDaemonLog(this.paths, "info", "daemon_stopping", {
         reason,
         activeTurns: this.manager.activeTurnCount,
@@ -297,11 +357,20 @@ export class LocalAgentDaemon {
         });
       }
 
-      removeLocalAgentDaemonFiles(this.paths);
-      this.lock.release();
+      if (this.ownsLock) {
+        removeLocalAgentDaemonFiles(this.paths);
+        this.ownsLock = false;
+        this.lock.release();
+      }
+
       writeLocalAgentDaemonLog(this.paths, "info", "daemon_stopped", {});
       this.server = undefined;
       this.authToken = undefined;
+
+      if (canTransition(DAEMON_TRANSITIONS, this.state, "stopped")) {
+        this.state = transition(DAEMON_TRANSITIONS, this.state, "stopped", "LocalAgentDaemon");
+      }
+
       this.onClosed?.();
     })();
 
@@ -405,7 +474,7 @@ export class LocalAgentDaemon {
       );
     }
 
-    if (!this.accepting && request.method !== "hello" && request.method !== "daemon.status") {
+    if (this.state !== "ready" && request.method !== "hello" && request.method !== "daemon.status") {
       throw new AgentDaemonUnavailableError({
         code: "DAEMON_UNAVAILABLE",
         operation: request.method,
@@ -475,10 +544,7 @@ export class LocalAgentDaemon {
         return this.status();
       case "daemon.stop":
         if (request.params.ifIdle) {
-          this.accepting = false;
-
           if (this.activeTurnRequests > 0 || this.manager.activeTurnCount > 0 || (this.workflows?.activeRunCount ?? 0) > 0) {
-            this.accepting = true;
             throw new AgentDaemonBusyError({
               code: "DAEMON_BUSY",
               operation: "daemon.stop",
@@ -489,8 +555,9 @@ export class LocalAgentDaemon {
           }
         }
 
-        this.stopping = true;
-        this.accepting = false;
+        if (canTransition(DAEMON_TRANSITIONS, this.state, "stop")) {
+          this.state = transition(DAEMON_TRANSITIONS, this.state, "stop", "LocalAgentDaemon");
+        }
 
         return this.status();
       case "daemon.logs":
@@ -549,7 +616,7 @@ export class LocalAgentDaemon {
   private async maintainIdle(): Promise<void> {
     await this.manager.evictIdle(this.now());
 
-    if (this.stopping || this.manager.activeTurnCount > 0 || this.manager.runtimeCount > 0
+    if (this.state !== "ready" || this.manager.activeTurnCount > 0 || this.manager.runtimeCount > 0
       || (this.workflows?.activeRunCount ?? 0) > 0 || this.sockets.size > 0) {
       this.idleSince = undefined;
 

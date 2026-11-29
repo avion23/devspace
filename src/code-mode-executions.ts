@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { CodemodeResult } from "@earendil-works/pi-codemode";
 import { ProcessOwner, type ProcessSessionManager } from "./process-sessions.js";
 import type { CodeModeRegistry } from "./code-mode-registry.js";
+import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
 export const MAX_CODE_MODE_YIELD_MS = 12_000;
 const DEFAULT_YIELD_MS = 10_000;
@@ -18,13 +19,35 @@ const COMPLETED_TTL_MS = 5 * 60_000;
 
 type Status = "running" | "completed" | "failed" | "cancelled";
 
+export type ExecutionState = "running" | "cancelling" | "completed" | "failed" | "cancelled";
+
+export type ExecutionEvent = "cancel" | "complete" | "fail" | "cancelled";
+
+export const EXECUTION_TRANSITIONS: TransitionTable<ExecutionState, ExecutionEvent> = {
+  running: { cancel: "cancelling", complete: "completed", fail: "failed", cancelled: "cancelled" },
+  cancelling: { complete: "completed", fail: "failed", cancelled: "cancelled" },
+  completed: {},
+  failed: {},
+  cancelled: {},
+};
+
+export type CodeModeManagerState = "open" | "closed";
+
+export type CodeModeManagerEvent = "close";
+
+export const CODE_MODE_MANAGER_TRANSITIONS: TransitionTable<CodeModeManagerState, CodeModeManagerEvent> = {
+  open: { close: "closed" },
+  closed: {},
+};
+
 interface Execution {
   id: string;
   workspaceId: string;
-  status: Status;
+  state: ExecutionState;
   controller: AbortController;
   processes: ProcessOwner;
   done: Promise<void>;
+  stopPromise?: Promise<void>;
   result?: CodemodeResult;
   error?: string;
   startedAt: number;
@@ -68,7 +91,7 @@ function yieldWindow(ms: number | undefined, fallback: number): number {
 
 export class CodeModeExecutions {
   private readonly executions = new Map<string, Execution>();
-  private closed = false;
+  private state: CodeModeManagerState = "open";
 
   constructor(
     private readonly registry: CodeModeRegistry,
@@ -76,8 +99,11 @@ export class CodeModeExecutions {
   ) {}
 
   async start(workspaceId: string, code: string, yieldTimeMs?: number): Promise<ExecutionSnapshot> {
-    if (this.closed) throw new Error("DevSpace is shutting down; Code Mode scripts can no longer start.");
-    const running = [...this.executions.values()].filter((execution) => execution.status === "running").length;
+    if (this.state !== "open") throw new Error("DevSpace is shutting down; Code Mode scripts can no longer start.");
+
+    const running = [...this.executions.values()].filter(
+      (execution) => execution.state === "running" || execution.state === "cancelling",
+    ).length;
 
     if (running >= MAX_RUNNING_EXECUTIONS) {
       throw new Error(`DevSpace is already running ${MAX_RUNNING_EXECUTIONS} Code Mode scripts. Wait for one with poll_execution or stop one with cancel_execution, then retry.`);
@@ -88,7 +114,7 @@ export class CodeModeExecutions {
     const execution: Execution = {
       id,
       workspaceId,
-      status: "running",
+      state: "running",
       controller: new AbortController(),
       processes: new ProcessOwner(),
       done: Promise.resolve(),
@@ -113,13 +139,18 @@ export class CodeModeExecutions {
   async cancel(workspaceId: string, id: string): Promise<ExecutionSnapshot> {
     const execution = this.get(workspaceId, id);
 
-    if (execution.status === "running") await this.stop(execution, "Execution cancelled by user.");
+    if (execution.state === "running" || execution.state === "cancelling") {
+      await this.stop(execution, "Execution cancelled by user.");
+    }
 
     return this.snapshot(execution);
   }
 
   async shutdown(): Promise<void> {
-    this.closed = true;
+    if (canTransition(CODE_MODE_MANAGER_TRANSITIONS, this.state, "close")) {
+      this.state = transition(CODE_MODE_MANAGER_TRANSITIONS, this.state, "close", "CodeModeManager");
+    }
+
     const executions = [...this.executions.values()];
 
     for (const execution of executions) {
@@ -127,16 +158,29 @@ export class CodeModeExecutions {
     }
 
     await Promise.allSettled(executions.flatMap((execution) => (
-      execution.status === "running" ? [this.stop(execution, "DevSpace shutting down.")] : []
+      execution.state === "running" || execution.state === "cancelling"
+        ? [this.stop(execution, "DevSpace shutting down.")]
+        : []
     )));
     this.executions.clear();
   }
 
-  private async stop(execution: Execution, reason: string): Promise<void> {
-    execution.controller.abort(new Error(reason));
-    const [, terminated] = await Promise.allSettled([execution.done, execution.processes.terminate()]);
+  private stop(execution: Execution, reason: string): Promise<void> {
+    if (execution.stopPromise) return execution.stopPromise;
 
-    if (terminated.status === "fulfilled") recordUnconfirmedExits(execution, terminated.value);
+    if (!canTransition(EXECUTION_TRANSITIONS, execution.state, "cancel")) {
+      return Promise.resolve();
+    }
+
+    execution.state = transition(EXECUTION_TRANSITIONS, execution.state, "cancel", "CodeModeExecution");
+    execution.stopPromise = (async () => {
+      execution.controller.abort(new Error(reason));
+      const [, terminated] = await Promise.allSettled([execution.done, execution.processes.terminate()]);
+
+      if (terminated.status === "fulfilled") recordUnconfirmedExits(execution, terminated.value);
+    })();
+
+    return execution.stopPromise;
   }
 
   private get(workspaceId: string, id: string): Execution {
@@ -151,11 +195,12 @@ export class CodeModeExecutions {
 
   private snapshot(execution: Execution): ExecutionSnapshot {
     const result = execution.result;
+    const status: Status = execution.state === "cancelling" ? "running" : execution.state;
 
     return {
       execution_id: execution.id,
-      running: execution.status === "running",
-      status: execution.status,
+      running: execution.state === "running" || execution.state === "cancelling",
+      status,
       ...optionalFields(result?.ok ? { result: result.value } : undefined),
       ...optionalFields(result ? {
         output: result.output.filter((item) => item.type === "text").map((item) => item.text),
@@ -207,7 +252,16 @@ export class CodeModeExecutions {
 
       try {
         execution.result = await sandbox.execute(code, { signal: execution.controller.signal });
-        execution.status = execution.controller.signal.aborted ? "cancelled" : execution.result.ok ? "completed" : "failed";
+
+        const event: ExecutionEvent = execution.controller.signal.aborted
+          ? "cancelled"
+          : execution.result.ok
+            ? "complete"
+            : "fail";
+
+        if (canTransition(EXECUTION_TRANSITIONS, execution.state, event)) {
+          execution.state = transition(EXECUTION_TRANSITIONS, execution.state, event, "CodeModeExecution");
+        }
 
         if (!execution.result.ok) execution.error = execution.result.error.message;
       } finally {
@@ -215,12 +269,19 @@ export class CodeModeExecutions {
       }
     } catch (error) {
       execution.error = error instanceof Error ? error.message : String(error);
-      execution.status = execution.controller.signal.aborted ? "cancelled" : "failed";
+      const event: ExecutionEvent = execution.controller.signal.aborted ? "cancelled" : "fail";
+
+      if (canTransition(EXECUTION_TRANSITIONS, execution.state, event)) {
+        execution.state = transition(EXECUTION_TRANSITIONS, execution.state, event, "CodeModeExecution");
+      }
     } finally {
-      if (execution.status !== "completed") recordUnconfirmedExits(execution, await execution.processes.terminate());
+      if (execution.state !== "completed") recordUnconfirmedExits(execution, await execution.processes.terminate());
       execution.finishedAt = performance.now();
-      execution.cleanupTimer = setTimeout(() => this.executions.delete(execution.id), COMPLETED_TTL_MS);
-      execution.cleanupTimer.unref();
+
+      if (this.state === "open") {
+        execution.cleanupTimer = setTimeout(() => this.executions.delete(execution.id), COMPLETED_TTL_MS);
+        execution.cleanupTimer.unref();
+      }
     }
   }
 }
