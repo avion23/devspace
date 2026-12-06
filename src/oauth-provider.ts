@@ -55,6 +55,22 @@ const MAX_AUTHORIZATION_CODES = 512;
 const MAX_FAILED_CONSENT_IPS = 1024;
 const MAX_REFRESH_GRACE_ENTRIES = 256;
 
+// Every HTML page: no framing and no <base> hijack. Forms may only post back
+// to this origin; the consent page adds the one validated callback origin.
+export const PAGE_SECURITY_POLICY = "frame-ancestors 'none'; base-uri 'none'";
+
+function setConsentPageHeaders(res: Response, redirectUri: string): void {
+  // A browser applies form-action to the redirect that follows the POST, so the
+  // callback origin must be listed; `redirectUri` is allow-listed by the caller.
+  // Browsers omit the Origin header when the referrer policy is no-referrer,
+  // which would fail the same-origin check below.
+  res.setHeader("Referrer-Policy", "same-origin");
+  res.setHeader(
+    "Content-Security-Policy",
+    `${PAGE_SECURITY_POLICY}; form-action 'self' ${new URL(redirectUri).origin}`,
+  );
+}
+
 const authorizationConsentBodySchema = z.object({
   consent_nonce: z.string().optional(),
   owner_token: z.string().optional(),
@@ -212,6 +228,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         now,
       );
 
+      setConsentPageHeaders(res, params.redirectUri);
       res.status(200).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
@@ -267,7 +284,6 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       await new Promise<void>((resolve) => setTimeout(resolve, FAILED_PASSWORD_DELAY_MS));
       const retryNow = Date.now();
       const nextNonce = randomToken();
-
       this.storeBoundedRecord(
         this.authorizationNonces,
         nextNonce,
@@ -275,6 +291,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         MAX_AUTHORIZATION_NONCES,
         retryNow,
       );
+      setConsentPageHeaders(res, params.redirectUri);
       res.status(401).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({

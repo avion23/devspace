@@ -536,7 +536,7 @@ async function writeTextFile(root: string, destination: string, content: string,
 
 async function ensurePatchDirectories(root: string, directory: string): Promise<void> {
   const relationship = relative(root, directory);
-  const parts = relationship ? relationship.split(/[\\/]/) : [];
+  const parts = relationship ? relationship.split(sep) : [];
   let current = root;
 
   for (const part of parts) {
@@ -546,8 +546,12 @@ async function ensurePatchDirectories(root: string, directory: string): Promise<
     try {
       await mkdir(current);
     } catch (error) {
+    try {
+      await mkdir(current);
+    } catch (error) {
       // SAFETY: mkdir throws NodeJS.ErrnoException with string errno codes such as EEXIST.
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
     }
 
     const checked = await lstat(current);
@@ -579,7 +583,7 @@ async function assertSafePatchDirectories(root: string, directory: string): Prom
     throw patchError(`path escapes the workspace: ${directory}`);
   }
 
-  const parts = relationship ? relationship.split(/[\\/]/) : [];
+  const parts = relationship ? relationship.split(sep) : [];
   let current = root;
   const directories = [root];
 

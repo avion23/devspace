@@ -90,6 +90,32 @@ export async function resolvePathInsideCanonicalRoot(
   throw new AccessDeniedError(`Path is outside allowed roots: ${inputPath}`);
 }
 
+/**
+ * Reject already-swapped symlink ancestors before a path-based file open.
+ *
+ * Only the directories between `path` and `root` are checked: `root` is a
+ * canonical directory the caller already confined `path` to, and directories
+ * above it may legitimately be symlinks (`/tmp`, `/var` on macOS, symlinked
+ * home directories).
+ */
+export async function assertNoSymlinkPathAncestors(path: string, root: string): Promise<void> {
+  let directory = dirname(resolve(path));
+  const stop = resolve(root);
+
+  if (directory !== stop && !isPathInsideRoot(directory, stop)) {
+    throw new AccessDeniedError(`Path is outside its root: ${path}`);
+  }
+
+  for (;;) {
+    if (!(await lstat(directory)).isDirectory()) {
+      throw new AccessDeniedError(`Path has a non-directory or symbolic-link ancestor: ${directory}`);
+    }
+
+    if (directory === stop) return;
+    directory = dirname(directory);
+  }
+}
+
 export async function canonicalizePath(path: string): Promise<string> {
   const absolutePath = resolve(expandHomePath(path));
   let candidate = absolutePath;

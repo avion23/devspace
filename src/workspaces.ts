@@ -24,6 +24,7 @@ import {
 } from "./git-worktrees.js";
 import {
   AccessDeniedError,
+  assertNoSymlinkPathAncestors,
   assertAllowedPath,
   expandHomePath,
   isPathInsideRoot,
@@ -90,6 +91,8 @@ export interface WorkspaceContext {
 
 export interface WorkspaceReadPath {
   absolutePath: string;
+  /** Canonical directory `absolutePath` was confined to; reads recheck the directories below it. */
+  ancestorRoot: string;
   skillRead?: SkillReadResolution;
 }
 
@@ -483,16 +486,22 @@ export class WorkspaceRegistry {
       resolvedInput === globalClaudeInstructions
       || resolvedInput === canonicalGlobalClaudeInstructions
     ) {
-      if (await realpath(globalClaudeInstructions) !== canonicalGlobalClaudeInstructions) {
+      const resolvedGlobalClaudeInstructions = await realpath(globalClaudeInstructions);
+
+      if (resolvedGlobalClaudeInstructions !== canonicalGlobalClaudeInstructions) {
         throw new AccessDeniedError(`Path resolves outside allowed roots: ${inputPath}`);
       }
 
-      return { absolutePath: resolvedInput };
+      return {
+        absolutePath: resolvedGlobalClaudeInstructions,
+        ancestorRoot: dirname(resolvedGlobalClaudeInstructions),
+      };
     }
 
     try {
       return {
         absolutePath: await this.resolvePath(workspace, inputPath),
+        ancestorRoot: workspace.canonicalRoot,
       };
     } catch (workspaceError) {
       const skillRead = resolveSkillReadPath(
@@ -508,6 +517,7 @@ export class WorkspaceRegistry {
           workspace.root,
           [skillRead.skill.baseDir],
         ),
+        ancestorRoot: await realpath(skillRead.skill.baseDir),
         skillRead,
       };
     }
@@ -618,8 +628,8 @@ export class WorkspaceRegistry {
 
       return {
         available: true,
-        agentsFiles: agentsFiles.map((file) => formatAgentsPath(file.path, session.root)),
-        availableAgentsFiles: availableAgentsFiles.map((file) => formatAgentsPath(file.path, session.root)),
+        agentsFiles: agentsFiles.map((file) => formatAgentsPath(file.path, canonicalRoot)),
+        availableAgentsFiles: availableAgentsFiles.map((file) => formatAgentsPath(file.path, canonicalRoot)),
         skills: this.loadSkillsForWorkspace(canonicalRoot).skills
           .filter((skill) => !skill.disableModelInvocation)
           .map((skill) => ({ name: skill.name, description: skill.description })),
@@ -858,6 +868,10 @@ async function readResolvedContextFile(
       return undefined;
     }
 
+    await assertNoSymlinkPathAncestors(
+      resolvedPath,
+      source === "workspace" ? root : dirname(resolvedPath),
+    );
     const checked = await lstat(resolvedPath);
 
     if (!checked.isFile()) return undefined;

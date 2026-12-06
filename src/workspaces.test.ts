@@ -114,6 +114,35 @@ test("describing a workspace rejects a root symlink outside allowed roots", {
   if (!description.available) assert.match(description.reason, /outside allowed roots/);
 });
 
+test("describing a symlinked workspace returns readable relative instruction paths", {
+  skip: platform() === "win32",
+}, async (t) => {
+  const context = await fixture(t);
+  const workspaceLink = join(context.outsideRoot, "workspace-link");
+  const canonicalRoot = await realpath(context.root);
+  await symlink(context.root, workspaceLink, "dir");
+
+  const config = loadConfig(writeTestDevspaceConfig(join(context.root, ".devspace-symlink-home"), {
+    server: { port: 1 },
+    workspaces: {
+      allowedRoots: [context.root, canonicalRoot, workspaceLink],
+      worktreeRoot: join(context.root, ".devspace", "worktrees"),
+    },
+    skills: { agentDir: context.agentDir },
+  }));
+
+  const registry = new WorkspaceRegistry(config);
+
+  const description = await registry.describeWorkspace({ root: workspaceLink, mode: "checkout" });
+
+  assert.equal(description.available, true);
+
+  if (!description.available) return;
+
+  assert.ok(description.agentsFiles.includes("AGENTS.md"));
+  assert.deepEqual(description.availableAgentsFiles, ["nested/AGENTS.md"]);
+});
+
 test("opening a missing checkout creates its workspace root", async (t) => {
   const context = await fixture(t);
   const missingRoot = join(context.root, "missing", "workspace");

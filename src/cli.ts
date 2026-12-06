@@ -7,6 +7,7 @@ import * as prompts from "@clack/prompts";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { satisfies } from "semver";
 import { extractJsonOption, printJson, runAgentsCommand } from "./agents-cli.js";
+import { childProcessEnvironment } from "./child-environment.js";
 import { loadConfig, normalizePublicBaseUrl, type ServerConfig } from "./config.js";
 import { resolveCliWorkspaceContext } from "./cli-workspace.js";
 import {
@@ -768,7 +769,10 @@ function checkGitAvailable(): string {
     // SAFETY: The surrounding checks or construction already match this type.
     const { execFileSync } = require("node:child_process") as typeof import("node:child_process");
 
-    return execFileSync("git", ["--version"], { encoding: "utf8" }).trim();
+    return execFileSync("git", ["--version"], {
+      encoding: "utf8",
+      env: childProcessEnvironment(process.env),
+    }).trim();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
 

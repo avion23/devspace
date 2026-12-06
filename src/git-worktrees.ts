@@ -113,6 +113,7 @@ export async function createManagedWorktree(input: {
   const baseSha = await resolveBaseCommit(sourceRoot, baseRef);
 
   if (input.branch) await validateBranch(sourceRoot, input.branch);
+
   const dirtySource = (await git(["status", "--porcelain=v1"], sourceRoot)).trim().length > 0;
 
   const worktreePath = managedWorktreePath({

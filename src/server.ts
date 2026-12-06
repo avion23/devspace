@@ -29,7 +29,8 @@ import {
   runWithLogContext,
   updateLogContext,
 } from "./logger.js";
-import { SingleUserOAuthProvider } from "./oauth-provider.js";
+import { PAGE_SECURITY_POLICY, SingleUserOAuthProvider } from "./oauth-provider.js";
+import { redirectUriAllowed } from "./oauth-store.js";
 import {
   compileMcpRegistrationSurface,
   createModernMcpServerAdapter,
@@ -246,12 +247,12 @@ export function createServer(
     app.set("trust proxy", config.logging.trustProxy);
   }
 
-  // Baseline headers on every response (even early 403/413/400/404); /web sets stricter form-action 'self'.
+  // Baseline headers on every response (even early 403/413/400/404); /authorize overrides for callback redirect.
   app.use((_req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'");
+    res.setHeader("Content-Security-Policy", `${PAGE_SECURITY_POLICY}; form-action 'self'`);
     next();
   });
 
@@ -289,10 +290,19 @@ export function createServer(
     // SAFETY: Express overloads redirect(url) and redirect(status, url); both pass through.
     res.redirect = ((...args: [string] | [number, string]) => {
       const status = args.length === 2 ? args[0] : undefined;
+      // Express's redirect overloads end with the URL in either supported argument tuple.
       let url = args.length === 2 ? args[1] : args[0];
 
       try {
         const target = new URL(url, issuerUrl);
+
+        // The SDK's own parameter errors redirect before the provider has
+        // allow-listed the callback; never send a browser to an unlisted one.
+        if (target.origin !== issuerUrl.origin && !redirectUriAllowed(target.href, config.oauth.allowedRedirectHosts)) {
+          res.status(400).send("Invalid redirect URI");
+
+          return res;
+        }
 
         if (!target.searchParams.has("iss")) {
           target.searchParams.set("iss", issuerUrl.href);
@@ -380,15 +390,19 @@ export function createServer(
       res.sendStatus(204);
     });
 
-    app.use(
-      "/mcp-app-assets",
-      express.static(uiBuildDirectory(), {
-        immutable: true,
-        maxAge: "1y",
-        fallthrough: false,
-        setHeaders: setAssetHeaders,
-      }),
-    );
+    const serveAsset = express.static(uiBuildDirectory(), {
+      immutable: true,
+      maxAge: "1y",
+      fallthrough: false,
+      setHeaders: setAssetHeaders,
+    });
+
+    // send reports a missing asset as a bare ENOENT; answer it as the 404 it is.
+    app.use("/mcp-app-assets", (req, res, next) => {
+      serveAsset(req, res, (error) => next(
+        z.object({ code: z.literal("ENOENT") }).safeParse(error).success ? { status: 404 } : error,
+      ));
+    });
 
     app.use(WORKSPACE_WEB_PATH, createWorkspaceWebRouter({
       config,
@@ -399,7 +413,7 @@ export function createServer(
 
   const mcpJsonParser = express.json({ limit: MCP_JSON_BODY_LIMIT, inflate: false });
 
-  app.all("/mcp", async (req, res, next) => {
+  app.all(["/mcp", "/mcp/"], async (req, res, next) => {
     const requestId = getLogContext()?.requestId;
 
     await new Promise<void>((resolve, reject) => {

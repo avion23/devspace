@@ -874,11 +874,19 @@ export class ProcessSessionManager {
       rows: session.rows,
     });
 
+    const killableProcess: KillableProcess = {
+      pid: pty.pid,
+      kill(signal) {
+        pty.kill(signal);
+
+        return true;
+      },
+    };
+
     session.process = {
       write: (data) => pty.write(data),
       // The PTY leader starts its own process group; signal the whole group.
-      // SAFETY: IPty exposes pid and kill(signal), the KillableProcess surface used here.
-      kill: (signal = "SIGTERM") => terminateProcessTree(unsafeNarrow<KillableProcess>(pty), signal, true),
+      kill: (signal = "SIGTERM") => terminateProcessTree(killableProcess, signal, true),
       resize: (columns, rows) => pty.resize(columns, rows),
       closeStdio: () => {
         try {
