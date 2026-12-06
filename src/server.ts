@@ -46,7 +46,7 @@ import {
   modernMcpAdapterErrorLogFields,
   type McpRegistrationTarget,
 } from "./mcp-modern-server.js";
-import { ProcessSessionManager } from "./process-sessions.js";
+import { LOCAL_CALLER_ID, ProcessSessionManager } from "./process-sessions.js";
 import { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { conversationScopeIdFromRequestMeta } from "./request-meta.js";
 import { shutdownHttpServer } from "./server-shutdown.js";
@@ -552,6 +552,8 @@ function registerMcpSurface(
           ),
         base_ref: z
           .string()
+          .max(256)
+          .refine((value) => !/[\0\r\n]/.test(value), "Git base refs cannot contain NUL or newline.")
           .optional()
           .describe("Git ref to base a worktree on. Only used with mode=\"worktree\". Defaults to HEAD."),
       },
@@ -846,6 +848,7 @@ function registerMcpSurface(
       const response = await readFileTool(
         { ...input, path: readPath.absolutePath },
         { cwd: workspace.root },
+        readPath.ancestorRoot,
       );
 
       if (response.isError) {
@@ -1013,10 +1016,15 @@ function registerCodeModeTools(
       yield_time_ms: yieldSchema,
     },
     outputSchema,
-  }, async ({ workspace_id, code, yield_time_ms }) => {
+  }, async ({ workspace_id, code, yield_time_ms }, { authInfo }) => {
     await workspaces.getWorkspace(workspace_id);
 
-    return executionResponse(await executions.start(workspace_id, code, yield_time_ms));
+    return executionResponse(await executions.start(
+      workspace_id,
+      code,
+      yield_time_ms,
+      authInfo?.clientId ?? LOCAL_CALLER_ID,
+    ));
   });
   target.registerTool("poll_execution", {
     title: "Poll JavaScript execution",
@@ -1028,20 +1036,29 @@ function registerCodeModeTools(
     },
     outputSchema,
     annotations: { readOnlyHint: true },
-  }, async ({ workspace_id, execution_id, yield_time_ms }) => {
+  }, async ({ workspace_id, execution_id, yield_time_ms }, { authInfo }) => {
     await workspaces.getWorkspace(workspace_id);
 
-    return executionResponse(await executions.poll(workspace_id, execution_id, yield_time_ms));
+    return executionResponse(await executions.poll(
+      workspace_id,
+      execution_id,
+      yield_time_ms,
+      authInfo?.clientId ?? LOCAL_CALLER_ID,
+    ));
   });
   target.registerTool("cancel_execution", {
     title: "Cancel JavaScript execution",
     description: "Request cancellation of a running JavaScript execution and owned subprocesses.",
     inputSchema: { workspace_id: z.string(), execution_id: z.string() },
     outputSchema,
-  }, async ({ workspace_id, execution_id }) => {
+  }, async ({ workspace_id, execution_id }, { authInfo }) => {
     await workspaces.getWorkspace(workspace_id);
 
-    return executionResponse(await executions.cancel(workspace_id, execution_id));
+    return executionResponse(await executions.cancel(
+      workspace_id,
+      execution_id,
+      authInfo?.clientId ?? LOCAL_CALLER_ID,
+    ));
   });
 }
 

@@ -13,6 +13,7 @@ import type {
   LocalAgentProviderInstanceId,
 } from "./local-agent-provider.js";
 import type { LocalAgentDriver } from "./local-agent-runtime.js";
+import { childProcessEnvironment } from "./child-environment.js";
 
 export interface LocalAgentDriverFactoryContext {
   instance: SubagentProviderConfig;
@@ -43,9 +44,9 @@ export class LocalAgentProviderRegistry {
 
     if (!factory) throw new Error(`No local agent driver registered for: ${instance.driver}`);
 
-    const env = subagents
+    const env = childProcessEnvironment(subagents
       ? localAgentProviderEnvironment(subagents, instance.id, inheritedEnv)
-      : inheritedEnv;
+      : inheritedEnv);
 
     const envOverrides = subagents
       ? localAgentProviderEnvironmentOverrides(subagents, instance.id)

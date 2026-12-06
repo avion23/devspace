@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import { Result, type Result as BetterResult } from "better-result";
 import {
   cleanupManagedWorktrees,
+  createManagedWorktree,
   ManagedWorktreeError,
   managedWorktreeRecoveryRef,
   restoreManagedWorktree,
@@ -21,6 +22,24 @@ import {
 } from "./workspace-store.js";
 
 const execFileAsync = promisify(execFile);
+
+test("caller-provided base refs and branch names are bounded and option-safe", async (t) => {
+  const fixture = await worktreeFixture(t, "ws_git_args");
+  const config = { allowedRoots: [fixture.root], worktreeRoot: fixture.worktreeRoot };
+
+  await assert.rejects(
+    createManagedWorktree({ sourcePath: fixture.sourceRoot, baseRef: "--help", config }),
+    /does not resolve to a commit/,
+  );
+  await assert.rejects(
+    createManagedWorktree({ sourcePath: fixture.sourceRoot, baseRef: "x".repeat(257), config }),
+    /at most 256 characters/,
+  );
+  await assert.rejects(
+    createManagedWorktree({ sourcePath: fixture.sourceRoot, branch: "--help", config }),
+    /cannot start with '-'/,
+  );
+});
 
 test("stale clean worktrees at their base are removed without recovery refs", async (t) => {
   const fixture = await worktreeFixture(t, "ws_clean");

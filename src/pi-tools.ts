@@ -1,10 +1,10 @@
 import type { WireInput } from "./json-value.js";
-import { constants, createReadStream } from "node:fs";
-import { access, open, stat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open, type FileHandle } from "node:fs/promises";
+import { assertNoSymlinkPathAncestors } from "./roots.js";
 import { finished } from "node:stream/promises";
 import {
   createEditTool,
-  createReadTool,
   createWriteTool,
   DEFAULT_MAX_BYTES,
   DEFAULT_MAX_LINES,
@@ -28,6 +28,7 @@ const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
 // Images go to the model whole, so they keep a size cap. Text is streamed.
 const MAX_READ_IMAGE_BYTES = 5 * 1024 * 1024;
+const READ_NO_FOLLOW = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
 function detectSupportedImageMimeType(buffer: Buffer): string | undefined {
   if (startsWithBytes(buffer, [0xff, 0xd8, 0xff])) {
@@ -47,17 +48,11 @@ function detectSupportedImageMimeType(buffer: Buffer): string | undefined {
   return undefined;
 }
 
-async function detectSupportedImageMimeTypeFromFile(filePath: string): Promise<string | undefined> {
-  const fileHandle = await open(filePath, "r");
+async function detectSupportedImageMimeTypeFromFile(fileHandle: FileHandle): Promise<string | undefined> {
+  const buffer = Buffer.alloc(IMAGE_TYPE_SNIFF_BYTES);
+  const { bytesRead } = await fileHandle.read(buffer, 0, IMAGE_TYPE_SNIFF_BYTES, 0);
 
-  try {
-    const buffer = Buffer.alloc(IMAGE_TYPE_SNIFF_BYTES);
-    const { bytesRead } = await fileHandle.read(buffer, 0, IMAGE_TYPE_SNIFF_BYTES, 0);
-
-    return detectSupportedImageMimeType(buffer.subarray(0, bytesRead));
-  } finally {
-    await fileHandle.close();
-  }
+  return detectSupportedImageMimeType(buffer.subarray(0, bytesRead));
 }
 
 function isPng(buffer: Buffer): boolean {
@@ -216,11 +211,12 @@ type HeadTruncation = Omit<TruncationResult, "totalLines" | "totalBytes">
  * the dependency's read tool: the same line/byte caps and continuation hints.
  */
 async function readTextFile(
+  fileHandle: FileHandle,
   path: string,
   offset = 1,
   limit?: number,
 ): Promise<AgentToolResult<{ truncation: HeadTruncation } | undefined>> {
-  const stream = createReadStream(path, { encoding: "utf8", highWaterMark: 64 * 1024 });
+  const stream = fileHandle.createReadStream({ encoding: "utf8", highWaterMark: 64 * 1024, autoClose: false });
   let line = 1;
   let prefix = "";
   let bytes = 0;
@@ -319,8 +315,15 @@ async function readTextFile(
   return { content: [{ type: "text", text: output }], details };
 }
 
-/** `input.path` is an absolute path the caller already confined to its read roots. */
-export async function readFileTool(input: ReadToolInput, context: ToolContext): Promise<ToolResponse> {
+/**
+ * `input.path` is an absolute path the caller already confined to its read
+ * roots; `ancestorRoot` is the canonical directory that confinement resolved to.
+ */
+export async function readFileTool(
+  input: ReadToolInput,
+  context: ToolContext,
+  ancestorRoot: string,
+): Promise<ToolResponse> {
   for (const name of ["offset", "limit"] as const) {
     const value = input[name];
 
@@ -330,23 +333,39 @@ export async function readFileTool(input: ReadToolInput, context: ToolContext): 
   }
 
   return runTool(async (params) => {
-    const stats = await stat(params.path);
+    const checked = await lstat(params.path);
 
-    if (!stats.isFile()) {
+    if (!checked.isFile()) {
       throw new Error(`${params.path} is not a regular file (directories, FIFOs, sockets, and size-0 special files cannot be read with this tool).`);
     }
 
-    await access(params.path, constants.R_OK);
+    await assertNoSymlinkPathAncestors(params.path, ancestorRoot);
 
-    if (!await detectSupportedImageMimeTypeFromFile(params.path)) {
-      return readTextFile(params.path, params.offset, params.limit);
+    const fileHandle = await open(params.path, constants.O_RDONLY | READ_NO_FOLLOW);
+
+    try {
+      const stats = await fileHandle.stat();
+
+      if (!stats.isFile() || checked.dev !== stats.dev || checked.ino !== stats.ino) {
+        throw new Error(`${params.path} changed while it was being opened.`);
+      }
+
+      const mimeType = await detectSupportedImageMimeTypeFromFile(fileHandle);
+
+      // Awaited here so the finally below closes the handle only after the stream is done.
+      if (!mimeType) return await readTextFile(fileHandle, params.path, params.offset, params.limit);
+
+      if (stats.size > MAX_READ_IMAGE_BYTES) {
+        throw new Error(formatImageReadLimitError(params.path, stats.size));
+      }
+
+      return {
+        content: [{ type: "image", data: (await fileHandle.readFile()).toString("base64"), mimeType }],
+        details: undefined,
+      };
+    } finally {
+      await fileHandle.close();
     }
-
-    if (stats.size > MAX_READ_IMAGE_BYTES) {
-      throw new Error(formatImageReadLimitError(params.path, stats.size));
-    }
-
-    return createReadTool(context.cwd).execute("read_file", params);
   }, {
     path: input.path,
     offset: input.offset,

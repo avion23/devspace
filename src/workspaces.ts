@@ -1,7 +1,7 @@
 import { isJsonString } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { randomBytes } from "node:crypto";
-import type { Stats } from "node:fs";
+import { constants as fsConstants, type Stats } from "node:fs";
 import { Result, type Result as BetterResult } from "better-result";
 import type {
   WorkspaceConversationBinding,
@@ -9,7 +9,7 @@ import type {
   WorkspaceSession,
   WorkspaceStore,
 } from "./workspace-store.js";
-import { mkdir, readdir, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
@@ -24,6 +24,7 @@ import {
 } from "./git-worktrees.js";
 import {
   AccessDeniedError,
+  assertNoSymlinkPathAncestors,
   assertAllowedPath,
   expandHomePath,
   isPathInsideRoot,
@@ -90,6 +91,8 @@ export interface WorkspaceContext {
 
 export interface WorkspaceReadPath {
   absolutePath: string;
+  /** Canonical directory `absolutePath` was confined to; reads recheck the directories below it. */
+  ancestorRoot: string;
   skillRead?: SkillReadResolution;
 }
 
@@ -486,12 +489,13 @@ export class WorkspaceRegistry {
         throw new AccessDeniedError(`Path resolves outside allowed roots: ${inputPath}`);
       }
 
-      return { absolutePath: globalClaudeInstructions };
+      return { absolutePath: globalClaudeInstructions, ancestorRoot: dirname(globalClaudeInstructions) };
     }
 
     try {
       return {
         absolutePath: await this.resolvePath(workspace, inputPath),
+        ancestorRoot: workspace.canonicalRoot,
       };
     } catch (workspaceError) {
       const skillRead = resolveSkillReadPath(
@@ -507,6 +511,7 @@ export class WorkspaceRegistry {
           workspace.root,
           [skillRead.skill.baseDir],
         ),
+        ancestorRoot: await realpath(skillRead.skill.baseDir),
         skillRead,
       };
     }
@@ -610,15 +615,16 @@ export class WorkspaceRegistry {
     session: Pick<WorkspaceSession, "root" | "mode" | "sourceRoot">,
   ): Promise<WorkspaceDescription> {
     try {
-      this.assertWorkspaceRootAllowed(session.root, session.mode, session.sourceRoot);
-      const agentsFiles = await this.loadInitialAgentsFiles(session.root);
-      const availableAgentsFiles = await this.findAvailableAgentsFiles(session.root, agentsFiles);
+      const root = this.assertWorkspaceRootAllowed(session.root, session.mode, session.sourceRoot);
+      const canonicalRoot = await this.resolveCanonicalWorkspaceRoot(root, session.mode, session.sourceRoot);
+      const agentsFiles = await this.loadInitialAgentsFiles(canonicalRoot);
+      const availableAgentsFiles = await this.findAvailableAgentsFiles(canonicalRoot, agentsFiles);
 
       return {
         available: true,
         agentsFiles: agentsFiles.map((file) => formatAgentsPath(file.path, session.root)),
         availableAgentsFiles: availableAgentsFiles.map((file) => formatAgentsPath(file.path, session.root)),
-        skills: this.loadSkillsForWorkspace(session.root).skills
+        skills: this.loadSkillsForWorkspace(canonicalRoot).skills
           .filter((skill) => !skill.disableModelInvocation)
           .map((skill) => ({ name: skill.name, description: skill.description })),
       };
@@ -708,12 +714,7 @@ export class WorkspaceRegistry {
 
       if (!source) continue;
 
-      const content = await readResolvedContextFile(
-        path,
-        file.content,
-        source,
-        resolvedRoot,
-      );
+      const content = await readResolvedContextFile(path, source, resolvedRoot);
 
       if (content === undefined) continue;
 
@@ -842,7 +843,6 @@ function initialAgentsFileSource(
 
 async function readResolvedContextFile(
   path: string,
-  fallbackContent: string,
   source: InitialAgentsFileSource,
   root: string,
 ): Promise<string | undefined> {
@@ -856,9 +856,30 @@ async function readResolvedContextFile(
       return undefined;
     }
 
-    return await readFile(resolvedPath, "utf8");
+    await assertNoSymlinkPathAncestors(
+      resolvedPath,
+      source === "workspace" ? root : dirname(resolvedPath),
+    );
+    const checked = await lstat(resolvedPath);
+
+    if (!checked.isFile()) return undefined;
+
+    const fileHandle = await open(
+      resolvedPath,
+      fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0),
+    );
+
+    try {
+      const opened = await fileHandle.stat();
+
+      if (!opened.isFile() || checked.dev !== opened.dev || checked.ino !== opened.ino) return undefined;
+
+      return await fileHandle.readFile("utf8");
+    } finally {
+      await fileHandle.close();
+    }
   } catch {
-    return fallbackContent;
+    return undefined;
   }
 }
 

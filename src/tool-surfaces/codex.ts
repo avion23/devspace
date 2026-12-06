@@ -3,6 +3,7 @@ import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
+  LOCAL_CALLER_ID,
   MAX_PROCESS_YIELD_MS,
   type ProcessSnapshot,
 } from "../process-sessions.js";
@@ -219,7 +220,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
       working_directory,
       yield_time_ms,
       max_output_tokens,
-    }) => {
+    }, { authInfo }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const workingDirectory = working_directory;
@@ -246,6 +247,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
 
           return processSessions.start({
             workspaceId,
+            callerId: authInfo?.clientId ?? LOCAL_CALLER_ID,
             command: cmd,
             cwd,
             workspaceRoot: workspace.root,
@@ -324,7 +326,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
       rows,
       yield_time_ms,
       max_output_tokens,
-    }) => {
+    }, { authInfo }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const sessionId = session_id;
@@ -340,6 +342,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
 
           return processSessions.write({
             workspaceId,
+            callerId: authInfo?.clientId ?? LOCAL_CALLER_ID,
             sessionId,
             chars,
             columns,

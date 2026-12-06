@@ -3,6 +3,7 @@ import type { WireInput, JsonObject } from "./json-value.js";
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import {
+  lstat,
   mkdir,
   open,
   type FileHandle,
@@ -342,8 +343,16 @@ async function openDirectoryNoFollow(
   let handle: FileHandle | undefined;
 
   try {
+    const checked = await lstat(path);
+
+    if (!checked.isDirectory()) throw new ArtifactError(code, message);
+
     handle = await open(path, DIRECTORY_FLAGS);
-    await assertDirectoryHandle(handle);
+    const opened = await handle.stat();
+
+    if (!opened.isDirectory() || checked.dev !== opened.dev || checked.ino !== opened.ino) {
+      throw new ArtifactError(code, message);
+    }
 
     return handle;
   } catch (error) {

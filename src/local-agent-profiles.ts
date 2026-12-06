@@ -1,7 +1,8 @@
 import { isObjectValue, isJsonString } from "./json-value.js";
 import type { JsonObject, WireInput } from "./json-value.js";
 import { existsSync } from "node:fs";
-import { readdir, readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open, readdir } from "node:fs/promises";
 import { basename, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import type { AgentConfig } from "./config.js";
@@ -32,6 +33,9 @@ interface ParsedFrontmatter {
 }
 
 const FRONTMATTER_DELIMITER = "---";
+const MAX_PROFILE_BYTES = 1024 * 1024;
+
+class ProfileTooLargeError extends Error {}
 
 export async function loadLocalAgentProfiles(
   config: Pick<AgentConfig, "devspaceAgentsDir" | "subagents">,
@@ -76,6 +80,7 @@ async function loadProfilesFromDirectory(directory: string): Promise<LocalAgentP
     try {
       profiles.push(await loadProfileFile(filePath));
     } catch (error) {
+      if (error instanceof ProfileTooLargeError) throw error;
       console.warn(`Skipping invalid subagent profile ${filePath}: ${errorMessage(error)}`);
     }
   }
@@ -84,10 +89,22 @@ async function loadProfilesFromDirectory(directory: string): Promise<LocalAgentP
 }
 
 async function loadProfileFile(filePath: string): Promise<LocalAgentProfile> {
-  const content = await readFile(filePath, "utf8");
-  const parsed = parseFrontmatter(content, filePath);
+  const fileHandle = await open(filePath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
 
-  return profileFromFrontmatter(parsed.frontmatter, parsed.body, filePath);
+  try {
+    const metadata = await fileHandle.stat();
+
+    if (metadata.size > MAX_PROFILE_BYTES) {
+      throw new ProfileTooLargeError(`Subagent profile exceeds 1 MiB: ${filePath}`);
+    }
+
+    const content = await fileHandle.readFile("utf8");
+    const parsed = parseFrontmatter(content, filePath);
+
+    return profileFromFrontmatter(parsed.frontmatter, parsed.body, filePath);
+  } finally {
+    await fileHandle.close();
+  }
 }
 
 function parseFrontmatter(content: string, filePath: string): ParsedFrontmatter {

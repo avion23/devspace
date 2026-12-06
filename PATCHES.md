@@ -131,6 +131,34 @@ from a git tag) and is not committed.
   existing client keeps its ID, secret and live refresh token when the owner
   credential is unchanged.
 
+## Confinement (`src/child-environment.ts`, `src/config.ts`, `src/process-sessions.ts`, `src/code-mode-executions.ts`, `src/local-agent-config.ts`, `src/local-agent-provider-registry.ts`, `src/local-agent-client.ts`, `src/roots.ts`, `src/workspaces.ts`, `src/pi-tools.ts`, `src/apply-patch.ts`, `src/artifact-tools.ts`, `src/server.ts`, `src/tool-surfaces/codex.ts`, `src/tool-surfaces/claude.ts`, `src/git-worktrees.ts`, `src/review-checkpoints.ts`, `src/local-agent-profiles.ts`, `src/workspace-web.ts`)
+
+- `DEVSPACE_OAUTH_OWNER_TOKEN` remains available to server configuration, then
+  is removed from the server environment and filtered from explicit child
+  environments. Process sessions, PTYs, local-agent drivers and the daemon
+  use the filtered environment; Code Mode subprocesses go through the process
+  session manager.
+- Process sessions and Code Mode executions are recorded against the OAuth
+  `clientId`; reads, stdin writes, polls and cancellation reject other
+  identities. Calls without OAuth use the fixed `devspace:local` identity.
+- Workspace descriptions revalidate the canonical root. File reads and patch
+  reads use no-follow opens with file-identity checks; patch writes publish by
+  rename, and artifact downloads anchor destination operations to opened
+  directory descriptors where supported. Ancestors are checked immediately
+  before path-based operations, from the file up to the canonical workspace
+  root only, so symlinked system directories such as `/tmp` on macOS stay
+  usable. A same-user process can still replace an
+  ancestor directory between that check and pathname resolution; fully closing
+  that residual race requires descriptor-relative operations for each path
+  component. Artifact descendants are descriptor-anchored after the workspace
+  root is opened, but resolving that initial root still has the ancestor race.
+- Caller-provided Git base refs are limited to 256 characters, reject NUL and
+  newlines, and follow `--end-of-options`; branch names are bounded and checked
+  with `git check-ref-format`. Review commit refs are validated as SHA values
+  and Git revision parsing also uses `--end-of-options`.
+- Workspace agent profiles larger than 1 MiB are rejected before YAML parsing.
+  Session cookies with malformed percent escapes are treated as absent.
+
 ## Defaults and serve (`src/config-schema.ts`, `src/cli.ts`)
 
 - `ui.enabled` defaults to `false` (host-rendered widgets are opt-in) and

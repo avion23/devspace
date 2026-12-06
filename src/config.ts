@@ -72,6 +72,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const host = stored.server.host;
   const port = stored.server.port;
 
+  const ownerToken = parseRequiredSecret(
+    env.DEVSPACE_OAUTH_OWNER_TOKEN ?? files.auth.ownerToken,
+  );
+
+  if (env === process.env) delete process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
+
   const publicBaseUrl = parsePublicBaseUrl(
     stored.server.publicBaseUrl ?? localPublicBaseUrl(host, port),
   );
@@ -90,9 +96,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     host,
     port,
     oauth: {
-      ownerToken: parseRequiredSecret(
-        env.DEVSPACE_OAUTH_OWNER_TOKEN ?? files.auth.ownerToken,
-      ),
+      ownerToken,
       accessTokenTtlSeconds: stored.oauth.accessTokenTtlSeconds,
       refreshTokenTtlSeconds: stored.oauth.refreshTokenTtlSeconds,
       refreshTokenAbsoluteTtlSeconds: stored.oauth.refreshTokenAbsoluteTtlSeconds,

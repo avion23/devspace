@@ -1,6 +1,7 @@
 import { optionalFields } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { createHash } from "node:crypto";
+import { childProcessEnvironment } from "./child-environment.js";
 import * as z from "zod/v4";
 import {
   defaultDriverForProviderId,
@@ -221,7 +222,7 @@ export function localAgentProviderEnvironment(
   inherited: NodeJS.ProcessEnv = process.env,
 ): NodeJS.ProcessEnv {
   const providerConfig = subagentProviderConfig(config, providerInstanceId);
-  const env = { ...inherited, ...providerConfig?.env };
+  const env = childProcessEnvironment({ ...inherited, ...providerConfig?.env });
   const commandVariable = providerConfig ? providerCommandVariable(providerConfig.driver) : undefined;
   const command = providerConfig?.command;
 
@@ -234,7 +235,10 @@ export function localAgentProviderEnvironmentOverrides(
   config: SubagentsConfig,
   providerInstanceId: LocalAgentProviderInstanceId,
 ) {
-  return { ...subagentProviderConfig(config, providerInstanceId)?.env };
+  const env = { ...subagentProviderConfig(config, providerInstanceId)?.env };
+  delete env.DEVSPACE_OAUTH_OWNER_TOKEN;
+
+  return env;
 }
 
 export function providerCommandVariable(driver: LocalAgentDriverKind): string | undefined {

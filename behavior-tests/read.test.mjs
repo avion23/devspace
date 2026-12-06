@@ -30,11 +30,11 @@ test("text reads stream the requested range of a file larger than a V8 string", 
   for (let index = 0; index < 60; index += 1) await file.write(chunk); // 600 MB
   await file.close();
 
-  const head = await readFileTool({ path, limit: 2 }, { cwd: root });
+  const head = await readFileTool({ path, limit: 2 }, { cwd: root }, root);
   assert.equal(head.isError, undefined);
   assert.match(head.content[0].text, /^y{99}\ny{99}\n\n\[Showing lines 1-2\. Use offset=3 to continue\.\]$/);
 
-  const tail = await readFileTool({ path, offset: 5_999_999, limit: 5 }, { cwd: root });
+  const tail = await readFileTool({ path, offset: 5_999_999, limit: 5 }, { cwd: root }, root);
   assert.equal(tail.isError, undefined);
   assert.match(tail.content[0].text, /^y{99}\ny{99}/);
 });
@@ -47,15 +47,15 @@ test("only images keep the 5 MB cap; non-regular files are rejected", async (t) 
     Buffer.alloc(6 * 1024 * 1024),
   ]);
   await writeFile(join(root, "big.png"), png);
-  const image = await readFileTool({ path: join(root, "big.png") }, { cwd: root });
+  const image = await readFileTool({ path: join(root, "big.png") }, { cwd: root }, root);
   assert.equal(image.isError, true);
   assert.match(image.content[0].text, /exceeds the 5 MB image read limit/);
 
   await writeFile(join(root, "big.txt"), "z".repeat(6 * 1024 * 1024));
-  const text = await readFileTool({ path: join(root, "big.txt") }, { cwd: root });
+  const text = await readFileTool({ path: join(root, "big.txt") }, { cwd: root }, root);
   assert.equal(text.isError, undefined);
 
-  const directory = await readFileTool({ path: root }, { cwd: root });
+  const directory = await readFileTool({ path: root }, { cwd: root }, root);
   assert.equal(directory.isError, true);
   assert.match(directory.content[0].text, /is not a regular file/);
 });
@@ -82,7 +82,7 @@ test("~/.claude/CLAUDE.md is readable from any workspace, nothing else beside it
 
   const allowed = await registry.resolveReadPath(workspace, "~/.claude/CLAUDE.md");
   assert.equal(allowed.absolutePath, join(home, ".claude", "CLAUDE.md"));
-  const read = await readFileTool({ path: allowed.absolutePath }, { cwd: workspace.root });
+  const read = await readFileTool({ path: allowed.absolutePath }, { cwd: workspace.root }, allowed.ancestorRoot);
   assert.match(read.content[0].text, /global rules/);
 
   for (const path of ["~/.claude/secret.txt", "~/.claude"]) {

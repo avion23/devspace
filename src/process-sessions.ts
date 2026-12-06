@@ -5,6 +5,7 @@ import { createWriteStream, mkdirSync, readdirSync, statSync, unlinkSync, type W
 import { join } from "node:path";
 import { resolveShellCommand, terminateProcessTree, type KillableProcess } from "./process-platform.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
+import { childProcessEnvironment } from "./child-environment.js";
 
 export type ProcessSessionState =
   | "spawning"
@@ -58,6 +59,7 @@ const DEFAULT_COLUMNS = 80;
 const DEFAULT_ROWS = 24;
 const OWNER_TERMINATE_GRACE_MS = 2_000;
 const OWNER_KILL_WAIT_MS = 2_000;
+export const LOCAL_CALLER_ID = "devspace:local";
 
 async function allExitWithin(sessions: ProcessSession[], ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
@@ -74,6 +76,7 @@ async function allExitWithin(sessions: ProcessSession[], ms: number): Promise<bo
 
 export interface StartCommandInput {
   workspaceId: string;
+  callerId?: string;
   command: string;
   cwd: string;
   workspaceRoot?: string;
@@ -94,6 +97,7 @@ export interface StartCommandInput {
 
 export interface WriteStdinInput {
   workspaceId: string;
+  callerId?: string;
   sessionId: number;
   chars?: string;
   columns?: number;
@@ -125,6 +129,7 @@ interface ManagedProcess {
 interface ProcessSession {
   id: number;
   workspaceId: string;
+  callerId: string;
   process?: ManagedProcess;
   startedAt: number;
   columns: number;
@@ -182,7 +187,7 @@ function processEnvironment(input?: {
 }) {
   return {
     ...Object.fromEntries(
-      Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
+      Object.entries(childProcessEnvironment(process.env)).filter((entry): entry is [string, string] => entry[1] !== undefined),
     ),
     NO_COLOR: "1",
     TERM: "dumb",
@@ -328,6 +333,8 @@ export class ProcessOwner {
   private readonly sessions = new Set<ProcessSession>();
   private terminated = false;
 
+  constructor(readonly callerId = LOCAL_CALLER_ID) {}
+
   get isTerminated(): boolean {
     return this.terminated;
   }
@@ -396,7 +403,7 @@ export class ProcessSessionManager {
       throw new Error("Execution timeout must be positive and finite.");
     }
 
-    const session = this.createSession(input);
+    const session = this.createSession(input, owner?.callerId);
     this.sessions.set(session.id, session);
 
     try {
@@ -441,7 +448,12 @@ export class ProcessSessionManager {
   }
 
   async write(input: WriteStdinInput): Promise<ProcessSnapshot> {
-    const session = this.getOwnedSession(input.workspaceId, input.sessionId);
+    const session = this.getOwnedSession(
+      input.workspaceId,
+      input.sessionId,
+      this.owners.getStore()?.callerId ?? input.callerId ?? LOCAL_CALLER_ID,
+    );
+
     const chars = input.chars ?? "";
 
     const interactionRequested =
@@ -488,8 +500,12 @@ export class ProcessSessionManager {
     return snapshot;
   }
 
-  terminate(workspaceId: string, sessionId: number): void {
-    const session = this.getOwnedSession(workspaceId, sessionId);
+  terminate(workspaceId: string, sessionId: number, callerId = LOCAL_CALLER_ID): void {
+    const session = this.getOwnedSession(
+      workspaceId,
+      sessionId,
+      this.owners.getStore()?.callerId ?? callerId,
+    );
 
     if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "stop")) this.stop(session, "SIGTERM");
   }
@@ -614,7 +630,7 @@ export class ProcessSessionManager {
     }
   }
 
-  private createSession(input: StartCommandInput): ProcessSession {
+  private createSession(input: StartCommandInput, ownerCallerId?: string): ProcessSession {
     let resolveExit = (): void => undefined;
 
     const exitPromise = new Promise<void>((resolve) => {
@@ -624,6 +640,7 @@ export class ProcessSessionManager {
     const session: ProcessSession = {
       id: this.nextSessionId++,
       workspaceId: input.workspaceId,
+      callerId: ownerCallerId ?? input.callerId ?? LOCAL_CALLER_ID,
       startedAt: Date.now(),
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
@@ -718,11 +735,19 @@ export class ProcessSessionManager {
       rows: session.rows,
     });
 
+    const killableProcess: KillableProcess = {
+      pid: pty.pid,
+      kill(signal) {
+        pty.kill(signal);
+
+        return true;
+      },
+    };
+
     session.process = {
       write: (data) => pty.write(data),
       // The PTY leader starts its own process group; signal the whole group.
-      // SAFETY: IPty exposes pid and kill(signal), the KillableProcess surface used here.
-      kill: (signal = "SIGTERM") => terminateProcessTree(pty as unknown as KillableProcess, signal, true),
+      kill: (signal = "SIGTERM") => terminateProcessTree(killableProcess, signal, true),
       resize: (columns, rows) => pty.resize(columns, rows),
     };
     pty.onData((data) => this.append(session, data));
@@ -863,13 +888,17 @@ export class ProcessSessionManager {
     };
   }
 
-  private getOwnedSession(workspaceId: string, sessionId: number): ProcessSession {
+  private getOwnedSession(workspaceId: string, sessionId: number, callerId: string): ProcessSession {
     const session = this.sessions.get(sessionId);
 
     if (!session) throw new Error(`Unknown process session: ${sessionId}`);
 
     if (session.workspaceId !== workspaceId) {
       throw new Error(`Process session ${sessionId} does not belong to workspace ${workspaceId}.`);
+    }
+
+    if (session.callerId !== callerId) {
+      throw new Error("Process session does not exist for this caller.");
     }
 
     return session;

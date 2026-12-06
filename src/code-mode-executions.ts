@@ -2,7 +2,7 @@ import { optionalFields } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { randomUUID } from "node:crypto";
 import type { CodemodeResult } from "@earendil-works/pi-codemode";
-import { ProcessOwner, type ProcessSessionManager } from "./process-sessions.js";
+import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "./process-sessions.js";
 import type { CodeModeRegistry } from "./code-mode-registry.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
@@ -43,6 +43,7 @@ export const CODE_MODE_MANAGER_TRANSITIONS: TransitionTable<CodeModeManagerState
 interface Execution {
   id: string;
   workspaceId: string;
+  callerId: string;
   state: ExecutionState;
   controller: AbortController;
   processes: ProcessOwner;
@@ -98,7 +99,12 @@ export class CodeModeExecutions {
     private readonly processes: ProcessSessionManager,
   ) {}
 
-  async start(workspaceId: string, code: string, yieldTimeMs?: number): Promise<ExecutionSnapshot> {
+  async start(
+    workspaceId: string,
+    code: string,
+    yieldTimeMs?: number,
+    callerId = LOCAL_CALLER_ID,
+  ): Promise<ExecutionSnapshot> {
     if (this.state !== "open") throw new Error("DevSpace is shutting down; Code Mode scripts can no longer start.");
 
     const running = [...this.executions.values()].filter(
@@ -114,9 +120,10 @@ export class CodeModeExecutions {
     const execution: Execution = {
       id,
       workspaceId,
+      callerId,
       state: "running",
       controller: new AbortController(),
-      processes: new ProcessOwner(),
+      processes: new ProcessOwner(callerId),
       done: Promise.resolve(),
       startedAt: performance.now(),
     };
@@ -128,16 +135,21 @@ export class CodeModeExecutions {
     return this.snapshot(execution);
   }
 
-  async poll(workspaceId: string, id: string, yieldTimeMs?: number): Promise<ExecutionSnapshot> {
-    const execution = this.get(workspaceId, id);
+  async poll(
+    workspaceId: string,
+    id: string,
+    yieldTimeMs?: number,
+    callerId = LOCAL_CALLER_ID,
+  ): Promise<ExecutionSnapshot> {
+    const execution = this.get(workspaceId, id, callerId);
     await this.wait(execution, yieldWindow(yieldTimeMs, DEFAULT_POLL_MS));
 
     return this.snapshot(execution);
   }
 
   /** Resolves once the script has stopped and every command it started has exited. */
-  async cancel(workspaceId: string, id: string): Promise<ExecutionSnapshot> {
-    const execution = this.get(workspaceId, id);
+  async cancel(workspaceId: string, id: string, callerId = LOCAL_CALLER_ID): Promise<ExecutionSnapshot> {
+    const execution = this.get(workspaceId, id, callerId);
 
     if (execution.state === "running" || execution.state === "cancelling") {
       await this.stop(execution, "Execution cancelled by user.");
@@ -183,11 +195,11 @@ export class CodeModeExecutions {
     return execution.stopPromise;
   }
 
-  private get(workspaceId: string, id: string): Execution {
+  private get(workspaceId: string, id: string, callerId: string): Execution {
     const execution = this.executions.get(id);
 
-    if (!execution || execution.workspaceId !== workspaceId) {
-      throw new Error("Code execution does not exist in this workspace.");
+    if (!execution || execution.workspaceId !== workspaceId || execution.callerId !== callerId) {
+      throw new Error("Code execution does not exist in this workspace for this caller.");
     }
 
     return execution;
