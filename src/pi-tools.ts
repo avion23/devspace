@@ -3,7 +3,6 @@ import { constants } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import { assertNoSymlinkPathAncestors } from "./roots.js";
 import { finished } from "node:stream/promises";
-import { processImage } from "../node_modules/@earendil-works/pi-coding-agent/dist/utils/image-process.js";
 import {
   createEditTool,
   createWriteTool,
@@ -30,6 +29,15 @@ const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 // Images go to the model whole, so they keep a size cap. Text is streamed.
 const MAX_READ_IMAGE_BYTES = 5 * 1024 * 1024;
 const READ_NO_FOLLOW = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+
+const PI_IMAGE_PROCESSOR_URL = new URL(
+  "./utils/image-process.js",
+  import.meta.resolve("@earendil-works/pi-coding-agent"),
+).href;
+
+type PiImageProcessResult =
+  | { ok: true; data: string; mimeType: string; hints: string[] }
+  | { ok: false; message: string };
 
 function detectSupportedImageMimeType(buffer: Buffer): string | undefined {
   if (startsWithBytes(buffer, [0xff, 0xd8, 0xff])) {
@@ -359,6 +367,11 @@ export async function readFileTool(
       if (stats.size > MAX_READ_IMAGE_BYTES) {
         throw new Error(formatImageReadLimitError(params.path, stats.size));
       }
+
+      // SAFETY: Pi's read tool imports this function from the same dependency's shipped image-process module.
+      const { processImage } = await import(PI_IMAGE_PROCESSOR_URL) as {
+        processImage: (bytes: Uint8Array, mimeType: string) => Promise<PiImageProcessResult>;
+      };
 
       const processed = await processImage(await fileHandle.readFile(), mimeType);
 
