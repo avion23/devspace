@@ -281,20 +281,32 @@ async function issueAccessToken(fixture, clientName) {
   assert.equal(registration.status, 201, await registration.clone().text());
   const client = await registration.json();
 
+  const params = {
+    client_id: client.client_id,
+    redirect_uri: redirectUri,
+    response_type: "code",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    scope: "devspace",
+    resource,
+    state: "confinement-test",
+  };
+  const consent = await fetch(`${fixture.baseUrl}/authorize?${new URLSearchParams(params)}`);
+
+  const consentHtml = await consent.text();
+
+  const nonce = consentHtml.match(/name="consent_nonce" value="([^"]+)"/)?.[1];
+
+  assert.ok(nonce);
+
   const approval = await fetch(`${fixture.baseUrl}/authorize`, {
     method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: client.client_id,
-      redirect_uri: redirectUri,
-      response_type: "code",
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      scope: "devspace",
-      resource,
-      state: "confinement-test",
-      owner_token: OWNER_TOKEN,
-    }),
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: fixture.baseUrl,
+      "sec-fetch-site": "same-origin",
+    },
+    body: new URLSearchParams({ ...params, consent_nonce: nonce, owner_token: OWNER_TOKEN }),
     redirect: "manual",
   });
 

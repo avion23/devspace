@@ -291,16 +291,22 @@ async function getAccessToken(server) {
     code_challenge_method: "S256",
     resource,
     scope: "devspace",
+    state: "http-edge-test",
   });
   const authorizationPage = await fetch(authorizationPageUrl);
   assert.equal(authorizationPage.status, 200);
   assertSecurityHeaders(authorizationPage);
-  assert.match(await authorizationPage.text(), /Owner password/);
+  const nonce = (await authorizationPage.text()).match(/name="consent_nonce" value="([^"]+)"/)?.[1];
+
+  assert.match(authorizationPage.headers.get("content-type") ?? "", /text\/html/);
+  assert.ok(nonce);
 
   const authorization = await fetch(`${server.url}/authorize`, {
     method: "POST",
     redirect: "manual",
+    headers: { origin: server.url, "sec-fetch-site": "same-origin" },
     body: new URLSearchParams({
+      consent_nonce: nonce,
       client_id: client.client_id,
       redirect_uri: redirect,
       response_type: "code",
@@ -313,7 +319,7 @@ async function getAccessToken(server) {
     }),
   });
 
-  assert.equal(authorization.status, 302);
+  assert.equal(authorization.status, 302, await authorization.clone().text());
   const location = new URL(authorization.headers.get("location"));
 
   const tokenResponse = await fetch(`${server.url}/token`, {
