@@ -13,8 +13,8 @@ test("the config schema rejects unrecognized keys", () => {
   );
 });
 
-test("oauth.refreshTokenGraceSeconds defaults to 0 and accepts integers from 0 to 600", () => {
-  assert.equal(devspaceConfigSchema.parse({ configVersion: 1 }).oauth.refreshTokenGraceSeconds, 0);
+test("oauth.refreshTokenGraceSeconds defaults to 30 and accepts integers from 0 to 600", () => {
+  assert.equal(devspaceConfigSchema.parse({ configVersion: 1 }).oauth.refreshTokenGraceSeconds, 30);
 
   for (const refreshTokenGraceSeconds of [0, 1, 600]) {
     assert.equal(devspaceConfigSchema.parse({

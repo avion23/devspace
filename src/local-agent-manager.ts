@@ -469,12 +469,14 @@ export class LocalAgentManager {
 
       if (current.isErr()) return current;
 
-      const worktree = {
-        ...(capture.agent.worktreePath
-          ? { worktree: capture.agent.worktreePath, branch: capture.agent.branch }
-          : {}),
+      const worktree: Partial<Pick<LocalAgentWaitResult, "worktree" | "branch">> & LocalAgentSandboxExposure = {
         ...sandboxExposure(current.value ?? capture.agent),
       };
+
+      if (capture.agent.worktreePath) {
+        worktree.worktree = capture.agent.worktreePath;
+        worktree.branch = capture.agent.branch;
+      }
 
       if (!capture.turn) {
         results.push({ ...waitResultFromAgent(capture.agent, timedOut), ...worktree });

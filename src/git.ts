@@ -8,10 +8,11 @@ import type { WireInput } from "./json-value.js";
 const execFileAsync = promisify(execFile);
 
 const execErrorSchema = z.object({
-  killed: z.boolean().optional(),
-  code: z.union([z.number(), z.string()]).optional(),
-  stderr: z.string().optional(),
-  stdout: z.string().optional(),
+  killed: z.boolean().nullish(),
+  code: z.union([z.number(), z.string()]).nullish(),
+  signal: z.string().nullish(),
+  stderr: z.string().nullish(),
+  stdout: z.string().nullish(),
 }).passthrough();
 
 export interface GitCommandResult {

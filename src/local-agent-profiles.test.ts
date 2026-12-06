@@ -45,11 +45,10 @@ test("workspace agent profiles larger than 1 MiB are rejected before parsing", a
   const filePath = join(workspaceRoot, ".devspace", "agents", "oversized.md");
   await writeFile(filePath, `${"x".repeat(1024 * 1024 + 1)}`);
 
-  await assert.rejects(
-    loadLocalAgentProfiles(enabledConfig, workspaceRoot),
-    (error: unknown) => error instanceof Error
-      && error.message === `Subagent profile exceeds 1 MiB: ${filePath}`,
-  );
+  await assert.rejects(loadLocalAgentProfiles(enabledConfig, workspaceRoot), {
+    name: "Error",
+    message: `Subagent profile exceeds 1 MiB: ${filePath}`,
+  });
 });
 
 test("no profiles load while subagents are disabled", async (t) => {

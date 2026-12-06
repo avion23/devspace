@@ -46,6 +46,7 @@ type StagedTextFile = TextFile | null;
 type FileIdentity = Pick<Stats, "dev" | "ino">;
 
 type FileIdentityReader = (path: string) => Promise<FileIdentity>;
+
 const PATCH_NO_FOLLOW = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 const PATCH_DIRECTORY_FLAGS = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
@@ -512,6 +513,7 @@ async function writeTextFile(root: string, destination: string, content: string,
 
   try {
     await assertSafePatchParents(root, temporary);
+
     const fileHandle = await open(
       temporary,
       constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
@@ -544,6 +546,7 @@ async function ensurePatchDirectories(root: string, directory: string): Promise<
     try {
       await mkdir(current);
     } catch (error) {
+      // SAFETY: mkdir throws NodeJS.ErrnoException with string errno codes such as EEXIST.
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     }
 
@@ -591,6 +594,7 @@ async function assertSafePatchDirectories(root: string, directory: string): Prom
     try {
       metadata = await lstat(directory);
     } catch (error) {
+      // SAFETY: lstat throws NodeJS.ErrnoException with string errno codes such as ENOENT.
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
