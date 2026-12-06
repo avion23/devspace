@@ -1,4 +1,4 @@
-import { isErrorValue } from "./json-value.js";
+import { isErrorValue, type WireInput } from "./json-value.js";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
@@ -8,8 +8,11 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { Result, type Result as BetterResult } from "better-result";
+import { validateGitRefInput } from "./git.js";
 import {
   cleanupManagedWorktrees,
+  createManagedWorktree,
+  GitWorktreeError,
   ManagedWorktreeError,
   managedWorktreeRecoveryRef,
   restoreManagedWorktree,
@@ -333,6 +336,59 @@ test("cleanup rejects a managed worktree path replaced by a symlink", { skip: pl
   assert.equal(result.failed.some((entry) => entry.workspaceId === "ws_symlink"), true);
   assert.equal(await pathExists(join(victimRoot, "KEEP.txt")), true);
   assert.equal(fixture.store.getSession("ws_symlink")?.status, "active");
+});
+
+test("validateGitRefInput rejects leading-dash option injection and invalid ref sequences", () => {
+  for (const invalid of [
+    "--upload-pack=evil",
+    "--upload-pack",
+    "-c",
+    "-c core.sshCommand=evil",
+    "-",
+    "",
+    "main\0",
+    "main\n--flag",
+    "main\r--flag",
+    "a".repeat(257),
+  ]) {
+    assert.throws(() => validateGitRefInput(invalid, "Git ref"), /cannot start with '-'/);
+  }
+
+  for (const valid of ["HEAD", "main", "feature/my-branch_1", "a".repeat(256)]) {
+    assert.doesNotThrow(() => validateGitRefInput(valid, "Git ref"));
+  }
+});
+
+test("createManagedWorktree rejects leading-dash option injection and invalid branch ref sequences", async (t) => {
+  const fixture = await worktreeFixture(t, "ws_ref_validation");
+
+  for (const dangerousRef of ["--upload-pack=evil", "-c", "-q", "main\n--upload-pack=evil"]) {
+    await assert.rejects(
+      () => createManagedWorktree({
+        sourcePath: fixture.sourceRoot,
+        baseRef: dangerousRef,
+        config: {
+          allowedRoots: [fixture.root],
+          worktreeRoot: fixture.worktreeRoot,
+        },
+      }),
+      (error: WireInput) => error instanceof GitWorktreeError && error.code === "GIT_INVALID_BASE_REF",
+    );
+  }
+
+  for (const invalidBranch of ["--upload-pack=evil", "-c", "bad..branch", "refs//bad", ".hidden", "bad branch", "bad.lock"]) {
+    await assert.rejects(
+      () => createManagedWorktree({
+        sourcePath: fixture.sourceRoot,
+        branch: invalidBranch,
+        config: {
+          allowedRoots: [fixture.root],
+          worktreeRoot: fixture.worktreeRoot,
+        },
+      }),
+      (error: WireInput) => error instanceof GitWorktreeError && error.code === "GIT_WORKTREE_CREATE_FAILED",
+    );
+  }
 });
 
 interface WorktreeFixture {

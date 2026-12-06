@@ -1,6 +1,6 @@
 import { isJsonNumber } from "./json-value.js";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -103,6 +103,7 @@ test("a process started after environment-based server configuration does not in
   } finally {
     if (previousToken === undefined) delete process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
     else process.env.DEVSPACE_OAUTH_OWNER_TOKEN = previousToken;
+
     if (previousConfigDir === undefined) delete process.env.DEVSPACE_CONFIG_DIR;
     else process.env.DEVSPACE_CONFIG_DIR = previousConfigDir;
   }
@@ -144,6 +145,7 @@ test("a background session is only readable from its own workspace and reports c
 
 test("process sessions are bound to the caller identity", async (t) => {
   const manager = createManager(t);
+
   const background = await manager.start({
     workspaceId: "workspace-a",
     callerId: "client-a",
@@ -153,6 +155,7 @@ test("process sessions are bound to the caller identity", async (t) => {
   });
 
   assert.ok(background.sessionId);
+
   await assert.rejects(
     manager.write({ workspaceId: "workspace-a", callerId: "client-b", sessionId: background.sessionId }),
     /does not exist for this caller/,
@@ -164,6 +167,7 @@ test("process sessions are bound to the caller identity", async (t) => {
     sessionId: background.sessionId,
     yieldTimeMs: 2_000,
   });
+
   assert.equal(completed.running, false);
   assert.match(completed.output, /finished/);
 });
@@ -369,6 +373,144 @@ test("termination stays bounded when a descendant escapes the process group", { 
   const unconfirmed = await owner.terminate();
   assert.equal(unconfirmed, 1, "the escaped descendant's open pipe is reported");
   assert.ok(Date.now() - startedAt < 10_000, "termination stays bounded");
+});
+
+test("ProcessSessionManager enforces maxConcurrentSessions", async (t) => {
+  const manager = new ProcessSessionManager({
+    maxConcurrentSessions: 2,
+    completedSessionTtlMs: 1_000,
+  });
+
+  t.after(() => manager.shutdown());
+
+  const first = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "process.stdin.once('data', () => process.exit(0))"`,
+    yieldTimeMs: 5,
+  });
+
+  const second = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "process.stdin.once('data', () => process.exit(0))"`,
+    yieldTimeMs: 5,
+  });
+
+  assert.equal(first.running, true);
+  assert.equal(second.running, true);
+  assert.ok(first.sessionId);
+
+  await assert.rejects(
+    manager.start({
+      workspaceId: "workspace-a",
+      cwd: process.cwd(),
+      command: `${node} -e "console.log('third')"`,
+      yieldTimeMs: 1_000,
+    }),
+    /Maximum concurrent process sessions reached \(2\)/,
+  );
+
+  const finishedFirst = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: first.sessionId,
+    chars: "done\n",
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(finishedFirst.running, false);
+
+  const third = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "console.log('slot-freed')"`,
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(third.running, false);
+  assert.match(third.output, /slot-freed/);
+});
+
+test("ProcessSessionManager enforces maxLogBytes on session log files", async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), "devspace-process-log-limit-"));
+
+  const manager = new ProcessSessionManager({
+    logDir,
+    maxLogBytes: 64,
+    completedSessionTtlMs: 1_000,
+  });
+
+  t.after(() => {
+    manager.shutdown();
+    rmSync(logDir, { recursive: true, force: true });
+  });
+
+  const snapshot = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "console.log('line-1-within-limit'); console.log('x'.repeat(200))"`,
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(snapshot.running, false);
+  assert.equal(snapshot.exitCode, 0);
+
+  const files = readdirSync(logDir).filter((name) => name.endsWith(".log"));
+  assert.equal(files.length, 1);
+
+  const logContent = readFileSync(join(logDir, files[0]!), "utf8");
+  assert.match(logContent, /line-1-within-limit/);
+  assert.match(logContent, /\.\.\. session log truncated at 64 byte limit \.\.\./);
+  assert.equal(logContent.includes("x".repeat(200)), false);
+});
+
+test("ProcessSessionManager propagates errorOnFailure across foreground and background snapshots", async (t) => {
+  const manager = createManager(t);
+
+  const failedWithFlag = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "console.error('boom'); process.exit(3)"`,
+    errorOnFailure: true,
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(failedWithFlag.running, false);
+  assert.equal(failedWithFlag.exitCode, 3);
+  assert.equal(failedWithFlag.errorOnFailure, true);
+
+  const failedWithoutFlag = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "process.exit(2)"`,
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(failedWithoutFlag.running, false);
+  assert.equal(failedWithoutFlag.exitCode, 2);
+  assert.equal(failedWithoutFlag.errorOnFailure, undefined);
+
+  const backgroundWithFlag = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "setTimeout(() => process.exit(4), 60)"`,
+    errorOnFailure: true,
+    yieldTimeMs: 5,
+  });
+
+  assert.equal(backgroundWithFlag.running, true);
+  assert.equal(backgroundWithFlag.errorOnFailure, true);
+  assert.ok(backgroundWithFlag.sessionId);
+
+  const completedWithFlag = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: backgroundWithFlag.sessionId,
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(completedWithFlag.running, false);
+  assert.equal(completedWithFlag.exitCode, 4);
+  assert.equal(completedWithFlag.errorOnFailure, true);
 });
 
 function createManager(t: TestContext): ProcessSessionManager {

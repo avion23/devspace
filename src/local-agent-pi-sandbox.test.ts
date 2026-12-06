@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
+import { childProcessEnvironment, GIT_AMBIENT_ENVIRONMENT_KEYS } from "./child-environment.js";
 import {
   createUserNamespaceDenialDetector,
   isUserNamespaceDenied,
@@ -203,5 +204,59 @@ test("a workspace symlink retargeted outside cannot redirect sandboxed bash", { 
     assert.equal(existsSync(escapedBashFile), false);
   } finally {
     await releasePiSandboxSession(retargetedSession);
+  }
+});
+
+test("childProcessEnvironment strips DEVSPACE_OAUTH_OWNER_TOKEN and GIT_AMBIENT_ENVIRONMENT_KEYS", () => {
+  const sourceEnv: NodeJS.ProcessEnv = {
+    PATH: "/usr/bin",
+    DEVSPACE_OAUTH_OWNER_TOKEN: "secret-owner-token",
+    GIT_DIR: "/tmp/repo/.git",
+    GIT_WORK_TREE: "/tmp/repo",
+    GIT_INDEX_FILE: "/tmp/repo/.git/index",
+    GIT_COMMON_DIR: "/tmp/repo/.git",
+    GIT_OBJECT_DIRECTORY: "/tmp/repo/.git/objects",
+    GIT_ALTERNATE_OBJECT_DIRECTORIES: "/tmp/other/.git/objects",
+    GIT_AUTHOR_NAME: "DevSpace",
+    CUSTOM_KEEP: "keep-me",
+  };
+
+  const defaultStripped = childProcessEnvironment(sourceEnv);
+  assert.equal(defaultStripped.DEVSPACE_OAUTH_OWNER_TOKEN, undefined);
+  assert.equal(defaultStripped.PATH, "/usr/bin");
+  assert.equal(defaultStripped.CUSTOM_KEEP, "keep-me");
+  assert.equal(sourceEnv.DEVSPACE_OAUTH_OWNER_TOKEN, "secret-owner-token");
+
+  const gitStripped = childProcessEnvironment(sourceEnv, GIT_AMBIENT_ENVIRONMENT_KEYS);
+  assert.equal(gitStripped.DEVSPACE_OAUTH_OWNER_TOKEN, undefined);
+  assert.equal(gitStripped.GIT_AUTHOR_NAME, "DevSpace");
+  assert.equal(gitStripped.CUSTOM_KEEP, "keep-me");
+
+  for (const key of GIT_AMBIENT_ENVIRONMENT_KEYS) {
+    assert.equal(gitStripped[key], undefined, `${key} must be stripped`);
+    assert.ok(sourceEnv[key], `${key} must remain untouched on sourceEnv`);
+  }
+});
+
+test("sandboxed bash strips DEVSPACE_OAUTH_OWNER_TOKEN from child environment", { skip: sandboxSkip }, async (t) => {
+  const { tools } = await sandboxFixture(t);
+  const bash = tools.get("bash");
+  assert.ok(bash, "Pi sandbox extension registers a bash tool");
+
+  const previousToken = process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
+  process.env.DEVSPACE_OAUTH_OWNER_TOKEN = "sandbox-secret-owner-token";
+
+  try {
+    // SAFETY: The surrounding checks or construction already match this type.
+    const result = await bash.execute("sandbox-owner-token-strip-test", {
+      command: "printf %s \"${DEVSPACE_OAUTH_OWNER_TOKEN:-absent}\"",
+    }) as {
+      content: Array<{ type: string; text?: string }>;
+    };
+
+    assert.equal(result.content[0]?.text, "absent");
+  } finally {
+    if (previousToken === undefined) delete process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
+    else process.env.DEVSPACE_OAUTH_OWNER_TOKEN = previousToken;
   }
 });

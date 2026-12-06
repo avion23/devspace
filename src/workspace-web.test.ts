@@ -105,12 +105,110 @@ test("workspace pages reject hosts outside the allowed hosts", async (t) => {
 
 test("a malformed encoded session cookie is treated as absent", async (t) => {
   const { baseUrl } = await startServer(t);
+
   const response = await fetch(`${baseUrl}/web/login`, {
     headers: { Cookie: "devspace_web_session=%ZZ" },
   });
 
   assert.equal(response.status, 200);
   assert.match(await response.text(), /DevSpace/);
+});
+
+test("/web/login rejects CRLF, protocol-relative, and external next targets", async (t) => {
+  const { baseUrl } = await startServer(t);
+  const sameOrigin = { Origin: baseUrl, "Sec-Fetch-Site": "same-origin" };
+
+  const unsafeNextTargets = [
+    "/web/w/ws_web\r\nLocation: https://evil.example",
+    "/web/w/ws_web\nSet-Cookie: a=b",
+    "/web/w/ws_web\0",
+    "//evil.example/phish",
+    "/web/\\evil.example",
+    "https://evil.example/steal",
+    "/web/login?loop=1",
+  ];
+
+  for (const unsafeNext of unsafeNextTargets) {
+    const getLogin = await fetch(`${baseUrl}/web/login?${new URLSearchParams({ next: unsafeNext })}`);
+    assert.equal(getLogin.status, 200);
+    const html = await getLogin.text();
+    assert.match(html, /name="next" value="\/web\/"/);
+
+    const postLogin = await login(baseUrl, OWNER_TOKEN, sameOrigin, unsafeNext);
+    assert.equal(postLogin.status, 303);
+    assert.equal(postLogin.headers.get("location"), "/web/");
+  }
+});
+
+test("/web/login enforces per-IP failed login throttling with 429", async (t) => {
+  const { baseUrl } = await startServer(t);
+  const attackerIp = "198.51.100.42";
+  const otherIp = "198.51.100.43";
+  const sameOrigin = { Origin: baseUrl, "Sec-Fetch-Site": "same-origin" };
+
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const denied = await login(baseUrl, "wrong-owner-token", {
+      ...sameOrigin,
+      "X-Forwarded-For": attackerIp,
+    });
+
+    assert.equal(denied.status, 401);
+  }
+
+  const throttled = await login(baseUrl, OWNER_TOKEN, {
+    ...sameOrigin,
+    "X-Forwarded-For": attackerIp,
+  });
+
+  assert.equal(throttled.status, 429);
+  assert.equal(throttled.headers.get("set-cookie"), null);
+
+  const otherAllowed = await login(baseUrl, OWNER_TOKEN, {
+    ...sameOrigin,
+    "X-Forwarded-For": otherIp,
+  });
+
+  assert.equal(otherAllowed.status, 303);
+  assert.ok(otherAllowed.headers.get("set-cookie"));
+});
+
+test("/web/login bounds active sessions to 128 using LRU eviction", async (t) => {
+  const { baseUrl } = await startServer(t);
+  const sameOrigin = { Origin: baseUrl, "Sec-Fetch-Site": "same-origin" };
+  const cookies: string[] = [];
+
+  for (let index = 0; index < 128; index += 1) {
+    const response = await login(baseUrl, OWNER_TOKEN, sameOrigin);
+    assert.equal(response.status, 303);
+    const cookie = response.headers.get("set-cookie")?.split(";")[0];
+    assert.ok(cookie);
+    cookies.push(cookie);
+  }
+
+  // Touch session 1 so session 0 remains the least recently used, then verify
+  // session 1 moves behind session 2 after another access.
+  const touchOne = await fetch(`${baseUrl}/web/api/workspaces`, { headers: { Cookie: cookies[1]! } });
+  assert.equal(touchOne.status, 200);
+
+  const overflow = await login(baseUrl, OWNER_TOKEN, sameOrigin);
+  assert.equal(overflow.status, 303);
+  const cookie129 = overflow.headers.get("set-cookie")?.split(";")[0];
+  assert.ok(cookie129);
+
+  const evictedZero = await fetch(`${baseUrl}/web/api/workspaces`, { headers: { Cookie: cookies[0]! } });
+  assert.equal(evictedZero.status, 401);
+
+  const keptOne = await fetch(`${baseUrl}/web/api/workspaces`, { headers: { Cookie: cookies[1]! } });
+  assert.equal(keptOne.status, 200);
+
+  const keptNewest = await fetch(`${baseUrl}/web/api/workspaces`, { headers: { Cookie: cookie129 } });
+  assert.equal(keptNewest.status, 200);
+
+  const secondOverflow = await login(baseUrl, OWNER_TOKEN, sameOrigin);
+  assert.equal(secondOverflow.status, 303);
+
+  const evictedTwo = await fetch(`${baseUrl}/web/api/workspaces`, { headers: { Cookie: cookies[2]! } });
+  assert.equal(evictedTwo.status, 401);
 });
 
 async function startServer(t: TestContext): Promise<{ baseUrl: string; root: string }> {

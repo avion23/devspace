@@ -1,4 +1,4 @@
-import { isJsonString } from "./json-value.js";
+import { isJsonString, type WireInput } from "./json-value.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
@@ -9,6 +9,8 @@ import test, { type TestContext } from "node:test";
 import { loadConfig } from "./config.js";
 import type { DevspaceConfig } from "./config-schema.js";
 import { openDatabase } from "./db/client.js";
+import { migrateDatabase } from "./db/migrations.js";
+import { openSqlite } from "./db/sqlite.js";
 import { hashClientSecret } from "./oauth-store.js";
 import { SqliteOAuthStore } from "./oauth-store.js";
 import { createServer } from "./server.js";
@@ -527,6 +529,333 @@ test("HTTP grants survive a same-credential restart and are revoked by a changed
 
   assert.equal(revokedRefresh.status, 400);
   assert.equal((await parseResponse(revokedRefresh, oauthErrorResponseSchema)).error, "invalid_grant");
+});
+
+test("consent POST enforces consent_nonce, Origin, Referer, and Sec-Fetch-Site validation", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-csrf-"));
+  const config = oauthConfig(root);
+  const server = await startOAuthServer(t, root, config);
+
+  const registration = await registerClient(server.url, {
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "none",
+  });
+
+  assert.equal(registration.status, 201);
+  const client = await parseResponse(registration, clientIdResponseSchema);
+  const params = authorizationParams(client.client_id, callbackUrl, "csrf-state");
+  const consent = await getConsent(server.url, params);
+
+  const originMismatch = await postConsent(server.url, params, consent.nonce, ownerToken, {
+    origin: "https://evil.example",
+    fetchSite: "same-origin",
+  });
+
+  assert.equal(originMismatch.status, 403);
+
+  const crossSiteNoOrigin = await postConsent(server.url, params, consent.nonce, ownerToken, {
+    omitOrigin: true,
+    fetchSite: "cross-site",
+  });
+
+  assert.equal(crossSiteNoOrigin.status, 403);
+
+  const sameSiteNoOrigin = await postConsent(server.url, params, consent.nonce, ownerToken, {
+    omitOrigin: true,
+    fetchSite: "same-site",
+  });
+
+  assert.equal(sameSiteNoOrigin.status, 403);
+
+  const sameOriginHeaderWithoutOriginOrReferer = await postConsent(server.url, params, consent.nonce, ownerToken, {
+    omitOrigin: true,
+    fetchSite: "same-origin",
+  });
+
+  assert.equal(sameOriginHeaderWithoutOriginOrReferer.status, 403);
+
+  const badReferer = await fetch(`${server.url}/authorize`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      referer: "https://evil.example/form",
+    },
+    body: new URLSearchParams({ ...params, consent_nonce: consent.nonce, owner_token: ownerToken }),
+  });
+
+  assert.equal(badReferer.status, 403);
+
+  const unknownNonce = await postConsent(server.url, params, "unknown-consent-nonce", ownerToken);
+  assert.equal(unknownNonce.status, 400);
+
+  // Failed CSRF checks and unknown nonces must not consume the valid nonce.
+  const approved = await postConsent(server.url, params, consent.nonce, ownerToken);
+  assert.equal(approved.status, 302);
+});
+
+test("HTTP /token enforces refreshTokenGraceSeconds replay window", async (t) => {
+  const realDateNow = Date.now;
+  let nowMs = 2_000_000_000_000;
+  Date.now = () => nowMs;
+
+  t.after(() => {
+    Date.now = realDateNow;
+  });
+
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-http-grace-"));
+  const config = oauthConfig(root, { refreshTokenGraceSeconds: 30 });
+  const server = await startOAuthServer(t, root, config);
+
+  const registration = await registerClient(server.url, {
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "none",
+  });
+
+  assert.equal(registration.status, 201);
+  const client = await parseResponse(registration, clientIdResponseSchema);
+  const verifier = "http-grace-verifier-012345678901234567890123";
+  const params = authorizationParams(client.client_id, callbackUrl, "grace-state");
+  params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
+  const consent = await getConsent(server.url, params);
+  const approval = await postConsent(server.url, params, consent.nonce, ownerToken);
+  assert.equal(approval.status, 302);
+  const code = new URL(approval.headers.get("location")!).searchParams.get("code")!;
+
+  const initialExchange = await postForm(server.url, "/token", {
+    grant_type: "authorization_code",
+    client_id: client.client_id,
+    code,
+    code_verifier: verifier,
+    redirect_uri: callbackUrl,
+    resource: resourceUrl,
+  });
+
+  assert.equal(initialExchange.status, 200);
+  const initialTokens = await parseResponse(initialExchange, tokenPairResponseSchema);
+
+  const firstRefresh = await postForm(server.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    refresh_token: initialTokens.refresh_token,
+    resource: resourceUrl,
+  });
+
+  assert.equal(firstRefresh.status, 200);
+  const rotatedTokens = await parseResponse(firstRefresh, tokenPairResponseSchema);
+  assert.notEqual(rotatedTokens.refresh_token, initialTokens.refresh_token);
+
+  nowMs += 15_000;
+
+  const replayWithinGrace = await postForm(server.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    refresh_token: initialTokens.refresh_token,
+    resource: resourceUrl,
+  });
+
+  assert.equal(replayWithinGrace.status, 200);
+  const replayedTokens = await parseResponse(replayWithinGrace, tokenPairResponseSchema);
+  assert.equal(replayedTokens.access_token, rotatedTokens.access_token);
+  assert.equal(replayedTokens.refresh_token, rotatedTokens.refresh_token);
+
+  nowMs += 16_000;
+
+  const replayAfterGrace = await postForm(server.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    refresh_token: initialTokens.refresh_token,
+    resource: resourceUrl,
+  });
+
+  assert.equal(replayAfterGrace.status, 400);
+  assert.equal((await parseResponse(replayAfterGrace, oauthErrorResponseSchema)).error, "invalid_grant");
+
+  const nextRefresh = await postForm(server.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    refresh_token: rotatedTokens.refresh_token,
+    resource: resourceUrl,
+  });
+
+  assert.equal(nextRefresh.status, 200);
+});
+
+test("Migration 18 (oauth-hardening) hashes plaintext client secrets idempotently via migrateDatabase", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-migration18-"));
+
+  t.after(async () => {
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const sqlite = openSqlite(join(root, "migration18.sqlite"));
+
+  t.after(() => {
+    sqlite.close();
+  });
+
+  migrateDatabase(sqlite);
+
+  const plainSecret = "plaintext-legacy-secret-123";
+  const preHashedSecret = hashClientSecret("already-hashed-secret-456");
+
+  sqlite.prepare("delete from devspace_schema_migrations where version = 18").run();
+  sqlite.exec(`
+    alter table oauth_refresh_tokens drop column first_issued_at;
+    alter table oauth_refresh_tokens drop column issued_at;
+    drop table oauth_settings;
+  `);
+
+  const insertClient = sqlite.prepare("insert into oauth_clients (client_id, client_json, issued_at) values (?, ?, ?)");
+  const now = Math.floor(Date.now() / 1000);
+
+  insertClient.run("plain-client", JSON.stringify({
+    client_id: "plain-client",
+    client_secret: plainSecret,
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "client_secret_post",
+  }), now);
+
+  insertClient.run("hashed-client", JSON.stringify({
+    client_id: "hashed-client",
+    client_secret: preHashedSecret,
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "client_secret_post",
+  }), now);
+
+  insertClient.run("public-client", JSON.stringify({
+    client_id: "public-client",
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "none",
+  }), now);
+
+  migrateDatabase(sqlite);
+  migrateDatabase(sqlite);
+
+  // Re-running migration 18 even when columns already exist must not double-hash secrets.
+  sqlite.prepare("delete from devspace_schema_migrations where version = 18").run();
+  migrateDatabase(sqlite);
+
+  const readSecret = (clientId: string): string | undefined => {
+    const row = sqlite.prepare("select client_json from oauth_clients where client_id = ?").get(clientId);
+    assert.ok(row);
+
+    return OAuthClientInformationFullSchema.parse(JSON.parse(String(row.client_json))).client_secret;
+  };
+
+  assert.equal(readSecret("plain-client"), hashClientSecret(plainSecret));
+  assert.equal(readSecret("hashed-client"), preHashedSecret);
+  assert.equal(readSecret("public-client"), undefined);
+
+  const versionRows = sqlite
+    .prepare("select version, name from devspace_schema_migrations where version = 18")
+    .all();
+
+  assert.equal(versionRows.length, 1);
+  assert.equal(versionRows[0]?.name, "oauth-hardening");
+});
+
+test("OAuth and debug HTTP logs do not leak plaintext secrets or tokens", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-log-leak-"));
+
+  const config = loadConfig(writeTestDevspaceConfig(join(root, "config"), {
+    server: { port: 1, publicBaseUrl: "https://agent.example.com" },
+    storage: { stateDir: join(root, "state") },
+    workspaces: { allowedRoots: [root] },
+    logging: { level: "debug", format: "json", requests: true, toolCalls: true, shellCommands: true },
+  }));
+
+  const capturedLogs: string[] = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  const originalError = console.error;
+
+  const capture = (...args: WireInput[]) => {
+    capturedLogs.push(args.map((arg) => String(arg)).join(" "));
+  };
+
+  console.log = capture;
+  console.warn = capture;
+  console.error = capture;
+
+  t.after(() => {
+    console.log = originalLog;
+    console.warn = originalWarn;
+    console.error = originalError;
+  });
+
+  const server = await startOAuthServer(t, root, config);
+
+  const registration = await registerClient(server.url, {
+    client_name: "Logged Confidential Client",
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "client_secret_post",
+  });
+
+  assert.equal(registration.status, 201);
+  const client = await parseResponse(registration, confidentialClientResponseSchema);
+  const verifier = "log-redaction-verifier-01234567890123456789";
+  const params = authorizationParams(client.client_id, callbackUrl, "log-state");
+  params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
+  const consent = await getConsent(server.url, params);
+
+  const failedConsent = await postConsent(server.url, params, consent.nonce, "wrong-owner-secret-value");
+  assert.equal(failedConsent.status, 401);
+
+  const secondConsent = await getConsent(server.url, params);
+  const approved = await postConsent(server.url, params, secondConsent.nonce, ownerToken);
+  assert.equal(approved.status, 302);
+  const code = new URL(approved.headers.get("location")!).searchParams.get("code")!;
+
+  const badSecretToken = await postForm(server.url, "/token", {
+    grant_type: "authorization_code",
+    client_id: client.client_id,
+    client_secret: "wrong-client-secret-value",
+    code,
+    code_verifier: verifier,
+    redirect_uri: callbackUrl,
+    resource: resourceUrl,
+  });
+
+  assert.equal(badSecretToken.status, 400);
+  assert.equal((await parseResponse(badSecretToken, oauthErrorResponseSchema)).error, "invalid_client");
+
+  const freshConsent = await getConsent(server.url, params);
+  const freshApproval = await postConsent(server.url, params, freshConsent.nonce, ownerToken);
+  const freshCode = new URL(freshApproval.headers.get("location")!).searchParams.get("code")!;
+
+  const exchange = await postForm(server.url, "/token", {
+    grant_type: "authorization_code",
+    client_id: client.client_id,
+    client_secret: client.client_secret,
+    code: freshCode,
+    code_verifier: verifier,
+    redirect_uri: callbackUrl,
+    resource: resourceUrl,
+  });
+
+  assert.equal(exchange.status, 200);
+  const tokens = await parseResponse(exchange, tokenPairResponseSchema);
+
+  const mcpResponse = await mcpInitialize(server.url, tokens.access_token);
+  assert.equal(mcpResponse.status, 200);
+
+  const revokeResponse = await postForm(server.url, "/revoke", {
+    client_id: client.client_id,
+    client_secret: client.client_secret,
+    token: tokens.refresh_token,
+  });
+
+  assert.equal(revokeResponse.status, 200);
+
+  const combinedLogs = capturedLogs.join("\n");
+  assert.ok(capturedLogs.length > 0, "debug request logging emitted log lines");
+  assert.equal(combinedLogs.includes(ownerToken), false, "logs must not contain ownerToken");
+  assert.equal(combinedLogs.includes("wrong-owner-secret-value"), false, "logs must not contain attempted owner passwords");
+  assert.equal(combinedLogs.includes(client.client_secret), false, "logs must not contain client_secret");
+  assert.equal(combinedLogs.includes("wrong-client-secret-value"), false, "logs must not contain attempted client_secret");
+  assert.equal(combinedLogs.includes(tokens.access_token), false, "logs must not contain access_token");
+  assert.equal(combinedLogs.includes(tokens.refresh_token), false, "logs must not contain refresh_token");
 });
 
 function oauthConfig(root: string, oauth: Partial<DevspaceConfig["oauth"]> = {}) {

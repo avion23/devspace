@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -171,6 +171,77 @@ test("skill files and their resources resolve as skill reads", async (t) => {
   const resourcePath = join(projectSkill.baseDir, "references.md");
   await writeFile(resourcePath, "reference\n");
   assert.equal(resolveSkillReadPath(loaded.skills, resourcePath)?.absolutePath, resourcePath);
+});
+
+test("resolveSkillReadPath rejects path traversal and symlink escapes outside skill root", async (t) => {
+  const { projectRoot, agentDir, explicitSkills, configDir } = await fixture(t);
+  const outsideDir = join(projectRoot, "..", "outside-skill-secret");
+  const outsideFile = join(outsideDir, "secret.md");
+  await mkdir(outsideDir, { recursive: true });
+  await writeFile(outsideFile, "top secret\n");
+
+  const config = loadConfig(writeTestDevspaceConfig(configDir, {
+    server: { port: 1 },
+    workspaces: { allowedRoots: [projectRoot] },
+    skills: {
+      agentDir,
+      paths: [explicitSkills, "~/.claude/skills", "./.claude/skills"],
+    },
+  }));
+
+  const loaded = loadWorkspaceSkills(config, projectRoot);
+  const projectSkill = loaded.skills.find((skill) => skill.name === "agent-project-skill");
+  assert.ok(projectSkill);
+
+  assert.equal(
+    resolveSkillReadPath(loaded.skills, join(projectSkill.baseDir, "..", "outside.md")),
+    undefined,
+  );
+  assert.equal(
+    resolveSkillReadPath(loaded.skills, join(projectSkill.baseDir, "..", "..", "..", "outside-skill-secret", "secret.md")),
+    undefined,
+  );
+
+  if (process.platform !== "win32") {
+    const fileEscapeLink = join(projectSkill.baseDir, "escaped-file.md");
+    const dirEscapeLink = join(projectSkill.baseDir, "escaped-dir");
+    const internalTarget = join(projectSkill.baseDir, "internal.md");
+    const internalLink = join(projectSkill.baseDir, "internal-link.md");
+
+    await writeFile(internalTarget, "safe internal doc\n");
+    await symlink(outsideFile, fileEscapeLink);
+    await symlink(outsideDir, dirEscapeLink, "dir");
+    await symlink(internalTarget, internalLink);
+
+    assert.equal(resolveSkillReadPath(loaded.skills, fileEscapeLink), undefined);
+    assert.equal(resolveSkillReadPath(loaded.skills, join(dirEscapeLink, "secret.md")), undefined);
+    assert.equal(resolveSkillReadPath(loaded.skills, internalLink)?.absolutePath, internalLink);
+
+    const symlinkedSkillDir = join(projectRoot, ".agents", "skills", "symlink-escape-skill");
+    await mkdir(symlinkedSkillDir, { recursive: true });
+    await symlink(outsideFile, join(symlinkedSkillDir, "SKILL.md"));
+
+    const outsideSkillPackage = join(outsideDir, "outside-skill-pkg");
+    await mkdir(outsideSkillPackage, { recursive: true });
+    await writeFile(
+      join(outsideSkillPackage, "SKILL.md"),
+      [
+        "---",
+        "name: outside-skill-pkg",
+        "description: Outside skill package.",
+        "---",
+        "",
+        "# Outside Skill",
+      ].join("\n"),
+    );
+
+    const symlinkedPackageLink = join(projectRoot, ".agents", "skills", "outside-skill-pkg");
+    await symlink(outsideSkillPackage, symlinkedPackageLink, "dir");
+
+    const reloaded = loadWorkspaceSkills(config, projectRoot);
+    assert.equal(reloaded.skills.some((skill) => skill.name === "symlink-escape-skill"), false);
+    assert.equal(reloaded.skills.some((skill) => skill.name === "outside-skill-pkg"), false);
+  }
 });
 
 async function fixture(t: TestContext) {
