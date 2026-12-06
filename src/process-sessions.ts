@@ -453,6 +453,7 @@ export class ProcessSessionManager {
       input.sessionId,
       this.owners.getStore()?.callerId ?? input.callerId ?? LOCAL_CALLER_ID,
     );
+
     const chars = input.chars ?? "";
 
     const interactionRequested =
@@ -734,11 +735,19 @@ export class ProcessSessionManager {
       rows: session.rows,
     });
 
+    const killableProcess: KillableProcess = {
+      pid: pty.pid,
+      kill(signal) {
+        pty.kill(signal);
+
+        return true;
+      },
+    };
+
     session.process = {
       write: (data) => pty.write(data),
       // The PTY leader starts its own process group; signal the whole group.
-      // SAFETY: IPty exposes pid and kill(signal), the KillableProcess surface used here.
-      kill: (signal = "SIGTERM") => terminateProcessTree(pty as unknown as KillableProcess, signal, true),
+      kill: (signal = "SIGTERM") => terminateProcessTree(killableProcess, signal, true),
       resize: (columns, rows) => pty.resize(columns, rows),
     };
     pty.onData((data) => this.append(session, data));

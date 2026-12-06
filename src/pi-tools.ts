@@ -315,8 +315,15 @@ async function readTextFile(
   return { content: [{ type: "text", text: output }], details };
 }
 
-/** `input.path` is an absolute path the caller already confined to its read roots. */
-export async function readFileTool(input: ReadToolInput, context: ToolContext): Promise<ToolResponse> {
+/**
+ * `input.path` is an absolute path the caller already confined to its read
+ * roots; `ancestorRoot` is the canonical directory that confinement resolved to.
+ */
+export async function readFileTool(
+  input: ReadToolInput,
+  context: ToolContext,
+  ancestorRoot: string,
+): Promise<ToolResponse> {
   for (const name of ["offset", "limit"] as const) {
     const value = input[name];
 
@@ -326,12 +333,13 @@ export async function readFileTool(input: ReadToolInput, context: ToolContext): 
   }
 
   return runTool(async (params) => {
-    await assertNoSymlinkPathAncestors(params.path);
     const checked = await lstat(params.path);
 
     if (!checked.isFile()) {
       throw new Error(`${params.path} is not a regular file (directories, FIFOs, sockets, and size-0 special files cannot be read with this tool).`);
     }
+
+    await assertNoSymlinkPathAncestors(params.path, ancestorRoot);
 
     const fileHandle = await open(params.path, constants.O_RDONLY | READ_NO_FOLLOW);
 
@@ -344,7 +352,9 @@ export async function readFileTool(input: ReadToolInput, context: ToolContext): 
 
       const mimeType = await detectSupportedImageMimeTypeFromFile(fileHandle);
 
-      if (!mimeType) return readTextFile(fileHandle, params.path, params.offset, params.limit);
+      // Awaited here so the finally below closes the handle only after the stream is done.
+      if (!mimeType) return await readTextFile(fileHandle, params.path, params.offset, params.limit);
+
       if (stats.size > MAX_READ_IMAGE_BYTES) {
         throw new Error(formatImageReadLimitError(params.path, stats.size));
       }

@@ -81,6 +81,7 @@ test("workspace pages reject hosts outside the allowed hosts", async (t) => {
 
 test("a malformed encoded session cookie is treated as absent", async (t) => {
   const { baseUrl } = await startServer(t);
+
   const response = await fetch(`${baseUrl}/web/login`, {
     headers: { Cookie: "devspace_web_session=%ZZ" },
   });

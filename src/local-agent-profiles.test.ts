@@ -47,8 +47,7 @@ test("workspace agent profiles larger than 1 MiB are rejected before parsing", a
 
   await assert.rejects(
     loadLocalAgentProfiles(enabledConfig, workspaceRoot),
-    (error: unknown) => error instanceof Error
-      && error.message === `Subagent profile exceeds 1 MiB: ${filePath}`,
+    /Subagent profile exceeds 1 MiB: .*oversized\.md/,
   );
 });
 

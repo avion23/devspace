@@ -22,6 +22,7 @@ test("owner token stays out of child environments and a leading-dash base ref is
   const opened = await callTool(fixture, token, "open_workspace", { path: fixture.project });
   const workspaceId = opened.structuredContent.workspace_id;
   const command = `${JSON.stringify(process.execPath)} -e "console.log(process.env.DEVSPACE_OAUTH_OWNER_TOKEN === undefined ? 'absent' : 'present')"`;
+
   const child = await callTool(fixture, token, "exec_command", {
     workspace_id: workspaceId,
     cmd: command,
@@ -56,11 +57,13 @@ test("a second OAuth client cannot write, poll, or cancel another client's proce
   const opened = await callTool(fixture, owner, "open_workspace", { path: fixture.project });
   const workspaceId = opened.structuredContent.workspace_id;
   const command = `${JSON.stringify(process.execPath)} -e "process.stdin.once('data', d => { console.log('input:' + d.toString().trim()); process.exit(0) })"`;
+
   const processStarted = await callTool(fixture, owner, "exec_command", {
     workspace_id: workspaceId,
     cmd: command,
     yield_time_ms: 5,
   });
+
   const sessionId = processStarted.structuredContent.session_id;
   assert.equal(processStarted.structuredContent.running, true);
   assert.ok(sessionId);
@@ -71,11 +74,13 @@ test("a second OAuth client cannot write, poll, or cancel another client's proce
     chars: "not-owner\n",
     yield_time_ms: 5,
   });
+
   const deniedPoll = await callTool(fixture, other, "write_stdin", {
     workspace_id: workspaceId,
     session_id: sessionId,
     yield_time_ms: 5,
   });
+
   const deniedCancel = await callTool(fixture, other, "write_stdin", {
     workspace_id: workspaceId,
     session_id: sessionId,
@@ -93,13 +98,16 @@ test("a second OAuth client cannot write, poll, or cancel another client's proce
     session_id: sessionId,
     yield_time_ms: 5,
   });
+
   assert.notEqual(ownerPoll.isError, true);
+
   const ownerWrite = await callTool(fixture, owner, "write_stdin", {
     workspace_id: workspaceId,
     session_id: sessionId,
     chars: "approved\n",
     yield_time_ms: 2_000,
   });
+
   assert.notEqual(ownerWrite.isError, true);
   assert.match(ownerWrite.content.map((item) => item.text ?? "").join("\n"), /input:approved/);
 
@@ -108,11 +116,13 @@ test("a second OAuth client cannot write, poll, or cancel another client's proce
   const codeOther = await issueAccessToken(codeModeFixture, "ChatGPT");
   const codeWorkspace = await callTool(codeModeFixture, codeOwner, "open_workspace", { path: codeModeFixture.project });
   const codeWorkspaceId = codeWorkspace.structuredContent.workspace_id;
+
   const execution = await callTool(codeModeFixture, codeOwner, "execute", {
     workspace_id: codeWorkspaceId,
     code: "while (true) {}",
     yield_time_ms: 0,
   });
+
   const executionId = execution.structuredContent.execution_id;
   assert.ok(executionId);
 
@@ -121,10 +131,12 @@ test("a second OAuth client cannot write, poll, or cancel another client's proce
     execution_id: executionId,
     yield_time_ms: 0,
   });
+
   const deniedExecutionCancel = await callTool(codeModeFixture, codeOther, "cancel_execution", {
     workspace_id: codeWorkspaceId,
     execution_id: executionId,
   });
+
   assert.equal(deniedExecutionPoll.isError, true);
   assert.equal(deniedExecutionCancel.isError, true);
 
@@ -133,11 +145,14 @@ test("a second OAuth client cannot write, poll, or cancel another client's proce
     execution_id: executionId,
     yield_time_ms: 0,
   });
+
   assert.notEqual(ownerExecutionPoll.isError, true);
+
   const ownerExecutionCancel = await callTool(codeModeFixture, codeOwner, "cancel_execution", {
     workspace_id: codeWorkspaceId,
     execution_id: executionId,
   });
+
   assert.notEqual(ownerExecutionCancel.isError, true);
   assert.equal(ownerExecutionCancel.structuredContent.status, "cancelled");
 });
@@ -157,14 +172,22 @@ test("a checked read path and apply_patch do not follow a later outside symlink"
   const checkedReadPath = await registry.resolveReadPath(workspace, "read.txt");
   await rm(workspaceFile);
   await symlink(outsideFile, workspaceFile);
-  const read = await readFileTool({ path: checkedReadPath.absolutePath }, { cwd: workspace.root });
+
+  const read = await readFileTool(
+    { path: checkedReadPath.absolutePath },
+    { cwd: workspace.root },
+    checkedReadPath.ancestorRoot,
+  );
+
   assert.equal(read.isError, true);
+
   assert.doesNotMatch(read.content.map((item) => item.text ?? "").join("\n"), /outside secret/);
 
   const outsideRootLink = join(fixture.root, "outside-workspace");
   await symlink(outside, outsideRootLink, "dir");
   const description = await registry.describeWorkspace({ root: outsideRootLink, mode: "checkout" });
   assert.equal(description.available, false);
+
   if (!description.available) assert.match(description.reason, /outside allowed roots/);
 
   const patchFile = join(fixture.project, "patch.txt");
@@ -174,10 +197,12 @@ test("a checked read path and apply_patch do not follow a later outside symlink"
   await symlink(outsideFile, patchFile);
   const token = await issueAccessToken(fixture, "ChatGPT");
   const opened = await callTool(fixture, token, "open_workspace", { path: fixture.project });
+
   const patched = await callTool(fixture, token, "apply_patch", {
     workspace_id: opened.structuredContent.workspace_id,
     patch: "*** Begin Patch\n*** Update File: patch.txt\n@@\n-before\n+after\n*** End Patch",
   });
+
   assert.equal(patched.isError, true);
   assert.equal(await readFile(outsideFile, "utf8"), "outside secret\n");
 });
@@ -189,15 +214,18 @@ async function startServer(t, { codeMode = false } = {}) {
   const configDir = join(home, ".devspace");
   await mkdir(project, { recursive: true });
   await mkdir(home, { recursive: true });
+
   const previous = {
     HOME: process.env.HOME,
     DEVSPACE_CONFIG_DIR: process.env.DEVSPACE_CONFIG_DIR,
     DEVSPACE_OAUTH_OWNER_TOKEN: process.env.DEVSPACE_OAUTH_OWNER_TOKEN,
     DEVSPACE_EXPERIMENTAL_CODE_MODE: process.env.DEVSPACE_EXPERIMENTAL_CODE_MODE,
   };
+
   process.env.HOME = home;
   process.env.DEVSPACE_CONFIG_DIR = configDir;
   process.env.DEVSPACE_OAUTH_OWNER_TOKEN = OWNER_TOKEN;
+
   if (codeMode) process.env.DEVSPACE_EXPERIMENTAL_CODE_MODE = "1";
   else delete process.env.DEVSPACE_EXPERIMENTAL_CODE_MODE;
 
@@ -218,17 +246,18 @@ async function startServer(t, { codeMode = false } = {}) {
     listener.closeAllConnections();
     await new Promise((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
     await running.close();
+
     for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete process.env[key];
       else process.env[key] = value;
     }
+
     await rm(root, { recursive: true, force: true });
   });
   await once(listener, "listening");
-  const address = listener.address();
-  assert.ok(address && typeof address === "object");
+  const port = listener.address().port;
 
-  return { root, home, project, config, baseUrl: `http://127.0.0.1:${address.port}` };
+  return { root, home, project, config, baseUrl: `http://127.0.0.1:${port}` };
 }
 
 async function issueAccessToken(fixture, clientName) {
@@ -236,6 +265,7 @@ async function issueAccessToken(fixture, clientName) {
   const resource = new URL("/mcp", fixture.config.publicBaseUrl).href;
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
+
   const registration = await fetch(`${fixture.baseUrl}/register`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -247,8 +277,10 @@ async function issueAccessToken(fixture, clientName) {
       token_endpoint_auth_method: "none",
     }),
   });
+
   assert.equal(registration.status, 201, await registration.clone().text());
   const client = await registration.json();
+
   const approval = await fetch(`${fixture.baseUrl}/authorize`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -265,9 +297,11 @@ async function issueAccessToken(fixture, clientName) {
     }),
     redirect: "manual",
   });
+
   assert.equal(approval.status, 302, await approval.clone().text());
   const code = new URL(approval.headers.get("location")).searchParams.get("code");
   assert.ok(code);
+
   const exchange = await fetch(`${fixture.baseUrl}/token`, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
@@ -280,7 +314,9 @@ async function issueAccessToken(fixture, clientName) {
       resource,
     }),
   });
+
   assert.equal(exchange.status, 200, await exchange.clone().text());
+
   return (await exchange.json()).access_token;
 }
 
@@ -309,8 +345,10 @@ async function callTool(fixture, token, name, args) {
       },
     }),
   });
+
   assert.equal(response.status, 200, await response.clone().text());
   const body = await response.json();
   assert.equal(body.error, undefined, JSON.stringify(body));
+
   return body.result;
 }

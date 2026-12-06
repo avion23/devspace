@@ -103,6 +103,7 @@ test("a process started after environment-based server configuration does not in
   } finally {
     if (previousToken === undefined) delete process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
     else process.env.DEVSPACE_OAUTH_OWNER_TOKEN = previousToken;
+
     if (previousConfigDir === undefined) delete process.env.DEVSPACE_CONFIG_DIR;
     else process.env.DEVSPACE_CONFIG_DIR = previousConfigDir;
   }
@@ -144,6 +145,7 @@ test("a background session is only readable from its own workspace and reports c
 
 test("process sessions are bound to the caller identity", async (t) => {
   const manager = createManager(t);
+
   const background = await manager.start({
     workspaceId: "workspace-a",
     callerId: "client-a",
@@ -164,6 +166,7 @@ test("process sessions are bound to the caller identity", async (t) => {
     sessionId: background.sessionId,
     yieldTimeMs: 2_000,
   });
+
   assert.equal(completed.running, false);
   assert.match(completed.output, /finished/);
 });

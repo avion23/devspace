@@ -91,6 +91,8 @@ export interface WorkspaceContext {
 
 export interface WorkspaceReadPath {
   absolutePath: string;
+  /** Canonical directory `absolutePath` was confined to; reads recheck the directories below it. */
+  ancestorRoot: string;
   skillRead?: SkillReadResolution;
 }
 
@@ -481,12 +483,13 @@ export class WorkspaceRegistry {
         throw new AccessDeniedError(`Path resolves outside allowed roots: ${inputPath}`);
       }
 
-      return { absolutePath: globalClaudeInstructions };
+      return { absolutePath: globalClaudeInstructions, ancestorRoot: dirname(globalClaudeInstructions) };
     }
 
     try {
       return {
         absolutePath: await this.resolvePath(workspace, inputPath),
+        ancestorRoot: workspace.canonicalRoot,
       };
     } catch (workspaceError) {
       const skillRead = resolveSkillReadPath(
@@ -502,6 +505,7 @@ export class WorkspaceRegistry {
           workspace.root,
           [skillRead.skill.baseDir],
         ),
+        ancestorRoot: await realpath(skillRead.skill.baseDir),
         skillRead,
       };
     }
@@ -846,7 +850,10 @@ async function readResolvedContextFile(
       return undefined;
     }
 
-    await assertNoSymlinkPathAncestors(resolvedPath);
+    await assertNoSymlinkPathAncestors(
+      resolvedPath,
+      source === "workspace" ? root : dirname(resolvedPath),
+    );
     const checked = await lstat(resolvedPath);
 
     if (!checked.isFile()) return undefined;

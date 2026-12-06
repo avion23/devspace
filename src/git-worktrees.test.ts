@@ -29,7 +29,7 @@ test("caller-provided base refs and branch names are bounded and option-safe", a
 
   await assert.rejects(
     createManagedWorktree({ sourcePath: fixture.sourceRoot, baseRef: "--help", config }),
-    (error: unknown) => error instanceof Error && "code" in error && error.code === "GIT_INVALID_BASE_REF",
+    /does not resolve to a commit/,
   );
   await assert.rejects(
     createManagedWorktree({ sourcePath: fixture.sourceRoot, baseRef: "x".repeat(257), config }),

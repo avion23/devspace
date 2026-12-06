@@ -110,6 +110,7 @@ test("describing a workspace rejects a root symlink outside allowed roots", {
   });
 
   assert.equal(description.available, false);
+
   if (!description.available) assert.match(description.reason, /outside allowed roots/);
 });
 

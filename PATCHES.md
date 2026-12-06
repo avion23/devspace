@@ -106,7 +106,9 @@ from a git tag) and is not committed.
   reads use no-follow opens with file-identity checks; patch writes publish by
   rename, and artifact downloads anchor destination operations to opened
   directory descriptors where supported. Ancestors are checked immediately
-  before path-based operations. A same-user process can still replace an
+  before path-based operations, from the file up to the canonical workspace
+  root only, so symlinked system directories such as `/tmp` on macOS stay
+  usable. A same-user process can still replace an
   ancestor directory between that check and pathname resolution; fully closing
   that residual race requires descriptor-relative operations for each path
   component. Artifact descendants are descriptor-anchored after the workspace

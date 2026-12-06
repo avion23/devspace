@@ -114,7 +114,9 @@ export async function createManagedWorktree(input: {
   const sourceRoot = await resolveGitRoot(sourcePath, input.config.allowedRoots);
   const baseRef = input.baseRef ?? "HEAD";
   const baseSha = await resolveBaseCommit(sourceRoot, baseRef);
+
   if (input.branch) await validateBranch(sourceRoot, input.branch);
+
   const dirtySource = (await git(["status", "--porcelain=v1"], sourceRoot)).trim().length > 0;
 
   const worktreePath = managedWorktreePath({
@@ -608,13 +610,10 @@ async function isDirectory(path: string): Promise<boolean> {
 // whole dirty tree like `add` does.
 const DEFAULT_GIT_TIMEOUT_MS = 10_000;
 
-const GIT_TIMEOUT_MS_BY_SUBCOMMAND: Record<string, number> = {
-  worktree: 15_000,
-  stash: 15_000,
-};
-
 async function git(args: string[], cwd: string): Promise<string> {
-  const timeoutMs = GIT_TIMEOUT_MS_BY_SUBCOMMAND[args[0] ?? ""] ?? DEFAULT_GIT_TIMEOUT_MS;
+  const timeoutMs = args[0] === "worktree" || args[0] === "stash"
+    ? 15_000
+    : DEFAULT_GIT_TIMEOUT_MS;
 
   try {
     const { stdout } = await execFileAsync("git", args, {

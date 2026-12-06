@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test, { type TestContext } from "node:test";
+import test from "node:test";
 import { loadConfig } from "./config.js";
 import { readFileTool } from "./pi-tools.js";
 import { writeTestDevspaceConfig } from "./test-support/config.js";
@@ -24,13 +24,14 @@ test("read refuses a symlink swapped in after workspace path resolution", { skip
   const config = loadConfig(writeTestDevspaceConfig(join(root, "config"), {
     workspaces: { allowedRoots: [root] },
   }));
+
   const registry = new WorkspaceRegistry(config);
   const { workspace } = await registry.openWorkspace({ path: root });
   const checked = await registry.resolveReadPath(workspace, "note.txt");
 
   await rm(target);
   await symlink(outsideFile, target);
-  const result = await readFileTool({ path: checked.absolutePath }, { cwd: workspace.root });
+  const result = await readFileTool({ path: checked.absolutePath }, { cwd: workspace.root }, checked.ancestorRoot);
 
   assert.equal(result.isError, true);
   assert.doesNotMatch(result.content.map((item) => item.type === "text" ? item.text : "").join("\n"), /outside secret/);
@@ -52,13 +53,14 @@ test("read refuses a parent directory symlink swapped after workspace path resol
   const config = loadConfig(writeTestDevspaceConfig(join(root, "config"), {
     workspaces: { allowedRoots: [root] },
   }));
+
   const registry = new WorkspaceRegistry(config);
   const { workspace } = await registry.openWorkspace({ path: root });
   const checked = await registry.resolveReadPath(workspace, "nested/note.txt");
 
   await rm(nested, { recursive: true });
   await symlink(outside, nested, "dir");
-  const result = await readFileTool({ path: checked.absolutePath }, { cwd: workspace.root });
+  const result = await readFileTool({ path: checked.absolutePath }, { cwd: workspace.root }, checked.ancestorRoot);
 
   assert.equal(result.isError, true);
   assert.doesNotMatch(result.content.map((item) => item.type === "text" ? item.text : "").join("\n"), /outside secret/);

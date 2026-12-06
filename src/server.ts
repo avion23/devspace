@@ -821,6 +821,7 @@ function registerMcpSurface(
       const response = await readFileTool(
         { ...input, path: readPath.absolutePath },
         { cwd: workspace.root },
+        readPath.ancestorRoot,
       );
 
       if (response.isError) {
@@ -1318,6 +1319,7 @@ export function createServer(
     // SAFETY: Express overloads redirect(url) and redirect(status, url); both pass through.
     res.redirect = ((...args: [string] | [number, string]) => {
       const status = args.length === 2 ? args[0] : undefined;
+      // SAFETY: Express redirect overloads guarantee a string URL in the final argument.
       let url = args[args.length - 1] as string;
 
       try {
