@@ -62,9 +62,11 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
       response.resume();
       resolve(response);
     });
+
     req.once("error", reject);
     req.end();
   });
+
   assert.equal(rejectedHost.statusCode, 403);
   assert.equal(rejectedHost.headers["x-content-type-options"], "nosniff");
 
@@ -91,6 +93,7 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
     headers: { Authorization: "Bearer invalid", "Content-Type": "application/json" },
     body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping", payload: "x".repeat(1024 * 1024) }),
   });
+
   assert.equal(oversizedInvalidBearer.status, 413);
   assertSecurityHeaders(oversizedInvalidBearer);
 
