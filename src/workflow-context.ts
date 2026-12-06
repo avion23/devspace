@@ -1,11 +1,8 @@
 import type { WireInput } from "./json-value.js";
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { lstat, open, readdir } from "node:fs/promises";
 import { join } from "node:path";
-
-const exec = promisify(execFile);
+import { git as runGit } from "./git.js";
 
 export function workflowHash(value: WireInput): string {
   return createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -24,9 +21,9 @@ export async function workflowContextHash(root: string): Promise<string | undefi
   let bytes = 0;
 
   try {
-    const head = await exec("git", ["rev-parse", "HEAD"], { cwd: root, timeout: 5_000 });
+    const head = await runGit(root, ["rev-parse", "HEAD"], { timeoutMs: 5_000 });
     hash.update(JSON.stringify({ head: head.stdout }));
-    const staged = await exec("git", ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv"], { cwd: root, timeout: 5_000, maxBuffer: GIT_MAX_BUFFER });
+    const staged = await runGit(root, ["diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv"], { timeoutMs: 5_000, maxBuffer: GIT_MAX_BUFFER });
     hash.update(JSON.stringify({ staged: staged.stdout }));
 
     async function visit(path: string, relative: string): Promise<void> {
@@ -70,7 +67,7 @@ export async function workflowContextHash(root: string): Promise<string | undefi
     }
 
     // `-z` output is NUL separated with forward slashes on every platform (no CRLF or quoting).
-    const listed = await exec("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { cwd: root, timeout: 5_000, maxBuffer: GIT_MAX_BUFFER });
+    const listed = await runGit(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], { timeoutMs: 5_000, maxBuffer: GIT_MAX_BUFFER });
     const paths = [...new Set(listed.stdout.split("\0").filter(Boolean))].sort();
 
     for (const relative of paths) {

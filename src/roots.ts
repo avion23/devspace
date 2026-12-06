@@ -15,7 +15,7 @@ export class AccessDeniedError extends Error {
 export function expandHomePath(path: string): string {
   if (path === "~") return homedir();
 
-  if (path.startsWith("~/") || path.startsWith("~\\")) {
+  if (path.startsWith("~/") || (process.platform === "win32" && path.startsWith("~\\"))) {
     return resolve(homedir(), path.slice(2));
   }
 
@@ -27,12 +27,13 @@ export function isPathInsideRoot(path: string, root: string): boolean {
   const resolvedRoot = resolve(expandHomePath(root));
   const relationship = relative(resolvedRoot, resolvedPath);
 
+  if (relationship === "") return true;
+
   return (
-    relationship === "" ||
-    (!isAbsolute(relationship) &&
-      !relationship.startsWith("..") &&
-      relationship !== ".." &&
-      !relationship.includes(`..${sep}`))
+    !isAbsolute(relationship)
+    && relationship !== ".."
+    && !relationship.startsWith(`..${sep}`)
+    && (process.platform !== "win32" || !relationship.startsWith("../"))
   );
 }
 
@@ -57,7 +58,7 @@ export async function resolveCanonicalAllowedPath(
   cwd: string,
   allowedRoots: string[],
 ): Promise<string> {
-  const absolutePath = resolveAllowedPath(inputPath, cwd, allowedRoots);
+  const absolutePath = resolve(cwd, expandHomePath(inputPath));
   const canonicalPath = await canonicalizePath(absolutePath);
 
   for (const root of allowedRoots) {
@@ -79,17 +80,17 @@ export async function resolveCanonicalAllowedPath(
 export async function resolvePathInsideCanonicalRoot(
   inputPath: string,
   cwd: string,
-  logicalRoot: string,
+  _logicalRoot: string,
   canonicalRoot: string,
 ): Promise<string> {
-  const absolutePath = resolveAllowedPath(inputPath, cwd, [logicalRoot]);
+  const absolutePath = resolve(cwd, expandHomePath(inputPath));
   const canonicalPath = await canonicalizePath(absolutePath);
 
   if (isPathInsideRoot(canonicalPath, canonicalRoot)) return canonicalPath;
   throw new AccessDeniedError(`Path is outside allowed roots: ${inputPath}`);
 }
 
-async function canonicalizePath(path: string): Promise<string> {
+export async function canonicalizePath(path: string): Promise<string> {
   const absolutePath = resolve(expandHomePath(path));
   let candidate = absolutePath;
 

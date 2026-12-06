@@ -273,7 +273,7 @@ export class WorkspaceRegistry {
   }
 
   private async reusedWorkspaceContext(workspace: Workspace): Promise<WorkspaceContext> {
-    workspace.agentProfiles = await loadLocalAgentProfiles(this.config, workspace.root);
+    workspace.agentProfiles = await loadLocalAgentProfiles(this.config, workspace.canonicalRoot);
     const agentsFiles = await this.loadInitialAgentsFiles(workspace.root);
     const availableAgentsFiles = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
 
@@ -470,23 +470,24 @@ export class WorkspaceRegistry {
   }
 
   async resolveReadPath(workspace: Workspace, inputPath: string): Promise<WorkspaceReadPath> {
-    const globalClaudeInstructions = join(homedir(), ".claude", "CLAUDE.md");
+    const home = homedir();
+    const canonicalHome = await realpath(home);
+    const resolvedInput = resolve(workspace.root, expandHomePath(inputPath));
+    const globalClaudeInstructions = join(home, ".claude", "CLAUDE.md");
+    const canonicalGlobalClaudeInstructions = join(canonicalHome, ".claude", "CLAUDE.md");
 
     // The operator's global Claude instructions are readable from every
     // workspace: exactly this file, never its directory, siblings, or a
     // symlink that redirects it elsewhere.
-    if (resolve(workspace.root, expandHomePath(inputPath)) === globalClaudeInstructions) {
-      const canonicalGlobalClaudeInstructions = join(
-        await realpath(homedir()),
-        ".claude",
-        "CLAUDE.md",
-      );
-
+    if (
+      resolvedInput === globalClaudeInstructions
+      || resolvedInput === canonicalGlobalClaudeInstructions
+    ) {
       if (await realpath(globalClaudeInstructions) !== canonicalGlobalClaudeInstructions) {
         throw new AccessDeniedError(`Path resolves outside allowed roots: ${inputPath}`);
       }
 
-      return { absolutePath: globalClaudeInstructions };
+      return { absolutePath: resolvedInput };
     }
 
     try {
@@ -577,7 +578,7 @@ export class WorkspaceRegistry {
       sourceRoot: input.sourceRoot,
       worktree: input.worktree,
       ...this.loadSkillsForWorkspace(input.root),
-      agentProfiles: await loadLocalAgentProfiles(this.config, input.root),
+      agentProfiles: await loadLocalAgentProfiles(this.config, input.canonicalRoot),
     };
 
     this.store?.createSession({
@@ -701,11 +702,12 @@ export class WorkspaceRegistry {
   private async loadInitialAgentsFiles(root: string): Promise<LoadedAgentsFile[]> {
     const agentDir = resolve(this.config.agentDir);
     const resolvedRoot = (await tryRealpath(root)) ?? root;
+    const resolvedAgentDir = (await tryRealpath(agentDir)) ?? agentDir;
     const loadedFiles: LoadedAgentsFile[] = [];
 
     for (const file of loadProjectContextFiles({ cwd: root, agentDir })) {
       const path = resolve(file.path);
-      const source = initialAgentsFileSource(path, root, agentDir);
+      const source = initialAgentsFileSource(path, root, resolvedRoot, agentDir, resolvedAgentDir);
 
       if (!source) continue;
 
@@ -827,11 +829,16 @@ export function formatAgentsPath(path: string, workspaceRoot: string | undefined
 function initialAgentsFileSource(
   path: string,
   root: string,
+  resolvedRoot: string,
   agentDir: string,
+  resolvedAgentDir: string,
 ): InitialAgentsFileSource | undefined {
-  if (isPathInsideRoot(path, agentDir)) return "global";
+  if (isPathInsideRoot(path, agentDir) || isPathInsideRoot(path, resolvedAgentDir)) return "global";
 
-  if (isPathInsideRoot(path, root) && dirname(path) === root) return "workspace";
+  if ((isPathInsideRoot(path, root) && dirname(path) === root)
+    || (isPathInsideRoot(path, resolvedRoot) && dirname(path) === resolvedRoot)) {
+    return "workspace";
+  }
 
   return undefined;
 }

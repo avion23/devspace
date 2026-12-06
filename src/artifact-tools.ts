@@ -123,7 +123,7 @@ export function registerArtifactTools(
       const downloaded = await downloadIncomingArtifact({
         registry: incomingRegistry,
         workspaceId: workspace.id,
-        workspaceRoot: workspace.root,
+        workspaceRoot: workspace.canonicalRoot,
         maxFileBytes: config.artifactMaxFileBytes,
         file: input.file,
         path: input.path,

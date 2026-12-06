@@ -205,7 +205,7 @@ function createDarwinLibc(): DarwinLibc {
     },
     mkdirat: libc.func("mkdirat", "int", ["int", "str", "uint32_t"]),
     fstatat: libc.func(
-      "fstatat",
+      process.arch === "x64" ? "fstatat$INODE64" : "fstatat",
       "int",
       ["int", "str", "void *", "int"],
     ),

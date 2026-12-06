@@ -4,8 +4,10 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -120,10 +122,12 @@ export function loadWorkspaceSkills(config: ServerConfig, cwd: string): LoadedSk
     for (const name of managedNames) syncManagedSkill(config, name);
   }
 
+  const safePaths = collectSafeSkillPaths(effectiveSkillPaths(config, cwd), cwd);
+
   const result = loadSkills({
     cwd,
     agentDir: config.agentDir,
-    skillPaths: effectiveSkillPaths(config, cwd),
+    skillPaths: safePaths,
     includeDefaults: false,
   });
 
@@ -146,6 +150,116 @@ export function loadWorkspaceSkills(config: ServerConfig, cwd: string): LoadedSk
     skills: [...withoutManaged.skills, ...managed],
     diagnostics: withoutManaged.diagnostics,
   };
+}
+
+function tryRealpathSync(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
+  }
+}
+
+function directoryKey(path: string): string | undefined {
+  try {
+    const stats = statSync(path);
+
+    if (!stats.isDirectory()) return undefined;
+
+    return `${stats.dev}:${stats.ino}`;
+  } catch {
+    return undefined;
+  }
+}
+
+function collectSafeSkillPaths(roots: readonly string[], cwd: string): string[] {
+  const canonicalWorkspaceRoot = tryRealpathSync(cwd) ?? resolve(cwd);
+  const collected: string[] = [];
+  const seenOutput = new Set<string>();
+
+  const pushOutput = (path: string) => {
+    if (seenOutput.has(path)) return;
+    seenOutput.add(path);
+    collected.push(path);
+  };
+
+  for (const rootPath of roots) {
+    const canonicalRoot = tryRealpathSync(rootPath);
+
+    if (!canonicalRoot) continue;
+
+    // Skills inside the workspace (.agents/skills or configured cwd-relative paths)
+    // can never escape the workspace root via symlinks. Configured external skill
+    // directories are bounded to their own canonical root and still cycle-guarded.
+    const workspaceOwned = isPathInsideRoot(rootPath, cwd) || isPathInsideRoot(canonicalRoot, canonicalWorkspaceRoot);
+    const canonicalBoundary = workspaceOwned ? canonicalWorkspaceRoot : canonicalRoot;
+
+    if (!isPathInsideRoot(canonicalRoot, canonicalBoundary)) continue;
+
+    const visitedDirs = new Set<string>();
+    const queue: Array<{ dir: string; isRoot: boolean }> = [{ dir: rootPath, isRoot: true }];
+
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const canonicalDir = tryRealpathSync(current.dir);
+
+      if (!canonicalDir || !isPathInsideRoot(canonicalDir, canonicalBoundary)) continue;
+
+      const key = directoryKey(canonicalDir);
+
+      if (!key || visitedDirs.has(key)) continue;
+      visitedDirs.add(key);
+
+      let entries;
+
+      try {
+        entries = readdirSync(current.dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+
+      const skillFileEntry = entries.find((entry) => entry.name === "SKILL.md");
+
+      if (skillFileEntry) {
+        const skillFilePath = join(current.dir, skillFileEntry.name);
+        const canonicalFile = tryRealpathSync(skillFilePath);
+
+        if (canonicalFile && isPathInsideRoot(canonicalFile, canonicalBoundary)) {
+          pushOutput(current.dir);
+        }
+
+        continue;
+      }
+
+      for (const entry of entries) {
+        if (entry.name.startsWith(".") || entry.name === "node_modules") continue;
+
+        const fullPath = join(current.dir, entry.name);
+        const canonicalEntry = tryRealpathSync(fullPath);
+
+        if (!canonicalEntry || !isPathInsideRoot(canonicalEntry, canonicalBoundary)) continue;
+
+        let stats;
+
+        try {
+          stats = statSync(fullPath);
+        } catch {
+          continue;
+        }
+
+        if (stats.isDirectory()) {
+          queue.push({ dir: fullPath, isRoot: false });
+          continue;
+        }
+
+        if (current.isRoot && stats.isFile() && entry.name.endsWith(".md")) {
+          pushOutput(fullPath);
+        }
+      }
+    }
+  }
+
+  return collected;
 }
 
 function withoutManagedSkills(
@@ -176,19 +290,30 @@ export function resolveSkillReadPath(
   inputPath: string,
 ): SkillReadResolution | undefined {
   const absolutePath = resolve(expandHomePath(inputPath));
+  const canonicalTarget = tryRealpathSync(absolutePath);
+
+  if (!canonicalTarget) return undefined;
 
   for (const skill of skills) {
     const skillFilePath = resolve(skill.filePath);
+    const canonicalSkillFile = tryRealpathSync(skillFilePath);
 
-    if (absolutePath === skillFilePath) {
+    if (
+      canonicalSkillFile
+      && (absolutePath === skillFilePath || canonicalTarget === canonicalSkillFile)
+      && canonicalTarget === canonicalSkillFile
+    ) {
       return { absolutePath, skill };
     }
   }
 
   for (const skill of skills) {
     const baseDir = resolve(skill.baseDir);
+    const canonicalBaseDir = tryRealpathSync(baseDir);
 
-    if (!isPathInsideRoot(absolutePath, baseDir)) continue;
+    if (!canonicalBaseDir) continue;
+
+    if (!isPathInsideRoot(canonicalTarget, canonicalBaseDir)) continue;
 
     return { absolutePath, skill };
   }

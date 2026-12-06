@@ -1,8 +1,7 @@
 import { realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import type { AgentConfig } from "./config.js";
+import { git as runGit } from "./git.js";
 import { createManagedWorktree } from "./git-worktrees.js";
 import { isPathInsideRoot, resolveCanonicalAllowedPath } from "./roots.js";
 import { SqliteWorkspaceStore } from "./workspace-store.js";
@@ -47,7 +46,7 @@ export async function createWorkflowWorkspace(config: AgentConfig, source: Local
     }
     finally { store.close(); }
 
-    const head = await promisify(execFile)("git", ["rev-parse", "HEAD"], { cwd: source.workspaceRoot, timeout: 5_000 });
+    const head = await runGit(source.workspaceRoot, ["rev-parse", "HEAD"], { timeoutMs: 5_000 });
     baseRef = head.stdout.trim();
   }
 

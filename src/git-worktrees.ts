@@ -2,12 +2,11 @@ import { unsafeNarrow } from "./unsafe-narrow.js";
 import { isErrorValue, isObjectValue, optionalFields } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { randomBytes } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { lstat, mkdir, realpath, rm, stat } from "node:fs/promises";
 import { basename, join, relative, resolve } from "node:path";
 import { Result, TaggedError, type Result as BetterResult } from "better-result";
 import type { AgentConfig } from "./config.js";
+import { git as runGit, validateGitRefInput } from "./git.js";
 import {
   assertAllowedPath,
   isPathInsideRoot,
@@ -19,8 +18,6 @@ import type {
   WorkspaceStore,
   WorkspaceStoreError,
 } from "./workspace-store.js";
-
-const execFileAsync = promisify(execFile);
 
 export class GitWorktreeError extends Error {
   constructor(
@@ -114,6 +111,7 @@ export async function createManagedWorktree(input: {
   const sourceRoot = await resolveGitRoot(sourcePath, input.config.allowedRoots);
   const baseRef = input.baseRef ?? "HEAD";
   const baseSha = await resolveBaseCommit(sourceRoot, baseRef);
+
   if (input.branch) await validateBranch(sourceRoot, input.branch);
   const dirtySource = (await git(["status", "--porcelain=v1"], sourceRoot)).trim().length > 0;
 
@@ -128,8 +126,8 @@ export async function createManagedWorktree(input: {
   try {
     await git(
       input.branch
-        ? ["worktree", "add", "-b", input.branch, worktreePath, baseSha]
-        : ["worktree", "add", "--detach", worktreePath, baseSha],
+        ? ["worktree", "add", "-b", input.branch, "--", worktreePath, baseSha]
+        : ["worktree", "add", "--detach", "--", worktreePath, baseSha],
       sourceRoot,
     );
   } catch (error) {
@@ -246,7 +244,7 @@ export async function restoreManagedWorktree(input: {
     let created = false;
 
     try {
-      await git(["worktree", "add", "--detach", worktreePath, restoreRef], sourceRoot);
+      await git(["worktree", "add", "--detach", "--", worktreePath, restoreRef], sourceRoot);
       created = true;
 
       if (session.recoveryKind === "stash") {
@@ -255,7 +253,7 @@ export async function restoreManagedWorktree(input: {
     } catch (cause) {
       if (created) {
         try {
-          await git(["worktree", "remove", "--force", worktreePath], sourceRoot);
+          await git(["worktree", "remove", "--force", "--", worktreePath], sourceRoot);
         } catch (cleanupCause) {
           throw new AggregateError(
             [cause, cleanupCause],
@@ -294,7 +292,7 @@ export async function discardRestoredManagedWorktree(input: {
 
     const sourceRoot = await assertCleanupSourceRootAllowed(sourceRootPath, input.allowedRoots);
     await assertManagedWorktreePath(worktreePath, input.worktreeRoot);
-    await git(["worktree", "remove", "--force", worktreePath], sourceRoot);
+    await git(["worktree", "remove", "--force", "--", worktreePath], sourceRoot);
   }, "WORKTREE_PATH_INVALID");
 }
 
@@ -366,7 +364,7 @@ async function cleanupManagedWorktree(input: {
 
     // Revalidate immediately before the only destructive filesystem operation.
     await assertManagedWorktreePath(worktreePath, input.worktreeRoot);
-    await git(["worktree", "remove", "--force", worktreePath], sourceRoot);
+    await git(["worktree", "remove", "--force", "--", worktreePath], sourceRoot);
 
     return {
       kind: "removed",
@@ -543,13 +541,18 @@ async function assertGitRootAllowed(gitRoot: string, allowedRoots: string[]): Pr
 }
 
 async function resolveBaseCommit(sourceRoot: string, baseRef: string): Promise<string> {
-  if (!baseRef || baseRef.length > 256 || /[\0\r\n]/.test(baseRef)) {
-    throw new GitWorktreeError("GIT_INVALID_BASE_REF", "Git base refs must be at most 256 characters and contain no NUL or newline.");
+  try {
+    validateGitRefInput(baseRef, "Git base ref");
+  } catch (error) {
+    throw new GitWorktreeError(
+      "GIT_INVALID_BASE_REF",
+      error instanceof Error ? error.message : "Invalid Git base ref.",
+    );
   }
 
   try {
     return (await git(["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], sourceRoot)).trim();
-  } catch  {
+  } catch {
     if (baseRef === "HEAD") {
       throw new GitWorktreeError(
         "GIT_REPOSITORY_HAS_NO_COMMITS",
@@ -565,8 +568,13 @@ async function resolveBaseCommit(sourceRoot: string, baseRef: string): Promise<s
 }
 
 async function validateBranch(sourceRoot: string, branch: string): Promise<void> {
-  if (!branch || branch.length > 256 || branch.startsWith("-") || /[\0\r\n]/.test(branch)) {
-    throw new GitWorktreeError("GIT_WORKTREE_CREATE_FAILED", "Git branch names must be at most 256 characters, cannot start with '-', and cannot contain NUL or newline.");
+  try {
+    validateGitRefInput(branch, "Git branch name");
+  } catch (error) {
+    throw new GitWorktreeError(
+      "GIT_WORKTREE_CREATE_FAILED",
+      error instanceof Error ? error.message : "Invalid Git branch name.",
+    );
   }
 
   try {
@@ -603,36 +611,13 @@ async function isDirectory(path: string): Promise<boolean> {
   }
 }
 
-// Bounded like src/git.ts. `worktree add` on a large repository (1.3 GB
-// .git, 1755 branches) measured well under 1s; `stash create` snapshots the
-// whole dirty tree like `add` does.
-const DEFAULT_GIT_TIMEOUT_MS = 10_000;
-
-const GIT_TIMEOUT_MS_BY_SUBCOMMAND: Record<string, number> = {
-  worktree: 15_000,
-  stash: 15_000,
-};
-
 async function git(args: string[], cwd: string): Promise<string> {
-  const timeoutMs = GIT_TIMEOUT_MS_BY_SUBCOMMAND[args[0] ?? ""] ?? DEFAULT_GIT_TIMEOUT_MS;
-
   try {
-    const { stdout } = await execFileAsync("git", args, {
-      cwd,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", LC_ALL: "C" },
-      maxBuffer: 10 * 1024 * 1024,
-      timeout: timeoutMs,
-      killSignal: "SIGTERM",
-    });
+    const { stdout } = await runGit(cwd, args);
 
     return stdout;
   } catch (error) {
     if (isGitUnavailable(error)) throw error;
-
-    // SAFETY: execFile rejects with an Error carrying `killed` when the timeout fired.
-    if (isObjectValue(error) && (error as { killed?: unknown }).killed === true) {
-      throw new Error(`git ${args.join(" ")} timed out after ${timeoutMs}ms`);
-    }
 
     const stderr = isObjectValue(error) && error && "stderr" in error
       // SAFETY: The surrounding checks or construction already match this type.

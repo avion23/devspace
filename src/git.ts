@@ -1,9 +1,18 @@
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { isObjectValue, type WireInput } from "./json-value.js";
+import * as z from "zod/v4";
+import { childProcessEnvironment, GIT_AMBIENT_ENVIRONMENT_KEYS } from "./child-environment.js";
+import type { WireInput } from "./json-value.js";
 
 const execFileAsync = promisify(execFile);
+
+const execErrorSchema = z.object({
+  killed: z.boolean().optional(),
+  code: z.union([z.number(), z.string()]).optional(),
+  stderr: z.string().optional(),
+  stdout: z.string().optional(),
+}).passthrough();
 
 export interface GitCommandResult {
   stdout: string;
@@ -24,23 +33,44 @@ export interface GitEligibility {
 // budget.
 const DEFAULT_GIT_TIMEOUT_MS = 10_000;
 
-const GIT_TIMEOUT_MS_BY_SUBCOMMAND: Record<string, number> = {
+const GIT_TIMEOUT_MS_BY_SUBCOMMAND = {
   diff: 20_000,
   add: 15_000,
-};
+  worktree: 15_000,
+  stash: 15_000,
+} satisfies Record<string, number>;
+
+export function gitCommandTimeoutMs(subcommand: string | undefined): number {
+  if (subcommand === "diff") return GIT_TIMEOUT_MS_BY_SUBCOMMAND.diff;
+
+  if (subcommand === "add") return GIT_TIMEOUT_MS_BY_SUBCOMMAND.add;
+
+  if (subcommand === "worktree") return GIT_TIMEOUT_MS_BY_SUBCOMMAND.worktree;
+
+  if (subcommand === "stash") return GIT_TIMEOUT_MS_BY_SUBCOMMAND.stash;
+
+  return DEFAULT_GIT_TIMEOUT_MS;
+}
+
+export function validateGitRefInput(value: string, label: string): void {
+  if (!value || value.length > 256 || value.startsWith("-") || /[\0\r\n]/.test(value)) {
+    throw new Error(`${label} must be 1..256 characters, cannot start with '-', and cannot contain NUL or newline.`);
+  }
+}
 
 export async function git(
   cwd: string,
   args: string[],
   options: { env?: NodeJS.ProcessEnv; maxBuffer?: number; timeoutMs?: number } = {},
 ): Promise<GitCommandResult> {
-  const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS_BY_SUBCOMMAND[args[0] ?? ""] ?? DEFAULT_GIT_TIMEOUT_MS;
+  const timeoutMs = options.timeoutMs ?? gitCommandTimeoutMs(args[0]);
+  const baseEnv = options.env ? { ...process.env, ...options.env } : process.env;
 
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
       cwd,
       env: {
-        ...(options.env ? { ...process.env, ...options.env } : process.env),
+        ...childProcessEnvironment(baseEnv, GIT_AMBIENT_ENVIRONMENT_KEYS),
         GIT_TERMINAL_PROMPT: "0",
         // git's stderr wording (matched by isNotAGitRepositoryError) must not
         // depend on the host locale.
@@ -53,8 +83,9 @@ export async function git(
 
     return { stdout, stderr };
   } catch (error) {
-    // SAFETY: execFile rejects with an Error carrying `killed` when the timeout fired.
-    if (isObjectValue(error) && (error as { killed?: unknown }).killed === true) {
+    const parsed = execErrorSchema.safeParse(error);
+
+    if (parsed.success && parsed.data.killed === true) {
       throw new Error(`git ${args.join(" ")} timed out after ${timeoutMs}ms`, { cause: error });
     }
 
@@ -68,10 +99,9 @@ export async function git(
 const NOT_A_GIT_REPOSITORY_MESSAGE = "fatal: not a git repository";
 
 function isNotAGitRepositoryError(error: WireInput): boolean {
-  return isObjectValue(error)
-    // SAFETY: execFile errors carry the child's stderr as a string.
-    && typeof (error as { stderr?: unknown }).stderr === "string"
-    && (error as { stderr: string }).stderr.includes(NOT_A_GIT_REPOSITORY_MESSAGE);
+  const parsed = execErrorSchema.safeParse(error);
+
+  return parsed.success && (parsed.data.stderr?.includes(NOT_A_GIT_REPOSITORY_MESSAGE) ?? false);
 }
 
 /**
@@ -103,7 +133,7 @@ export async function getGitEligibility(cwd: string): Promise<GitEligibility> {
   const gitRoot = (await git(cwd, ["rev-parse", "--show-toplevel"])).stdout.trim();
 
   try {
-    await git(gitRoot, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+    await git(gitRoot, ["rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"]);
   } catch (error) {
     let headRef: string;
 
@@ -117,6 +147,7 @@ export async function getGitEligibility(cwd: string): Promise<GitEligibility> {
       "for-each-ref",
       "--format=%(refname)",
       "--count=1",
+      "--",
       headRef,
     ])).stdout.trim();
 

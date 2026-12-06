@@ -1,8 +1,8 @@
-import { access, mkdir, readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { existsSync, realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, join, relative, resolve } from "node:path";
 import {
   SandboxManager,
   type FilesystemConfig,
@@ -25,8 +25,10 @@ import {
   type ReadOperations,
   type WriteOperations,
 } from "@earendil-works/pi-coding-agent";
-import { assertAllowedPath, isPathInsideRoot } from "./roots.js";
+import { childProcessEnvironment } from "./child-environment.js";
+import { resolvePathInsideCanonicalRoot } from "./roots.js";
 import { terminateProcessTree } from "./process-platform.js";
+import { devspaceConfigDir } from "./user-config.js";
 
 export type PiSandboxWriteMode = "read_only" | "allowed" | "full_access";
 
@@ -497,7 +499,7 @@ function spawnSandboxedCommand(
   return new Promise((resolveResult, reject) => {
     const child = spawn(executable, args, {
       cwd,
-      env: { ...environment, ...options.env },
+      env: childProcessEnvironment({ ...environment, ...options.env }),
       stdio: ["ignore", "pipe", "pipe"],
       detached: process.platform !== "win32",
       shell: false,
@@ -561,47 +563,40 @@ function protectedHomePaths(): string[] {
     join(home, ".config", "gcloud"),
     join(home, ".netrc"),
     join(home, ".npmrc"),
+    devspaceConfigDir(),
   ];
 }
 
 async function assertPiWorkspacePath(
   path: string,
   workspace: string,
-  _forWrite = false,
+  forWrite = false,
 ): Promise<string> {
   const resolvedWorkspace = resolveWorkspace(workspace);
-  const absolutePath = resolve(path);
-  const { boundaryPath, suffix } = await resolveExistingBoundary(absolutePath);
+  const absolutePath = resolve(resolvedWorkspace, path);
 
-  if (!isPathInsideRoot(boundaryPath, resolvedWorkspace)) {
-    assertAllowedPath(boundaryPath, [resolvedWorkspace]);
-  }
+  const operationPath = await resolvePathInsideCanonicalRoot(
+    absolutePath,
+    resolvedWorkspace,
+    resolvedWorkspace,
+    resolvedWorkspace,
+  );
 
-  const operationPath = suffix ? resolve(boundaryPath, suffix) : boundaryPath;
+  if (forWrite) {
+    try {
+      const targetMeta = await lstat(absolutePath);
 
-  if (!isPathInsideRoot(operationPath, resolvedWorkspace)) {
-    assertAllowedPath(operationPath, [resolvedWorkspace]);
+      if (targetMeta.isSymbolicLink()) {
+        throw new Error(`Refusing write through symbolic link: ${path}`);
+      }
+    } catch (error) {
+      if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) {
+        throw error;
+      }
+    }
   }
 
   return operationPath;
-}
-
-async function resolveExistingBoundary(path: string): Promise<{ boundaryPath: string; suffix: string }> {
-  let candidate = path;
-
-  for (;;) {
-    try {
-      return {
-        boundaryPath: await realpath(candidate),
-        suffix: relative(candidate, path),
-      };
-    } catch {
-      const parent = dirname(candidate);
-
-      if (parent === candidate) return { boundaryPath: candidate, suffix: relative(candidate, path) };
-      candidate = parent;
-    }
-  }
 }
 
 async function withSandboxCommand<T>(operation: () => Promise<T>): Promise<T> {

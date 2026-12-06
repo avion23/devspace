@@ -27,6 +27,7 @@ import {
 } from "./config-schema.js";
 import { migrateLegacyConfig } from "./config-migration.js";
 import { expandHomePath } from "./roots.js";
+import { writePrivateFileAtomic } from "./security.js";
 
 const devspaceAuthConfigSchema = z.object({
   ownerToken: z.string().optional(),
@@ -152,8 +153,8 @@ export function writeDevspaceAuth(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   const filePath = devspaceAuthPath(env);
-  mkdirSync(devspaceConfigDir(env), { recursive: true });
-  writeJsonFile(filePath, devspaceAuthConfigSchema.parse(auth), 0o600);
+  const content = `${JSON.stringify(devspaceAuthConfigSchema.parse(auth), null, 2)}\n`;
+  writePrivateFileAtomic(filePath, content, { dirMode: 0o700, fileMode: 0o600, tightenDir: true });
 
   return filePath;
 }
@@ -249,16 +250,7 @@ function serializeConfig(config: DevspaceConfig): string {
 }
 
 function atomicWrite(filePath: string, source: string, mode: number): void {
-  mkdirSync(dirname(filePath), { recursive: true });
-  const temporaryPath = temporaryFilePath(filePath);
-
-  try {
-    writeFileSync(temporaryPath, source, { mode, flag: "wx" });
-    renameSync(temporaryPath, filePath);
-  } catch (error) {
-    rmSync(temporaryPath, { force: true });
-    throw error;
-  }
+  writePrivateFileAtomic(filePath, source, { dirMode: 0o700, fileMode: mode, tightenDir: true });
 }
 
 function temporaryFilePath(filePath: string): string {
@@ -275,10 +267,6 @@ function readJsonFile<T>(filePath: string, schema: z.ZodType<T>): T {
   } catch (error) {
     throw fileError("read", filePath, error);
   }
-}
-
-function writeJsonFile(filePath: string, value: WireInput, mode: number): void {
-  writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, { mode });
 }
 
 function fileError(action: "read" | "migrate", filePath: string, error: WireInput): Error {

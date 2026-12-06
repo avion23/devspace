@@ -1,5 +1,6 @@
 import { isObjectValue, optionalFields, jsonKind } from "./json-value.js";
 import type { JsonObject, WireInput } from "./json-value.js";
+import { realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { Result, type Result as BetterResult } from "better-result";
@@ -53,7 +54,7 @@ import {
   type LocalAgentWriteMode,
 } from "./local-agent-runtime.js";
 import { LocalAgentRuntimePool } from "./local-agent-runtime-pool.js";
-import { assertAllowedPath } from "./roots.js";
+import { assertAllowedPath, isPathInsideRoot } from "./roots.js";
 import { createAgentWorktree, missingWorktreeError, type AgentWorktree } from "./local-agent-worktree.js";
 import {
   isSubagentProviderEnabled,
@@ -1096,7 +1097,23 @@ export class LocalAgentManager {
     if (!workspaceId || !this.allowedRoots) return Result.ok(normalized);
 
     try {
-      return Result.ok(assertAllowedPath(normalized, [...this.allowedRoots]));
+      assertAllowedPath(normalized, [...this.allowedRoots]);
+
+      const canonicalTarget = existingCanonicalPath(normalized);
+
+      if (canonicalTarget) {
+        const canonicalMatch = this.allowedRoots.some((root) => {
+          const canonicalRoot = existingCanonicalPath(resolve(root));
+
+          return canonicalRoot ? isPathInsideRoot(canonicalTarget, canonicalRoot) : false;
+        });
+
+        if (!canonicalMatch) {
+          throw new Error(`Workspace resolves outside allowed roots: ${workspaceRoot}`);
+        }
+      }
+
+      return Result.ok(normalized);
     } catch (cause) {
       // Workflow-managed workspaces live outside the allowed roots; the owner vouches for them.
       if (workspaceId) {
@@ -1424,6 +1441,14 @@ function waitBodyFromAgent(agent: LocalAgentRecord, timedOut: boolean): LocalAge
               retryable: agent.errorRetryable ?? false,
             } } : undefined),
       };
+  }
+}
+
+function existingCanonicalPath(path: string): string | undefined {
+  try {
+    return realpathSync(path);
+  } catch {
+    return undefined;
   }
 }
 

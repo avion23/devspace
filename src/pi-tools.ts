@@ -1,6 +1,7 @@
 import type { WireInput } from "./json-value.js";
 import { constants } from "node:fs";
-import { lstat, open, type FileHandle } from "node:fs/promises";
+import { access, lstat, mkdir, open, realpath, type FileHandle } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 import { finished } from "node:stream/promises";
 import {
   createEditTool,
@@ -9,13 +10,16 @@ import {
   DEFAULT_MAX_LINES,
   formatSize,
   truncateHead,
+  type EditOperations,
   type EditToolInput,
   type EditToolDetails,
   type ReadToolInput,
   type TruncationResult,
+  type WriteOperations,
   type WriteToolInput,
   type AgentToolResult,
 } from "@earendil-works/pi-coding-agent";
+import { isPathInsideRoot } from "./roots.js";
 
 // `@earendil-works/pi-coding-agent` does not publicly export its image
 // signature sniff (only "." and "./rpc-entry" are in its `exports` map), so
@@ -343,6 +347,7 @@ export async function readFileTool(input: ReadToolInput, context: ToolContext): 
       const mimeType = await detectSupportedImageMimeTypeFromFile(fileHandle);
 
       if (!mimeType) return readTextFile(fileHandle, params.path, params.offset, params.limit);
+
       if (stats.size > MAX_READ_IMAGE_BYTES) {
         throw new Error(formatImageReadLimitError(params.path, stats.size));
       }
@@ -361,20 +366,137 @@ export async function readFileTool(input: ReadToolInput, context: ToolContext): 
   }, context);
 }
 
+async function assertCanonicalNoFollowTarget(
+  actualPath: string,
+  expectedPath: string,
+  logicalCwd: string,
+  canonicalCwd: string,
+): Promise<void> {
+  if (actualPath !== expectedPath) {
+    throw new Error(`Refusing path modified by normalization: ${actualPath}`);
+  }
+
+  if (!isPathInsideRoot(actualPath, canonicalCwd) && !isPathInsideRoot(actualPath, logicalCwd)) {
+    throw new Error(`Path resolves outside allowed roots: ${actualPath}`);
+  }
+
+  const parentCanonical = await realpath(dirname(actualPath)).catch(() => undefined);
+
+  if (parentCanonical && !isPathInsideRoot(parentCanonical, canonicalCwd)) {
+    throw new Error(`Path resolves outside allowed roots: ${actualPath}`);
+  }
+
+  try {
+    const metadata = await lstat(actualPath);
+
+    if (metadata.isSymbolicLink()) {
+      throw new Error(`${actualPath} is a symbolic link and cannot be modified.`);
+    }
+  } catch (error) {
+    // Missing target is expected when creating a new file in writeFileTool.
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return;
+    throw error;
+  }
+}
+
+function confinedWriteOperations(
+  expectedPath: string,
+  logicalCwd: string,
+  canonicalCwd: string,
+): WriteOperations {
+  return {
+    mkdir: async (dir) => {
+      if (
+        dir !== dirname(expectedPath)
+        || (!isPathInsideRoot(dir, canonicalCwd) && !isPathInsideRoot(dir, logicalCwd))
+      ) {
+        throw new Error(`Refusing unsafe directory creation: ${dir}`);
+      }
+
+      await mkdir(dir, { recursive: true });
+    },
+    writeFile: async (absolutePath, content) => {
+      await assertCanonicalNoFollowTarget(absolutePath, expectedPath, logicalCwd, canonicalCwd);
+
+      const handle = await open(
+        absolutePath,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
+        0o666,
+      );
+
+      try {
+        await handle.writeFile(content, "utf8");
+      } finally {
+        await handle.close();
+      }
+    },
+  };
+}
+
+function confinedEditOperations(
+  expectedPath: string,
+  logicalCwd: string,
+  canonicalCwd: string,
+): EditOperations {
+  return {
+    access: async (absolutePath) => {
+      await assertCanonicalNoFollowTarget(absolutePath, expectedPath, logicalCwd, canonicalCwd);
+      await access(absolutePath, constants.R_OK | constants.W_OK);
+    },
+    readFile: async (absolutePath) => {
+      await assertCanonicalNoFollowTarget(absolutePath, expectedPath, logicalCwd, canonicalCwd);
+      const handle = await open(absolutePath, constants.O_RDONLY | READ_NO_FOLLOW);
+
+      try {
+        return await handle.readFile();
+      } finally {
+        await handle.close();
+      }
+    },
+    writeFile: async (absolutePath, content) => {
+      await assertCanonicalNoFollowTarget(absolutePath, expectedPath, logicalCwd, canonicalCwd);
+
+      const handle = await open(
+        absolutePath,
+        constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | (constants.O_NOFOLLOW ?? 0),
+        0o666,
+      );
+
+      try {
+        await handle.writeFile(content, "utf8");
+      } finally {
+        await handle.close();
+      }
+    },
+  };
+}
+
 export async function writeFileTool(input: WriteToolInput, context: ToolContext): Promise<ToolResponse> {
-  const tool = createWriteTool(context.cwd);
+  const logicalCwd = resolve(context.cwd);
+  const expectedPath = resolve(logicalCwd, input.path);
+  const canonicalCwd = await realpath(logicalCwd).catch(() => logicalCwd);
+
+  const tool = createWriteTool(context.cwd, {
+    operations: confinedWriteOperations(expectedPath, logicalCwd, canonicalCwd),
+  });
 
   return runTool((params) => tool.execute("write_file", params), {
-    path: input.path,
+    path: expectedPath,
     content: input.content,
   }, context);
 }
 
 export async function editFileTool(input: EditToolInput, context: ToolContext): Promise<ToolResponse<EditToolDetails>> {
-  const tool = createEditTool(context.cwd);
+  const logicalCwd = resolve(context.cwd);
+  const expectedPath = resolve(logicalCwd, input.path);
+  const canonicalCwd = await realpath(logicalCwd).catch(() => logicalCwd);
+
+  const tool = createEditTool(context.cwd, {
+    operations: confinedEditOperations(expectedPath, logicalCwd, canonicalCwd),
+  });
 
   return runTool((params) => tool.execute("edit_file", params), {
-    path: input.path,
+    path: expectedPath,
     edits: input.edits,
   }, context);
 }
