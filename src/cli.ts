@@ -15,6 +15,7 @@ import {
 } from "./agents-skill.js";
 import { loadAgentConfig, loadConfig } from "./config.js";
 import type { AgentConfig, ServerConfig } from "./config.js";
+import { childProcessEnvironment } from "./child-environment.js";
 import { resolveCliWorkspaceContext } from "./cli-workspace.js";
 import {
   getLocalAgentProviderAvailabilitySnapshot,
@@ -1456,7 +1457,10 @@ function checkGitAvailable(): string {
     // SAFETY: The surrounding checks or construction already match this type.
     const { execFileSync } = require("node:child_process") as typeof import("node:child_process");
 
-    return execFileSync("git", ["--version"], { encoding: "utf8" }).trim();
+    return execFileSync("git", ["--version"], {
+      encoding: "utf8",
+      env: childProcessEnvironment(process.env),
+    }).trim();
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
 

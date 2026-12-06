@@ -1,6 +1,7 @@
 import { spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { resolve } from "node:path";
+import { childProcessEnvironment } from "./child-environment.js";
 import { assertAllowedPath } from "./roots.js";
 
 export interface CliWorkspaceContext {
@@ -50,6 +51,7 @@ export function findGitRoot(cwd: string): string | undefined {
   const result = spawnSync("git", ["rev-parse", "--show-toplevel"], {
     cwd: resolve(cwd),
     encoding: "utf8",
+    env: childProcessEnvironment(process.env),
     windowsHide: true,
     stdio: ["ignore", "pipe", "ignore"],
   });
