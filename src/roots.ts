@@ -89,6 +89,22 @@ export async function resolvePathInsideCanonicalRoot(
   throw new AccessDeniedError(`Path is outside allowed roots: ${inputPath}`);
 }
 
+/** Reject already-swapped symlink ancestors before a path-based file open. */
+export async function assertNoSymlinkPathAncestors(path: string): Promise<void> {
+  let directory = dirname(resolve(path));
+
+  for (;;) {
+    if (!(await lstat(directory)).isDirectory()) {
+      throw new AccessDeniedError(`Path has a non-directory or symbolic-link ancestor: ${directory}`);
+    }
+
+    const parent = dirname(directory);
+
+    if (parent === directory) return;
+    directory = parent;
+  }
+}
+
 async function canonicalizePath(path: string): Promise<string> {
   const absolutePath = resolve(expandHomePath(path));
   let candidate = absolutePath;

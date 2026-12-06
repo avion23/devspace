@@ -1,6 +1,7 @@
 import type { WireInput } from "./json-value.js";
 import { constants } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
+import { assertNoSymlinkPathAncestors } from "./roots.js";
 import { finished } from "node:stream/promises";
 import {
   createEditTool,
@@ -325,6 +326,7 @@ export async function readFileTool(input: ReadToolInput, context: ToolContext): 
   }
 
   return runTool(async (params) => {
+    await assertNoSymlinkPathAncestors(params.path);
     const checked = await lstat(params.path);
 
     if (!checked.isFile()) {

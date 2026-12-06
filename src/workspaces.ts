@@ -24,6 +24,7 @@ import {
 } from "./git-worktrees.js";
 import {
   AccessDeniedError,
+  assertNoSymlinkPathAncestors,
   assertAllowedPath,
   expandHomePath,
   isPathInsideRoot,
@@ -845,6 +846,7 @@ async function readResolvedContextFile(
       return undefined;
     }
 
+    await assertNoSymlinkPathAncestors(resolvedPath);
     const checked = await lstat(resolvedPath);
 
     if (!checked.isFile()) return undefined;
