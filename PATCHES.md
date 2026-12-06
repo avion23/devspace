@@ -41,7 +41,7 @@ from a git tag) and is not committed.
   and `ui.enabled` assertions; the Codex app-server test fixture injects an
   `ok` sandbox probe so it does not depend on the host's user namespaces.
 
-## HTTP body limit (`src/server.ts`)
+## HTTP edge (`src/server.ts`, `src/logger.ts`)
 
 - The MCP app is built locally (`createMcpApp`) with the SDK's Host
   validation middleware and `express.json({ limit: "16mb" })` instead of
@@ -49,6 +49,15 @@ from a git tag) and is not committed.
   default and answered large tool calls (file writes, edits, long stdin)
   with 413 PayloadTooLargeError. A disallowed Host is still answered 403
   before the body is read; bodies over 16 MB still get 413.
+- The 16 MiB JSON parser is selected only after the OAuth provider verifies
+  the MCP bearer token. Other JSON requests use a 64 KiB parser, with an
+  early Content-Length rejection; parser failures are returned as small JSON
+  errors and never expose Express stacks or paths. Responses disable
+  `x-powered-by` and carry the common content-type, referrer, framing, and
+  CSP headers.
+- Request logs retain only the Referer origin; client-controlled RPC IDs and
+  methods are logged only as bounded strings or finite numbers. Workspace
+  pages are not mounted unless `ui.enabled` is true.
 
 ## Read (`src/pi-tools.ts`, `src/workspaces.ts`)
 

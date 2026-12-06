@@ -120,7 +120,11 @@ async function pollToExit(client, workspaceId, first) {
 }
 
 async function checkTools(server, repo, issuer) {
-  ok(readFileSync(`/proc/${server.child.pid}/comm`, "utf8").trim() === "devspace-serve", "process title devspace-serve");
+  const processTitle = process.platform === "darwin"
+    ? execSync(`ps -p ${server.child.pid} -o comm=`, { encoding: "utf8" }).trim()
+    : readFileSync(`/proc/${server.child.pid}/comm`, "utf8").trim();
+
+  ok(processTitle === "devspace-serve", "process title devspace-serve");
   ok((await fetch(`${server.url}/mcp`)).status === 401, "unauthenticated GET /mcp returns 401");
   const token = await authorize(server, issuer);
   ok(Boolean(token), "OAuth flow issues an access token");
@@ -164,7 +168,7 @@ async function checkTools(server, repo, issuer) {
     polled = await pollToExit(first, workspaceId, timedOut);
     ok(polled.state.timed_out === true, "bash timeout is enforced across polls");
 
-    const big = await first.callTool({ name: "exec_command", arguments: { workspace_id: workspaceId, cmd: "seq 1 1000000" } }, undefined, { timeout: 120_000 });
+    const big = await first.callTool({ name: "exec_command", arguments: { workspace_id: workspaceId, cmd: "seq -f '%.0f' 1 1000000" } }, undefined, { timeout: 120_000 });
     polled = await pollToExit(first, workspaceId, big);
     const logPath = polled.output.match(/logged at (\S+?);/)?.[1];
     ok(polled.maxResponseChars < 20_000, `large output bounded to ${polled.maxResponseChars} chars per response`);

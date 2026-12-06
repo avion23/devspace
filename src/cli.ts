@@ -520,7 +520,11 @@ async function serve(): Promise<void> {
     }
 
     console.log("auth: Owner password approval required");
-    console.log(`workspace pages: ${workspaceWebUrl(config)} (sign in with the owner password)`);
+
+    if (config.uiEnabled) {
+      console.log(`workspace pages: ${workspaceWebUrl(config)} (sign in with the owner password)`);
+    }
+
     console.log(`logging: ${config.logging.level} ${config.logging.format}`);
     console.log(`subagent providers: ${formatLocalAgentProviderStatusSummary(localAgentProviders)}`);
     console.log(`bash timeout: default ${BASH_TOOL_DEFAULT_TIMEOUT_SECONDS}s, max ${BASH_TOOL_MAX_TIMEOUT_SECONDS}s`);
