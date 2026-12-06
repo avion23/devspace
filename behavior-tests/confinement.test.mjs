@@ -291,6 +291,7 @@ async function issueAccessToken(fixture, clientName) {
     resource,
     state: "confinement-test",
   };
+
   const consent = await fetch(`${fixture.baseUrl}/authorize?${new URLSearchParams(params)}`);
 
   const consentHtml = await consent.text();
