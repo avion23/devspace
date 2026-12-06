@@ -354,7 +354,13 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
         processLogFields,
       );
 
-      return processToolResponse(snapshot);
+      const exitedWithFailure = snapshot.errorOnFailure === true
+        && !snapshot.running
+        && (snapshot.timedOut || snapshot.signal !== undefined || snapshot.exitCode !== 0);
+
+      return exitedWithFailure
+        ? { ...processToolResponse(snapshot), isError: true }
+        : processToolResponse(snapshot);
     },
   );
 }

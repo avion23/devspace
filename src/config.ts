@@ -78,7 +78,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
 
   if (env === process.env) delete process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
 
-  const publicBaseUrl = parsePublicBaseUrl(
+  const publicBaseUrl = normalizePublicBaseUrl(
     stored.server.publicBaseUrl ?? localPublicBaseUrl(host, port),
   );
 
@@ -157,8 +157,8 @@ function parseRequiredSecret(value: string | undefined): string {
   return secret;
 }
 
-function parsePublicBaseUrl(value: string): string {
-  const parsed = new URL(value);
+export function normalizePublicBaseUrl(value: string): string {
+  const parsed = new URL(value.trim());
   parsed.hash = "";
   parsed.search = "";
   parsed.pathname = parsed.pathname.replace(/\/+$/, "");

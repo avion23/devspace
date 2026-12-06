@@ -1,4 +1,5 @@
 import { optionalFields, type WireInput } from "./json-value.js";
+import { unsafeNarrow } from "./unsafe-narrow.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createWriteStream, mkdirSync, readdirSync, statSync, unlinkSync, type WriteStream } from "node:fs";
@@ -41,19 +42,13 @@ const DEFAULT_INTERACTIVE_YIELD_MS = 250;
 const DEFAULT_POLL_YIELD_MS = 5_000;
 export const MAX_PROCESS_YIELD_MS = 12_000;
 
-// ChatGPT web has far less per-call headroom than a CLI/editor host; at 10k
-// tokens a handful of build/test logs dominate the conversation. 3k tokens
-// (~12 KB) still carries a command's head plus the tail where errors live,
-// and the full output stays on disk (see logDir) for follow-up rg/sed.
 export const DEFAULT_MAX_OUTPUT_TOKENS = 3_000;
 const DEFAULT_BUFFER_CHARACTERS = 1_000_000;
+const DEFAULT_MAX_CONCURRENT_SESSIONS = 32;
+const DEFAULT_MAX_LOG_BYTES = 16 * 1024 * 1024;
 const COMPLETED_SESSION_TTL_MS = 5 * 60 * 1_000;
-
-// How long a session's full-output log survives after the process exits:
-// long enough to inspect it in a follow-up call, short enough to bound disk use.
 const DEFAULT_LOG_RETENTION_MS = 15 * 60 * 1_000;
 
-// Grace between the requested signal and SIGKILL for the owned process group.
 const STOP_ESCALATION_MS = 1_000;
 const DEFAULT_COLUMNS = 80;
 const DEFAULT_ROWS = 24;
@@ -87,6 +82,8 @@ export interface StartCommandInput {
   maxOutputTokens?: number;
   /** Execution deadline across all polls; the process group is stopped when it passes. */
   timeoutSeconds?: number;
+  /** When true, callers (such as bash / write_stdin) treat non-zero exit as an MCP tool error. */
+  errorOnFailure?: boolean;
   /** Run `shell ...args command` (or the command on stdin) instead of the user's $SHELL. */
   shellConfig?: {
     shell: string;
@@ -115,6 +112,7 @@ export interface ProcessSnapshot {
   signal?: string;
   timedOut: boolean;
   timeoutSeconds?: number;
+  errorOnFailure?: boolean;
   wallTimeMs: number;
 }
 
@@ -136,6 +134,7 @@ interface ProcessSession {
   rows: number;
   buffer: HeadTailBuffer;
   loggedBytes: number;
+  logTruncated: boolean;
   logStream?: WriteStream;
   logPath?: string;
   state: ProcessSessionState;
@@ -144,9 +143,12 @@ interface ProcessSession {
   signal?: string;
   failure?: Error;
   timeoutSeconds?: number;
+  errorOnFailure?: boolean;
   timedOut: boolean;
   deadlineTimer?: NodeJS.Timeout;
+  escalationTimer?: NodeJS.Timeout;
   terminationPromise?: Promise<void>;
+  resolveTermination?: () => void;
   terminationComplete: boolean;
   exitPromise: Promise<void>;
   resolveExit: () => void;
@@ -155,6 +157,8 @@ interface ProcessSession {
 
 interface ProcessSessionManagerOptions {
   maxBufferCharacters?: number;
+  maxConcurrentSessions?: number;
+  maxLogBytes?: number;
   completedSessionTtlMs?: number;
   /** Directory for each session's complete output. Without it, output is only kept in memory. */
   logDir?: string;
@@ -203,24 +207,65 @@ function processEnvironment(input?: {
 }
 
 function codePointLength(value: string): number {
-  return Array.from(value).length;
-}
+  let count = 0;
 
-function sliceCodePoints(value: string, start: number, end?: number): string {
-  return Array.from(value).slice(start, end).join("");
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+
+      if (next >= 0xdc00 && next <= 0xdfff) index += 1;
+    }
+
+    count += 1;
+  }
+
+  return count;
 }
 
 function takeHead(value: string, count: number): string {
   if (count <= 0) return "";
 
-  return sliceCodePoints(value, 0, count);
+  let seen = 0;
+  let index = 0;
+
+  while (index < value.length && seen < count) {
+    const code = value.charCodeAt(index);
+
+    if (code >= 0xd800 && code <= 0xdbff && index + 1 < value.length) {
+      const next = value.charCodeAt(index + 1);
+
+      if (next >= 0xdc00 && next <= 0xdfff) index += 1;
+    }
+
+    index += 1;
+    seen += 1;
+  }
+
+  return value.slice(0, index);
 }
 
 function takeTail(value: string, count: number): string {
   if (count <= 0) return "";
-  const characters = Array.from(value);
 
-  return characters.slice(Math.max(0, characters.length - count)).join("");
+  let seen = 0;
+  let index = value.length;
+
+  while (index > 0 && seen < count) {
+    index -= 1;
+    const code = value.charCodeAt(index);
+
+    if (code >= 0xdc00 && code <= 0xdfff && index > 0) {
+      const prev = value.charCodeAt(index - 1);
+
+      if (prev >= 0xd800 && prev <= 0xdbff) index -= 1;
+    }
+
+    seen += 1;
+  }
+
+  return value.slice(index);
 }
 
 interface CharacterBudget {
@@ -242,39 +287,54 @@ function formatHeadTail(head: string, tail: string, omittedCharacters: number): 
 }
 
 export class HeadTailBuffer {
-  private head = "";
-  private tail = "";
+  private readonly headBudget: number;
+  private readonly tailBudget: number;
+  private headChunks: string[] = [];
+  private headCharacters = 0;
+  private headFinalized = false;
+  private tailChunks: Array<{ text: string; count: number }> = [];
+  private tailCharacters = 0;
   private totalCharacters = 0;
 
   constructor(private readonly maxCharacters: number) {
     if (!Number.isInteger(maxCharacters) || maxCharacters < 1) {
       throw new Error("Head/tail buffer limit must be a positive integer.");
     }
+
+    const budget = splitBudget(maxCharacters);
+    this.headBudget = budget.head;
+    this.tailBudget = budget.tail;
   }
 
   append(output: string): void {
     if (!output) return;
 
+    const chunkCharacters = codePointLength(output);
     const previousTotal = this.totalCharacters;
-    this.totalCharacters += codePointLength(output);
+    this.totalCharacters += chunkCharacters;
 
-    if (this.totalCharacters <= this.maxCharacters) {
-      this.head += output;
-
-      return;
-    }
-
-    const budget = splitBudget(this.maxCharacters);
-
-    if (previousTotal <= this.maxCharacters) {
-      const fullOutput = this.head + output;
-      this.head = takeHead(fullOutput, budget.head);
-      this.tail = takeTail(fullOutput, budget.tail);
+    if (!this.headFinalized && this.totalCharacters <= this.maxCharacters) {
+      this.headChunks.push(output);
+      this.headCharacters += chunkCharacters;
 
       return;
     }
 
-    this.tail = takeTail(this.tail + output, budget.tail);
+    if (!this.headFinalized && previousTotal <= this.maxCharacters) {
+      const combined = `${this.headChunks.join("")}${output}`;
+      const keptHead = takeHead(combined, this.headBudget);
+      const keptTail = takeTail(combined, this.tailBudget);
+      this.headChunks = keptHead ? [keptHead] : [];
+      this.headCharacters = codePointLength(keptHead);
+      this.headFinalized = true;
+      this.tailChunks = keptTail ? [{ text: keptTail, count: codePointLength(keptTail) }] : [];
+      this.tailCharacters = this.tailChunks.reduce((sum, entry) => sum + entry.count, 0);
+
+      return;
+    }
+
+    this.headFinalized = true;
+    this.pushTailChunk(output, chunkCharacters);
   }
 
   hasOutput(): boolean {
@@ -286,20 +346,56 @@ export class HeadTailBuffer {
       throw new Error("Output limit must be a positive integer.");
     }
 
+    const head = this.headChunks.join("");
+    const tail = this.tailChunks.map((entry) => entry.text).join("");
+
     const omittedByBuffer = Math.max(
       0,
-      this.totalCharacters - codePointLength(this.head) - codePointLength(this.tail),
+      this.totalCharacters - this.headCharacters - this.tailCharacters,
     );
 
-    const retained = formatHeadTail(this.head, this.tail, omittedByBuffer);
+    const retained = formatHeadTail(head, tail, omittedByBuffer);
     const output = truncateOutput(retained, maxCharacters);
     const truncated = omittedByBuffer > 0 || output.truncated;
 
-    this.head = "";
-    this.tail = "";
+    this.headChunks = [];
+    this.headCharacters = 0;
+    this.headFinalized = false;
+    this.tailChunks = [];
+    this.tailCharacters = 0;
     this.totalCharacters = 0;
 
     return { output: output.output, truncated };
+  }
+
+  private pushTailChunk(text: string, count: number): void {
+    if (this.tailBudget <= 0) return;
+
+    if (count >= this.tailBudget) {
+      const trimmed = takeTail(text, this.tailBudget);
+      this.tailChunks = trimmed ? [{ text: trimmed, count: this.tailBudget }] : [];
+      this.tailCharacters = trimmed ? this.tailBudget : 0;
+
+      return;
+    }
+
+    this.tailChunks.push({ text, count });
+    this.tailCharacters += count;
+
+    while (this.tailChunks.length > 0 && this.tailCharacters > this.tailBudget) {
+      const oldest = this.tailChunks[0]!;
+      const excess = this.tailCharacters - this.tailBudget;
+
+      if (oldest.count <= excess) {
+        this.tailChunks.shift();
+        this.tailCharacters -= oldest.count;
+      } else {
+        const keep = oldest.count - excess;
+        const trimmed = takeTail(oldest.text, keep);
+        this.tailChunks[0] = { text: trimmed, count: keep };
+        this.tailCharacters = this.tailBudget;
+      }
+    }
   }
 }
 
@@ -330,7 +426,7 @@ function truncateOutput(output: string, maxCharacters: number): TruncatedOutput 
  * whose exec_command call has not returned its session ID yet.
  */
 export class ProcessOwner {
-  private readonly sessions = new Set<ProcessSession>();
+  private readonly sessions = new Map<ProcessSession, (signal: NodeJS.Signals) => void>();
   private terminated = false;
 
   constructor(readonly callerId = LOCAL_CALLER_ID) {}
@@ -339,11 +435,17 @@ export class ProcessOwner {
     return this.terminated;
   }
 
-  adopt(session: ProcessSession): void {
-    this.sessions.add(session);
+  adopt(session: ProcessSession, stopSession?: (signal: NodeJS.Signals) => void): void {
+    const stopper = stopSession ?? ((signal: NodeJS.Signals) => {
+      session.process?.kill(signal);
+
+      if (signal === "SIGKILL") session.process?.closeStdio?.();
+    });
+
+    this.sessions.set(session, stopper);
     void session.exitPromise.then(() => this.sessions.delete(session));
 
-    if (this.terminated && isSessionActive(session.state)) session.process?.kill("SIGTERM");
+    if (this.terminated && isSessionActive(session.state)) stopper("SIGTERM");
   }
 
   /**
@@ -354,16 +456,24 @@ export class ProcessOwner {
    */
   async terminate(): Promise<number> {
     this.terminated = true;
-    const running = [...this.sessions].filter((session) => isSessionActive(session.state));
+    const running = [...this.sessions.entries()].filter(([session]) => isSessionActive(session.state));
 
-    for (const session of running) session.process?.kill("SIGTERM");
+    for (const [, stopSession] of running) stopSession("SIGTERM");
 
-    if (await allExitWithin(running, OWNER_TERMINATE_GRACE_MS)) return 0;
+    const sessions = running.map(([session]) => session);
 
-    for (const session of running) if (isSessionActive(session.state)) session.process?.kill("SIGKILL");
-    await allExitWithin(running, OWNER_KILL_WAIT_MS);
+    if (await allExitWithin(sessions, OWNER_TERMINATE_GRACE_MS)) return 0;
 
-    return running.filter((session) => isSessionActive(session.state)).length;
+    for (const [session] of running) {
+      if (isSessionActive(session.state)) {
+        session.process?.kill("SIGKILL");
+        session.process?.closeStdio?.();
+      }
+    }
+
+    await allExitWithin(sessions, OWNER_KILL_WAIT_MS);
+
+    return sessions.filter((session) => isSessionActive(session.state)).length;
   }
 }
 
@@ -371,6 +481,8 @@ export class ProcessSessionManager {
   private readonly sessions = new Map<number, ProcessSession>();
   private readonly owners = new AsyncLocalStorage<ProcessOwner>();
   private readonly maxBufferCharacters: number;
+  private readonly maxConcurrentSessions: number;
+  private readonly maxLogBytes: number;
   private readonly completedSessionTtlMs: number;
   private readonly logDir?: string;
   private readonly logRetentionMs: number;
@@ -379,6 +491,8 @@ export class ProcessSessionManager {
 
   constructor(options: ProcessSessionManagerOptions = {}) {
     this.maxBufferCharacters = options.maxBufferCharacters ?? DEFAULT_BUFFER_CHARACTERS;
+    this.maxConcurrentSessions = options.maxConcurrentSessions ?? DEFAULT_MAX_CONCURRENT_SESSIONS;
+    this.maxLogBytes = options.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
     this.completedSessionTtlMs = options.completedSessionTtlMs ?? COMPLETED_SESSION_TTL_MS;
     this.logDir = options.logDir;
     this.logRetentionMs = options.logRetentionMs ?? DEFAULT_LOG_RETENTION_MS;
@@ -403,6 +517,12 @@ export class ProcessSessionManager {
       throw new Error("Execution timeout must be positive and finite.");
     }
 
+    const activeCount = [...this.sessions.values()].filter((entry) => isSessionActive(entry.state)).length;
+
+    if (activeCount >= this.maxConcurrentSessions) {
+      throw new Error(`Maximum concurrent process sessions reached (${this.maxConcurrentSessions}).`);
+    }
+
     const session = this.createSession(input, owner?.callerId);
     this.sessions.set(session.id, session);
 
@@ -423,7 +543,7 @@ export class ProcessSessionManager {
       session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, "spawned", "ProcessSession");
     }
 
-    owner?.adopt(session);
+    owner?.adopt(session, (signal) => this.stop(session, signal));
 
     if (input.timeoutSeconds !== undefined) {
       session.timeoutSeconds = input.timeoutSeconds;
@@ -453,6 +573,7 @@ export class ProcessSessionManager {
       input.sessionId,
       this.owners.getStore()?.callerId ?? input.callerId ?? LOCAL_CALLER_ID,
     );
+
     const chars = input.chars ?? "";
 
     const interactionRequested =
@@ -540,14 +661,30 @@ export class ProcessSessionManager {
     // Escalate even if the shell exits: descendants can ignore the signal
     // and keep our pipes open. Shutdown awaits this cleanup too.
     session.terminationPromise ??= new Promise((resolve) => {
-      setTimeout(() => {
+      session.resolveTermination = resolve;
+      session.escalationTimer = setTimeout(() => {
+        session.escalationTimer = undefined;
         session.process?.kill("SIGKILL");
         session.process?.closeStdio?.();
         session.terminationComplete = true;
+        session.resolveTermination = undefined;
         resolve();
         this.maybeBeginLogFlush(session);
       }, STOP_ESCALATION_MS);
     });
+  }
+
+  private clearEscalationTimer(session: ProcessSession): void {
+    if (session.escalationTimer) {
+      clearTimeout(session.escalationTimer);
+      session.escalationTimer = undefined;
+    }
+
+    if (!session.terminationComplete) {
+      session.terminationComplete = true;
+      session.resolveTermination?.();
+      session.resolveTermination = undefined;
+    }
   }
 
   private reapStaleLogs(): void {
@@ -645,8 +782,11 @@ export class ProcessSessionManager {
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
       loggedBytes: 0,
+      logTruncated: false,
       state: "spawning",
       exitRecorded: false,
+      timeoutSeconds: input.timeoutSeconds,
+      errorOnFailure: input.errorOnFailure,
       timedOut: false,
       terminationComplete: false,
       exitPromise,
@@ -738,8 +878,16 @@ export class ProcessSessionManager {
       write: (data) => pty.write(data),
       // The PTY leader starts its own process group; signal the whole group.
       // SAFETY: IPty exposes pid and kill(signal), the KillableProcess surface used here.
-      kill: (signal = "SIGTERM") => terminateProcessTree(pty as unknown as KillableProcess, signal, true),
+      kill: (signal = "SIGTERM") => terminateProcessTree(unsafeNarrow<KillableProcess>(pty), signal, true),
       resize: (columns, rows) => pty.resize(columns, rows),
+      closeStdio: () => {
+        try {
+          // SAFETY: IPty implementations may expose destroy/kill without typed closeStdio.
+          unsafeNarrow<{ destroy?: () => void }>(pty).destroy?.();
+        } catch {
+          // Best-effort PTY handle teardown.
+        }
+      },
     };
     pty.onData((data) => this.append(session, data));
     pty.onExit(({ exitCode, signal }) => {
@@ -752,6 +900,7 @@ export class ProcessSessionManager {
     session.exitRecorded = true;
     session.exitCode = exitCode;
     session.signal = signal;
+    this.clearEscalationTimer(session);
     this.maybeBeginLogFlush(session);
   }
 
@@ -796,6 +945,7 @@ export class ProcessSessionManager {
 
     if (session.deadlineTimer) clearTimeout(session.deadlineTimer);
     session.deadlineTimer = undefined;
+    this.clearEscalationTimer(session);
     session.resolveExit();
 
     if (session.logPath) {
@@ -846,10 +996,27 @@ export class ProcessSessionManager {
   private append(session: ProcessSession, output: string): void {
     session.buffer.append(output);
 
-    if (session.logStream) {
-      session.loggedBytes += Buffer.byteLength(output, "utf8");
-      session.logStream.write(output);
+    if (!session.logStream || session.logTruncated) return;
+
+    const bytes = Buffer.byteLength(output, "utf8");
+
+    if (session.loggedBytes + bytes > this.maxLogBytes) {
+      session.logTruncated = true;
+      session.logStream.write(`\n... session log truncated at ${this.maxLogBytes} byte limit ...\n`);
+
+      return;
     }
+
+    if (session.logStream.writableLength > 1024 * 1024) {
+      // Drop excess log-file writes under extreme disk backpressure rather than starving heap;
+      // the in-memory HeadTailBuffer continues retaining head and tail output for the caller.
+      session.logTruncated = true;
+
+      return;
+    }
+
+    session.loggedBytes += bytes;
+    session.logStream.write(output);
   }
 
   private consume(session: ProcessSession, maxOutputTokens?: number): ProcessSnapshot {
@@ -875,6 +1042,7 @@ export class ProcessSessionManager {
       signal: session.signal,
       timedOut: session.timedOut,
       ...optionalFields(session.timeoutSeconds === undefined ? undefined : { timeoutSeconds: session.timeoutSeconds }),
+      ...optionalFields(session.errorOnFailure ? { errorOnFailure: true } : undefined),
       wallTimeMs: Date.now() - session.startedAt,
     };
   }

@@ -248,6 +248,7 @@ function registerShellTool(context: ToolRegistrationContext): void {
             cwd,
             workspaceRoot: workspace.root,
             timeoutSeconds: timeout ?? BASH_TOOL_DEFAULT_TIMEOUT_SECONDS,
+            errorOnFailure: true,
             // The tool is named bash: run bash, not the user's login $SHELL.
             shellConfig: getShellConfig(),
           });

@@ -224,6 +224,7 @@ async function readTextFile(
   let prefix = "";
   let bytes = 0;
   let stopped = false;
+  let completed = false;
   let failure: WireInput;
 
   function append(text: string): void {
@@ -277,15 +278,20 @@ async function readTextFile(
         start = end + 1;
       } while (start <= text.length);
     }
+
+    completed = true;
   } catch (error) {
     failure = error;
     throw error;
   } finally {
     stream.destroy();
-    // Only suppress the iterator's expected early-exit AbortError, never
-    // a real I/O error racing with the bounded stop or stream closure.
+    // Only suppress expected stream-teardown codes after early bounded stop or clean EOF,
+    // never a real I/O error racing with stream closure.
     await finished(stream, { cleanup: true }).catch((error: NodeJS.ErrnoException) => {
-      if (!failure && !(stopped && error.code === "ABORT_ERR")) throw error;
+      const expectedTeardown = (stopped && error.code === "ABORT_ERR")
+        || (completed && error.code === "ERR_STREAM_PREMATURE_CLOSE");
+
+      if (!failure && !expectedTeardown) throw error;
     });
   }
 
@@ -346,7 +352,7 @@ export async function readFileTool(input: ReadToolInput, context: ToolContext): 
 
       const mimeType = await detectSupportedImageMimeTypeFromFile(fileHandle);
 
-      if (!mimeType) return readTextFile(fileHandle, params.path, params.offset, params.limit);
+      if (!mimeType) return await readTextFile(fileHandle, params.path, params.offset, params.limit);
 
       if (stats.size > MAX_READ_IMAGE_BYTES) {
         throw new Error(formatImageReadLimitError(params.path, stats.size));

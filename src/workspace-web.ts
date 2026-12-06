@@ -1,11 +1,12 @@
 import { isJsonString } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import express from "express";
 import type { NextFunction, Request, Response, Router } from "express";
 import type { ServerConfig } from "./config.js";
+import { htmlEscape, isSameOriginPost, safeStringEqual } from "./security.js";
 import {
   getActivityWorkspace,
   listActivityWorkspaces,
@@ -30,8 +31,11 @@ export const WORKSPACE_WEB_PATH = "/web";
 
 const SESSION_COOKIE = "devspace_web_session";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
+const MAX_WEB_SESSIONS = 128;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
-const MAX_FAILED_LOGINS = 10;
+const MAX_FAILED_LOGINS_PER_IP = 10;
+const MAX_GLOBAL_FAILED_LOGINS = 40;
+const MAX_TRACKED_LOGIN_IPS = 1024;
 
 export function workspaceWebUrl(config: Pick<ServerConfig, "publicBaseUrl">): string {
   return `${config.publicBaseUrl.replace(/\/+$/, "")}${WORKSPACE_WEB_PATH}/`;
@@ -49,7 +53,7 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
   const { config, activity, workspaces } = options;
   const buildDirectory = options.buildDirectory ?? fileURLToPath(new URL("../dist/web", import.meta.url));
   const sessions = new WebSessions();
-  const failedLogins = new FailedLoginWindow();
+  const failedLogins = new FailedLoginTracker();
   const router = express.Router();
 
   router.use((_req, res, next) => {
@@ -74,7 +78,7 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
     sendLoginPage(res, 200, safeNextPath(req.query.next));
   });
 
-  router.post("/login", express.urlencoded({ extended: false, limit: "8kb" }), (req, res) => {
+  router.post("/login", express.urlencoded({ extended: false, limit: "8kb", inflate: false }), (req, res) => {
     const next = safeNextPath(req.body?.next);
 
     if (!isSameOriginRequest(req, config)) {
@@ -83,23 +87,27 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
       return;
     }
 
-    if (failedLogins.isLocked()) {
+    const ip = req.ip ?? req.socket.remoteAddress ?? "unknown";
+
+    if (failedLogins.isBlocked(ip)) {
       sendLoginPage(res, 429, next, "Too many failed attempts. Try again in a few minutes.");
 
       return;
     }
 
-    if (!tokenMatches(String(req.body?.owner_token ?? ""), config.oauth.ownerToken)) {
-      failedLogins.record();
+    if (!safeStringEqual(String(req.body?.owner_token ?? ""), config.oauth.ownerToken)) {
+      failedLogins.record(ip);
       sendLoginPage(res, 401, next, "The owner password was not accepted.");
 
       return;
     }
 
+    failedLogins.clearIp(ip);
+
     res.cookie(SESSION_COOKIE, sessions.create(), {
       httpOnly: true,
       sameSite: "strict",
-      secure: isHttpsRequest(req),
+      secure: req.secure,
       path: WORKSPACE_WEB_PATH,
       maxAge: SESSION_TTL_MS,
     });
@@ -114,7 +122,12 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
     }
 
     sessions.revoke(sessionCookie(req));
-    res.clearCookie(SESSION_COOKIE, { path: WORKSPACE_WEB_PATH });
+    res.clearCookie(SESSION_COOKIE, {
+      httpOnly: true,
+      sameSite: "strict",
+      secure: req.secure,
+      path: WORKSPACE_WEB_PATH,
+    });
     res.redirect(303, `${WORKSPACE_WEB_PATH}/login`);
   });
 
@@ -131,7 +144,7 @@ export function createWorkspaceWebRouter(options: WorkspaceWebOptions): Router {
       return;
     }
 
-    res.redirect(303, `${WORKSPACE_WEB_PATH}/login?next=${encodeURIComponent(req.originalUrl)}`);
+    res.redirect(303, `${WORKSPACE_WEB_PATH}/login?next=${encodeURIComponent(safeNextPath(req.originalUrl))}`);
   });
 
   router.get("/api/workspaces", asyncRoute(async (_req, res) => {
@@ -187,8 +200,21 @@ class WebSessions {
   private readonly expiresAt = new Map<string, number>();
 
   create(): string {
+    const now = Date.now();
+
+    for (const [key, expiry] of this.expiresAt) {
+      if (expiry <= now) this.expiresAt.delete(key);
+    }
+
+    while (this.expiresAt.size >= MAX_WEB_SESSIONS) {
+      const oldestKey = this.expiresAt.keys().next().value;
+
+      if (oldestKey === undefined) break;
+      this.expiresAt.delete(oldestKey);
+    }
+
     const token = randomBytes(32).toString("base64url");
-    this.expiresAt.set(digest(token), Date.now() + SESSION_TTL_MS);
+    this.expiresAt.set(digest(token), now + SESSION_TTL_MS);
 
     return token;
   }
@@ -200,7 +226,14 @@ class WebSessions {
 
     if (expiresAt === undefined) return false;
 
-    if (expiresAt > Date.now()) return true;
+    if (expiresAt > Date.now()) {
+      // Refresh LRU insertion order on valid session access.
+      this.expiresAt.delete(key);
+      this.expiresAt.set(key, expiresAt);
+
+      return true;
+    }
+
     this.expiresAt.delete(key);
 
     return false;
@@ -211,29 +244,57 @@ class WebSessions {
   }
 }
 
-/** Slows guessing of a weak owner password; DevSpace has a single owner. */
-class FailedLoginWindow {
-  private failures: number[] = [];
+/** Per-IP and global brute-force throttle so one bad IP cannot lock out the owner everywhere. */
+class FailedLoginTracker {
+  private readonly failuresByIp = new Map<string, number[]>();
+  private globalFailures: number[] = [];
 
-  isLocked(): boolean {
-    this.prune();
+  isBlocked(ip: string): boolean {
+    const now = Date.now();
+    this.pruneGlobal(now);
 
-    return this.failures.length >= MAX_FAILED_LOGINS;
+    if (this.globalFailures.length >= MAX_GLOBAL_FAILED_LOGINS) return true;
+
+    const ipFailures = this.prunedIpFailures(ip, now);
+
+    return ipFailures.length >= MAX_FAILED_LOGINS_PER_IP;
   }
 
-  record(): void {
-    this.prune();
-    this.failures.push(Date.now());
+  record(ip: string): void {
+    const now = Date.now();
+    this.pruneGlobal(now);
+    this.globalFailures.push(now);
+
+    const existing = this.prunedIpFailures(ip, now);
+    existing.push(now);
+
+    if (!this.failuresByIp.has(ip) && this.failuresByIp.size >= MAX_TRACKED_LOGIN_IPS) {
+      const oldestIp = this.failuresByIp.keys().next().value;
+
+      if (oldestIp !== undefined) this.failuresByIp.delete(oldestIp);
+    }
+
+    this.failuresByIp.set(ip, existing);
   }
 
-  private prune(): void {
-    const cutoff = Date.now() - LOGIN_WINDOW_MS;
-    this.failures = this.failures.filter((time) => time > cutoff);
+  clearIp(ip: string): void {
+    this.failuresByIp.delete(ip);
   }
-}
 
-function tokenMatches(provided: string, expected: string): boolean {
-  return timingSafeEqual(createHash("sha256").update(provided).digest(), createHash("sha256").update(expected).digest());
+  private pruneGlobal(now: number): void {
+    const cutoff = now - LOGIN_WINDOW_MS;
+    this.globalFailures = this.globalFailures.filter((time) => time > cutoff);
+  }
+
+  private prunedIpFailures(ip: string, now: number): number[] {
+    const cutoff = now - LOGIN_WINDOW_MS;
+    const kept = (this.failuresByIp.get(ip) ?? []).filter((time) => time > cutoff);
+
+    if (kept.length === 0) this.failuresByIp.delete(ip);
+    else this.failuresByIp.set(ip, kept);
+
+    return kept;
+  }
 }
 
 function digest(value: string): string {
@@ -258,30 +319,16 @@ function sessionCookie(req: Request): string | undefined {
   return undefined;
 }
 
-/**
- * Browsers send Sec-Fetch-Site on form posts; older ones send only Origin.
- * Accept a post only when one of them identifies our own origin.
- */
 function isSameOriginRequest(req: Request, config: ServerConfig): boolean {
   const fetchSite = req.get("sec-fetch-site");
 
-  if (fetchSite) return fetchSite === "same-origin";
+  if (fetchSite && fetchSite !== "same-origin") return false;
 
-  const origin = req.get("origin");
-
-  if (!origin) return false;
-
-  if (origin === new URL(config.publicBaseUrl).origin) return true;
-
-  try {
-    return new URL(origin).host === req.get("host");
-  } catch {
-    return false;
+  if (req.get("origin") === undefined && req.get("referer") === undefined) {
+    return fetchSite === "same-origin";
   }
-}
 
-function isHttpsRequest(req: Request): boolean {
-  return req.secure || req.get("x-forwarded-proto")?.split(",")[0]?.trim() === "https";
+  return isSameOriginPost(req, config.publicBaseUrl);
 }
 
 function safeNextPath(value: WireInput): string {
@@ -289,7 +336,12 @@ function safeNextPath(value: WireInput): string {
 
   if (!isJsonString(value)) return fallback;
 
-  if (!value.startsWith(`${WORKSPACE_WEB_PATH}/`) || value.startsWith("//") || value.includes("\\")) {
+  if (
+    /[\0\r\n]/.test(value)
+    || !value.startsWith(`${WORKSPACE_WEB_PATH}/`)
+    || value.startsWith("//")
+    || value.includes("\\")
+  ) {
     return fallback;
   }
 
@@ -363,13 +415,4 @@ function sendLoginPage(res: Response, status: number, next: string, error?: stri
     </main>
   </body>
 </html>`);
-}
-
-function htmlEscape(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("'", "&#39;");
 }

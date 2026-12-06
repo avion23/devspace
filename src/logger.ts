@@ -1,4 +1,5 @@
-import { isJsonString } from "./json-value.js";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { isJsonNumber, isJsonString, optionalFields } from "./json-value.js";
 import type { JsonObject, WireInput } from "./json-value.js";
 import type { Request } from "express";
 
@@ -18,15 +19,40 @@ export interface LoggingConfig {
   trustProxy: TrustProxyMode;
 }
 
+export interface LogContext {
+  requestId?: string;
+  clientId?: string;
+}
+
 type LogFields = JsonObject;
 
-const LEVEL_WEIGHT: Record<LogLevel, number> = {
+const LEVEL_WEIGHT = {
   silent: 0,
   error: 1,
   warn: 2,
   info: 3,
   debug: 4,
-};
+} satisfies Record<LogLevel, number>;
+
+const logContextStorage = new AsyncLocalStorage<LogContext>();
+
+export function runWithLogContext<T>(context: LogContext, fn: () => T): T {
+  return logContextStorage.run({ ...context }, fn);
+}
+
+export function getLogContext(): LogContext | undefined {
+  return logContextStorage.getStore();
+}
+
+export function updateLogContext(patch: LogContext): void {
+  const store = logContextStorage.getStore();
+
+  if (!store) return;
+
+  if (patch.requestId !== undefined) store.requestId = patch.requestId;
+
+  if (patch.clientId !== undefined) store.clientId = patch.clientId;
+}
 
 export function shouldLog(config: LoggingConfig, level: Exclude<LogLevel, "silent">): boolean {
   return LEVEL_WEIGHT[config.level] >= LEVEL_WEIGHT[level];
@@ -40,10 +66,14 @@ export function logEvent(
 ): void {
   if (!shouldLog(config, level)) return;
 
-  const entry = {
+  const context = logContextStorage.getStore();
+
+  const entry: LogFields = {
     ts: new Date().toISOString(),
     level,
     event,
+    ...optionalFields(context?.requestId ? { requestId: context.requestId } : undefined),
+    ...optionalFields(context?.clientId ? { clientId: context.clientId } : undefined),
     ...fields,
   };
 
@@ -90,19 +120,36 @@ function firstHeaderValue(value: string | undefined): string | undefined {
 
 function formatPretty(entry: LogFields): string {
   const ts = String(entry.ts);
-  const level = String(entry.level).toUpperCase();
+  const level = String(entry.level).toUpperCase().padEnd(5);
   const event = String(entry.event);
+  const parts: string[] = [`${ts} [${level}] ${event}`];
 
-  const rest = Object.entries(entry)
-    .filter(([key, value]) => !["ts", "level", "event"].includes(key) && value !== undefined)
-    .map(([key, value]) => `${key}=${formatPrettyValue(value)}`)
-    .join(" ");
+  if (isJsonString(entry.requestId)) {
+    parts.push(`req=${entry.requestId.slice(0, 8)}`);
+  }
 
-  return rest ? `${ts} ${level} ${event} ${rest}` : `${ts} ${level} ${event}`;
+  if (isJsonString(entry.clientId)) {
+    parts.push(`client=${formatPrettyValue(entry.clientId)}`);
+  }
+
+  if (isJsonNumber(entry.durationMs)) {
+    parts.push(`${entry.durationMs}ms`);
+  }
+
+  const omittedKeys = new Set(["ts", "level", "event", "requestId", "clientId", "durationMs"]);
+
+  for (const [key, value] of Object.entries(entry)) {
+    if (omittedKeys.has(key) || value === undefined) continue;
+    parts.push(`${key}=${formatPrettyValue(value)}`);
+  }
+
+  return parts.join(" ");
 }
 
 function formatPrettyValue(value: WireInput): string {
-  if (isJsonString(value)) return JSON.stringify(value);
+  if (isJsonString(value)) {
+    return /^[A-Za-z0-9._:/@-]+$/.test(value) ? value : JSON.stringify(value);
+  }
 
   return JSON.stringify(value);
 }
