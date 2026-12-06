@@ -40,6 +40,7 @@ import {
 } from "./logger.js";
 import { readFileTool } from "./pi-tools.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
+import { hashClientSecret } from "./security.js";
 import {
   compileMcpRegistrationSurface,
   createModernMcpServerAdapter,
@@ -1408,30 +1409,23 @@ export function createServer(
     next();
   });
 
-  app.use(["/token", "/revoke"], express.urlencoded({ extended: false }));
-  app.use(["/token", "/revoke"], (req, res, next) => {
-    const credentials = oauthClientCredentialBodySchema.safeParse(req.body);
+  app.use(["/token", "/revoke"], express.urlencoded({ extended: false, limit: "16kb", inflate: false }));
+  app.use(["/token", "/revoke"], (req, _res, next) => {
+    if (req.method === "POST" && isObjectValue(req.body)) {
+      const credentials = oauthClientCredentialBodySchema.safeParse(req.body);
 
-    if (!credentials.success) return next();
-
-    const clientId = credentials.data.client_id;
-    const submittedSecret = credentials.data.client_secret;
-
-    if (!clientId || !submittedSecret) return next();
-
-    const normalizedSecret = oauthProvider.normalizeClientSecret(clientId, submittedSecret);
-
-    if (normalizedSecret === null) {
-      res.status(400).json({ error: "invalid_client" });
-
-      return;
+      if (credentials.success && credentials.data.client_secret) {
+        // Statelessly hash client_secret before SDK cors(), rateLimit(), and authenticateClient()
+        // so stored sha256:-prefixed secrets verify with zero pre-auth DB lookup or timing oracle.
+        // SAFETY: Express urlencoded parsed a mutable plain body object above.
+        (req.body as { client_secret?: string }).client_secret = hashClientSecret(credentials.data.client_secret);
+      }
     }
 
-    if (!normalizedSecret) return next();
-
-    req.body.client_secret = normalizedSecret;
     next();
   });
+
+  app.use("/register", express.json({ limit: "16kb", inflate: false }));
   app.use("/register", (req, res, next) => {
     if (req.method !== "POST") return next();
 
@@ -1444,8 +1438,9 @@ export function createServer(
       return next();
     }
 
+    res.setHeader("Access-Control-Allow-Origin", "*");
     logEvent(config.logging, "warn", "oauth_client_registration_limit", {
-      clientCount: oauthProvider.registeredClientCount(),
+      clientCount: oauthProvider.authorizedClientCount(),
       limit: config.oauth.maxRegisteredClients ?? 100,
       ip: requestIp(req, config.logging.trustProxy),
     });
@@ -1463,6 +1458,9 @@ export function createServer(
       resourceServerUrl,
       scopesSupported: config.oauth.scopes,
       resourceName: "DevSpace",
+      clientRegistrationOptions: {
+        clientSecretExpirySeconds: 0,
+      },
     }),
   );
 

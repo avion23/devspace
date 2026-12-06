@@ -69,7 +69,7 @@ const oauthConfigSchema = z.object({
   refreshTokenTtlSeconds: z.number().int().positive().default(30 * 24 * 60 * 60),
   refreshTokenAbsoluteTtlSeconds: z.number().int().positive().nullable().default(null)
     .describe("Optional absolute lifetime for a refresh-token grant, measured from its first token issuance."),
-  refreshTokenGraceSeconds: z.number().int().min(0).max(600).default(0)
+  refreshTokenGraceSeconds: z.number().int().min(0).max(600).default(30)
     .describe("Allow refresh-token retries for up to this many seconds after rotation. Zero consumes tokens immediately."),
   maxRegisteredClients: z.number().int().positive().default(100)
     .describe("Maximum number of OAuth clients that may be registered."),

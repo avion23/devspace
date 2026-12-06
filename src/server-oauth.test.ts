@@ -269,9 +269,42 @@ test("failed consent passwords are throttled per IP and client registration has 
   const root = await mkdtemp(join(tmpdir(), "devspace-oauth-throttle-"));
   const config = oauthConfig(root, { maxRegisteredClients: 1 });
   const server = await startOAuthServer(t, root, config);
-  const registration = await registerClient(server.url, { redirect_uris: [callbackUrl] });
+  const junkRegistration = await registerClient(server.url, { redirect_uris: [callbackUrl] });
+  assert.equal(junkRegistration.status, 201);
+
+  // Unverified tokenless clients are evicted LRU so registration floods cannot cause DoS.
+  const registration = await registerClient(server.url, {
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "none",
+  });
+
   assert.equal(registration.status, 201);
   const client = await parseResponse(registration, clientIdResponseSchema);
+
+  // Once a registered client holds an active grant, quota blocks further registrations.
+  const verifier = "quota-verifier-012345678901234567890123456789";
+
+  const authParams = {
+    ...authorizationParams(client.client_id, callbackUrl, "quota-state"),
+    code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+  };
+
+  const consentPage = await getConsent(server.url, authParams);
+  const approval = await postConsent(server.url, authParams, consentPage.nonce, ownerToken);
+  assert.equal(approval.status, 302);
+  const code = new URL(approval.headers.get("location")!).searchParams.get("code")!;
+
+  const issued = await postForm(server.url, "/token", {
+    grant_type: "authorization_code",
+    client_id: client.client_id,
+    code,
+    code_verifier: verifier,
+    redirect_uri: callbackUrl,
+    resource: resourceUrl,
+  });
+
+  assert.equal(issued.status, 200);
+
   const overQuota = await registerClient(server.url, { redirect_uris: [callbackUrl] });
   assert.equal(overQuota.status, 429);
   assert.equal((await parseResponse(overQuota, oauthErrorResponseSchema)).error, "too_many_requests");

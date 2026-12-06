@@ -145,8 +145,20 @@ function testClientQuota(stateDir: string): void {
   const store = new SqliteOAuthStore(stateDir, 0, 1);
 
   try {
-    store.registerClient({ redirect_uris: [redirectUri] }, oauthConfig.allowedRedirectHosts);
+    const first = store.registerClient({ redirect_uris: [redirectUri] }, oauthConfig.allowedRedirectHosts);
     assert.equal(store.getRegisteredClientCount(), 1);
+
+    // Tokenless unverified registrations are evicted LRU so anonymous floods cannot lock out DCR.
+    const second = store.registerClient({ redirect_uris: [redirectUri] }, oauthConfig.allowedRedirectHosts);
+    assert.equal(store.getRegisteredClientCount(), 1);
+    assert.equal(store.getClient(first.client_id), undefined);
+
+    store.saveAccessToken(hashToken("active-client-token"), {
+      clientId: second.client_id,
+      scopes: ["devspace"],
+      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    });
+
     assert.throws(
       () => store.registerClient({ redirect_uris: [redirectUri] }, oauthConfig.allowedRedirectHosts),
       ClientRegistrationLimitError,
@@ -214,11 +226,21 @@ async function testLegacyClientSecretMigration(stateDir: string): Promise<void> 
 
   try {
     assert.equal((await provider.verifyAccessToken(accessToken)).clientId, client.client_id);
-    assert.equal(provider.normalizeClientSecret(client.client_id, secret), hashClientSecret(secret));
+    assert.equal((await provider.clientsStore.getClient(client.client_id))?.client_secret, hashClientSecret(secret));
+    assert.ok(hashClientSecret(secret).startsWith("sha256:"));
     const refreshed = await provider.exchangeRefreshToken(client, refreshToken);
     assert.ok(refreshed.refresh_token);
   } finally {
     provider.close();
+  }
+
+  // Reopening the database is idempotent and does not double-hash migrated secrets.
+  const reopened = new SingleUserOAuthProvider(oauthConfig, mcpUrl, stateDir);
+
+  try {
+    assert.equal((await reopened.clientsStore.getClient(client.client_id))?.client_secret, hashClientSecret(secret));
+  } finally {
+    reopened.close();
   }
 }
 
@@ -409,6 +431,27 @@ async function testProviderRestartRotationAndRevocation(stateDir: string): Promi
 
   assert.ok(client);
 
+  const mismatchCode = "code-test-mismatch";
+  firstProvider["codes"].set(mismatchCode, {
+    clientId: client.client_id,
+    params: {
+      redirectUri,
+      codeChallenge: "challenge",
+      scopes: ["devspace"],
+      resource: tunnelUrl,
+    },
+    expiresAtMs: Date.now() + 60_000,
+  });
+  await assert.rejects(
+    firstProvider.exchangeAuthorizationCode(client, mismatchCode, undefined, redirectUri, mcpUrl),
+    InvalidGrantError,
+  );
+  // RFC 6749 §4.1.2: a failed authorization-code exchange still consumes the code.
+  await assert.rejects(
+    firstProvider.exchangeAuthorizationCode(client, mismatchCode, undefined, redirectUri, tunnelUrl),
+    InvalidGrantError,
+  );
+
   const code = "code-test-123";
   firstProvider["codes"].set(code, {
     clientId: client.client_id,
@@ -420,10 +463,6 @@ async function testProviderRestartRotationAndRevocation(stateDir: string): Promi
     },
     expiresAtMs: Date.now() + 60_000,
   });
-  await assert.rejects(
-    firstProvider.exchangeAuthorizationCode(client, code, undefined, redirectUri, mcpUrl),
-    InvalidGrantError,
-  );
 
   const issued = await firstProvider.exchangeAuthorizationCode(
     client,

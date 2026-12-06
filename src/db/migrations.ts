@@ -1,5 +1,5 @@
-import { createHash } from "node:crypto";
 import { transaction, type SqliteDatabase } from "./sqlite.js";
+import { hashClientSecret, isHashedClientSecret } from "../security.js";
 
 interface Migration {
   version: number;
@@ -135,7 +135,9 @@ const migrations: Migration[] = [
 ];
 
 const FORK_MIGRATIONS = migrations.filter((migration) =>
-  migration.name === "local-agent-sandbox-metadata" || migration.name === "local-agent-sandbox-exposure");
+  migration.name === "local-agent-sandbox-metadata"
+  || migration.name === "local-agent-sandbox-exposure"
+  || migration.name === "oauth-hardening");
 
 /**
  * Fork migrations follow upstream's, so a rebase onto a release with new
@@ -312,9 +314,9 @@ function migrateOAuthHardening(sqlite: SqliteDatabase): void {
     // SAFETY: Existing client JSON is written by the SDK's metadata schema.
     const value = JSON.parse(client.client_json) as { client_secret?: string };
 
-    if (!value.client_secret) continue;
+    if (!value.client_secret || isHashedClientSecret(value.client_secret)) continue;
 
-    value.client_secret = createHash("sha256").update(value.client_secret).digest("base64url");
+    value.client_secret = hashClientSecret(value.client_secret);
     updateClient.run(JSON.stringify(value), client.client_id);
   }
 }

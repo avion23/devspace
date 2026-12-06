@@ -33,7 +33,7 @@ test("an empty config dir loads secure-by-default server config", (t) => {
   assert.equal(defaults.subagents.enabled, false);
   assert.deepEqual(defaults.oauth.allowedResourceUrls, []);
   assert.deepEqual(defaults.oauth.allowedRedirectHosts, ["chatgpt.com", "claude.ai", "claude.com", "localhost", "127.0.0.1"]);
-  assert.equal(defaults.oauth.refreshTokenGraceSeconds, 0);
+  assert.equal(defaults.oauth.refreshTokenGraceSeconds, 30);
   assert.equal(defaults.oauth.refreshTokenAbsoluteTtlSeconds, null);
   assert.equal(defaults.oauth.maxRegisteredClients, 100);
   assert.equal(defaults.logging.shellCommands, false);

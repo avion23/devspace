@@ -1,8 +1,17 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import { InvalidRequestError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthClientInformationFull } from "@modelcontextprotocol/sdk/shared/auth.js";
 import { openDatabase, transaction, type DatabaseHandle } from "./db/client.js";
+import { hashClientSecret } from "./security.js";
+
+export { hashClientSecret };
+
+const MAX_CLIENT_REDIRECT_URIS = 10;
+const MAX_CLIENT_JSON_BYTES = 8 * 1024;
+const ALLOWED_TOKEN_AUTH_METHODS = new Set(["none", "client_secret_post", "client_secret_basic"]);
+const ALLOWED_GRANT_TYPES = new Set(["authorization_code", "refresh_token"]);
+const ALLOWED_RESPONSE_TYPES = new Set(["code"]);
 
 export interface PersistedAccessTokenRecord {
   clientId: string;
@@ -52,7 +61,7 @@ export class SqliteOAuthStore {
 
   constructor(
     stateDir: string,
-    private readonly refreshTokenGraceSeconds = 0,
+    _refreshTokenGraceSeconds = 0,
     private readonly maxRegisteredClients = 100,
   ) {
     this.database = openDatabase(stateDir);
@@ -74,23 +83,37 @@ export class SqliteOAuthStore {
     return (this.database.sqlite.prepare("select count(*) as count from oauth_clients").get() as { count: number }).count;
   }
 
+  getAuthorizedClientCount(): number {
+    // SAFETY: SQLite returns the selected count as a number.
+    const row = this.database.sqlite
+      .prepare(
+        `select count(*) as count from oauth_clients c
+         where exists (select 1 from oauth_access_tokens a where a.client_id = c.client_id)
+            or exists (select 1 from oauth_refresh_tokens r where r.client_id = c.client_id)`,
+      )
+      .get() as { count: number };
+
+    return row.count;
+  }
+
   registerClient(
     client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">,
     allowedRedirectHosts: string[],
   ): OAuthClientInformationFull {
-    if (!client.redirect_uris.every((uri) => redirectUriAllowed(String(uri), allowedRedirectHosts))) {
-      throw new InvalidRequestError("Client redirect_uri is not allowed for this DevSpace server");
-    }
+    validateClientRegistrationMetadata(client, allowedRedirectHosts);
 
     const now = Math.floor(Date.now() / 1000);
+    const grantTypes = client.grant_types ?? ["authorization_code", "refresh_token"];
+    const responseTypes = client.response_types ?? ["code"];
+    const authMethod = client.token_endpoint_auth_method ?? (client.client_secret ? "client_secret_post" : "none");
 
     const registered: OAuthClientInformationFull = {
       ...client,
       client_id: `devspace-${randomUUID()}`,
       client_id_issued_at: now,
-      token_endpoint_auth_method: client.token_endpoint_auth_method ?? "none",
-      grant_types: client.grant_types ?? ["authorization_code", "refresh_token"],
-      response_types: client.response_types ?? ["code"],
+      token_endpoint_auth_method: authMethod,
+      grant_types: grantTypes,
+      response_types: responseTypes,
     };
 
     const persisted = {
@@ -98,14 +121,27 @@ export class SqliteOAuthStore {
       client_secret: registered.client_secret ? hashClientSecret(registered.client_secret) : undefined,
     };
 
+    const persistedJson = JSON.stringify(persisted);
+
+    if (Buffer.byteLength(persistedJson, "utf8") > MAX_CLIENT_JSON_BYTES) {
+      throw new InvalidRequestError("OAuth client metadata exceeds maximum allowed size");
+    }
+
     transaction(this.database.sqlite, () => {
+      const currentCount = this.getRegisteredClientCount();
+
+      if (currentCount >= this.maxRegisteredClients) {
+        const overflow = currentCount - this.maxRegisteredClients + 1;
+        this.evictOldestTokenlessClients(overflow);
+      }
+
       if (this.getRegisteredClientCount() >= this.maxRegisteredClients) {
         throw new ClientRegistrationLimitError();
       }
 
       this.database.sqlite
         .prepare("insert into oauth_clients (client_id, client_json, issued_at) values (?, ?, ?)")
-        .run(registered.client_id, JSON.stringify(persisted), now);
+        .run(registered.client_id, persistedJson, now);
     }, "immediate");
 
     return registered;
@@ -184,6 +220,8 @@ export class SqliteOAuthStore {
   }
 
   saveRefreshToken(tokenHash: string, record: PersistedRefreshTokenRecord): void {
+    const now = Math.floor(Date.now() / 1000);
+
     this.database.sqlite
       .prepare(
         `insert into oauth_refresh_tokens (token_hash, client_id, scopes_json, expires_at, resource, issued_at, first_issued_at)
@@ -202,24 +240,17 @@ export class SqliteOAuthStore {
         JSON.stringify(record.scopes),
         record.expiresAt,
         record.resource ?? null,
-        record.issuedAt ?? Math.floor(Date.now() / 1000),
-        record.firstIssuedAt ?? record.issuedAt ?? Math.floor(Date.now() / 1000),
+        record.issuedAt ?? now,
+        record.firstIssuedAt ?? record.issuedAt ?? now,
       );
   }
 
   saveTokenPair(pair: PersistedTokenPair, consumedRefreshTokenHash?: string): boolean {
     return transaction(this.database.sqlite, () => {
       if (consumedRefreshTokenHash) {
-        const now = Math.floor(Date.now() / 1000);
-
-        // Retried rotations must not extend the original grace deadline or TTL.
-        const result = this.refreshTokenGraceSeconds > 0
-          ? this.database.sqlite
-              .prepare("update oauth_refresh_tokens set expires_at = min(expires_at, ?) where token_hash = ? and expires_at >= ?")
-              .run(now + this.refreshTokenGraceSeconds, consumedRefreshTokenHash, now)
-          : this.database.sqlite
-              .prepare("delete from oauth_refresh_tokens where token_hash = ?")
-              .run(consumedRefreshTokenHash);
+        const result = this.database.sqlite
+          .prepare("delete from oauth_refresh_tokens where token_hash = ?")
+          .run(consumedRefreshTokenHash);
 
         if (result.changes !== 1) return false;
       }
@@ -259,6 +290,23 @@ export class SqliteOAuthStore {
     this.database.close();
   }
 
+  private evictOldestTokenlessClients(limit: number): void {
+    if (limit <= 0) return;
+
+    this.database.sqlite
+      .prepare(
+        `delete from oauth_clients
+         where client_id in (
+           select c.client_id from oauth_clients c
+           where not exists (select 1 from oauth_access_tokens a where a.client_id = c.client_id)
+             and not exists (select 1 from oauth_refresh_tokens r where r.client_id = c.client_id)
+           order by c.issued_at asc, c.rowid asc
+           limit ?
+         )`,
+      )
+      .run(limit);
+  }
+
   private deleteExpiredTokens(nowSeconds: number): void {
     this.database.sqlite.prepare("delete from oauth_access_tokens where expires_at < ?").run(nowSeconds);
     this.database.sqlite.prepare("delete from oauth_refresh_tokens where expires_at < ?").run(nowSeconds);
@@ -272,17 +320,76 @@ export class SqliteOAuthClientsStore implements OAuthRegisteredClientsStore {
   ) {}
 
   getClient(clientId: string): OAuthClientInformationFull | undefined {
-    return this.store.getClient(clientId);
+    const client = this.store.getClient(clientId);
+
+    if (!client) return undefined;
+
+    return {
+      ...client,
+      redirect_uris: client.redirect_uris.filter((uri) =>
+        redirectUriAllowed(String(uri), this.allowedRedirectHosts),
+      ),
+    };
   }
 
   getRegisteredClientCount(): number {
     return this.store.getRegisteredClientCount();
   }
 
+  getAuthorizedClientCount(): number {
+    return this.store.getAuthorizedClientCount();
+  }
+
   registerClient(
     client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">,
   ): OAuthClientInformationFull {
     return this.store.registerClient(client, this.allowedRedirectHosts);
+  }
+}
+
+function validateClientRegistrationMetadata(
+  client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">,
+  allowedRedirectHosts: string[],
+): void {
+  if (
+    !Array.isArray(client.redirect_uris)
+    || client.redirect_uris.length === 0
+    || client.redirect_uris.length > MAX_CLIENT_REDIRECT_URIS
+  ) {
+    throw new InvalidRequestError(
+      `Client must specify between 1 and ${MAX_CLIENT_REDIRECT_URIS} redirect_uris`,
+    );
+  }
+
+  if (!client.redirect_uris.every((uri) => redirectUriAllowed(String(uri), allowedRedirectHosts))) {
+    throw new InvalidRequestError("Client redirect_uri is not allowed for this DevSpace server");
+  }
+
+  const authMethod = client.token_endpoint_auth_method;
+
+  if (authMethod !== undefined && !ALLOWED_TOKEN_AUTH_METHODS.has(authMethod)) {
+    throw new InvalidRequestError("Unsupported token_endpoint_auth_method");
+  }
+
+  if (client.grant_types !== undefined) {
+    if (
+      !Array.isArray(client.grant_types)
+      || client.grant_types.length === 0
+      || !client.grant_types.every((grant) => ALLOWED_GRANT_TYPES.has(grant))
+      || !client.grant_types.includes("authorization_code")
+    ) {
+      throw new InvalidRequestError("Unsupported grant_types");
+    }
+  }
+
+  if (client.response_types !== undefined) {
+    if (
+      !Array.isArray(client.response_types)
+      || client.response_types.length !== 1
+      || !client.response_types.every((responseType) => ALLOWED_RESPONSE_TYPES.has(responseType))
+    ) {
+      throw new InvalidRequestError("Unsupported response_types");
+    }
   }
 }
 
@@ -325,8 +432,4 @@ export class ClientRegistrationLimitError extends Error {
     super("Registered OAuth client limit reached");
     this.name = "ClientRegistrationLimitError";
   }
-}
-
-export function hashClientSecret(secret: string): string {
-  return createHash("sha256").update(secret).digest("base64url");
 }

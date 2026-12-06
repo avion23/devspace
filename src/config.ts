@@ -71,6 +71,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const stored = files.config;
   const host = stored.server.host;
   const port = stored.server.port;
+
   const ownerToken = parseRequiredSecret(
     env.DEVSPACE_OAUTH_OWNER_TOKEN ?? files.auth.ownerToken,
   );
@@ -96,6 +97,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     port,
     oauth: {
       ownerToken,
+      publicBaseUrl,
       accessTokenTtlSeconds: stored.oauth.accessTokenTtlSeconds,
       refreshTokenTtlSeconds: stored.oauth.refreshTokenTtlSeconds,
       refreshTokenAbsoluteTtlSeconds: stored.oauth.refreshTokenAbsoluteTtlSeconds,

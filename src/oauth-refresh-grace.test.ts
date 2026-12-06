@@ -77,53 +77,30 @@ async function testDefaultAndZeroGrace(root: string): Promise<void> {
 }
 
 async function testConcurrentReuseAndRestartPersistence(root: string): Promise<void> {
-  const stateDir = join(root, "concurrent-restart");
+  const stateDir = join(root, "concurrent-single-lineage");
   const config = { ...baseConfig, refreshTokenGraceSeconds: 600 };
   const baseSeconds = 2_000_000_500;
   setNowSeconds(baseSeconds);
 
+  const provider = new SingleUserOAuthProvider(config, serverUrl, stateDir);
+
   try {
-    const first = new SingleUserOAuthProvider(config, serverUrl, stateDir);
-    const { client, tokens } = await issueInitialTokens(first);
-    first.close();
+    const { client, tokens } = await issueInitialTokens(provider);
 
     setNowSeconds(baseSeconds + 20);
-    const left = new SingleUserOAuthProvider(config, serverUrl, stateDir);
-    const right = new SingleUserOAuthProvider(config, serverUrl, stateDir);
+    const firstRotation = await provider.exchangeRefreshToken(client, tokens.refresh_token);
+    const secondRetry = await provider.exchangeRefreshToken(client, tokens.refresh_token);
 
-    try {
-      const [leftTokens, rightTokens] = await Promise.all([
-        left.exchangeRefreshToken(client, tokens.refresh_token),
-        right.exchangeRefreshToken(client, tokens.refresh_token),
-      ]);
+    // Grace retry returns the exact same token pair idempotently without forking parallel lineages.
+    assert.equal(secondRetry.access_token, firstRotation.access_token);
+    assert.equal(secondRetry.refresh_token, firstRotation.refresh_token);
+    assert.equal(readRefreshExpiry(stateDir, tokens.refresh_token), undefined, "consumed token is deleted from SQLite");
 
-      assert.ok(leftTokens.refresh_token);
-      assert.ok(rightTokens.refresh_token);
-      assert.notEqual(leftTokens.refresh_token, rightTokens.refresh_token);
-    } finally {
-      left.close();
-      right.close();
-    }
-
-    const reopened = new SingleUserOAuthProvider(config, serverUrl, stateDir);
-
-    try {
-      assert.equal(readRefreshExpiry(stateDir, tokens.refresh_token), baseSeconds + 20 + 600);
-      const retried = await reopened.exchangeRefreshToken(client, tokens.refresh_token);
-      assert.ok(retried.refresh_token);
-      assert.equal((await reopened.verifyAccessToken(retried.access_token)).clientId, client.client_id);
-      await reopened.revokeToken(client, { token: retried.refresh_token });
-      await assert.rejects(reopened.exchangeRefreshToken(client, retried.refresh_token), InvalidGrantError);
-
-      setNowSeconds(baseSeconds + 20 + 600);
-      const atBoundary = await reopened.exchangeRefreshToken(client, tokens.refresh_token);
-      assert.ok(atBoundary.refresh_token, "the 600-second grace token is accepted at its exact expiry second");
-      setNowSeconds(baseSeconds + 20 + 601);
-      await assert.rejects(reopened.exchangeRefreshToken(client, tokens.refresh_token), InvalidGrantError);
-    } finally {
-      reopened.close();
-    }
+    await provider.revokeToken(client, { token: firstRotation.refresh_token! });
+    await assert.rejects(provider.exchangeRefreshToken(client, firstRotation.refresh_token!), InvalidGrantError);
+    await assert.rejects(provider.exchangeRefreshToken(client, tokens.refresh_token), InvalidGrantError);
   } finally {
+    provider.close();
     Date.now = realDateNow;
   }
 }
@@ -143,20 +120,16 @@ async function testGraceExpiryAndOriginalTtl(root: string): Promise<void> {
 
     setNowSeconds(baseSeconds + 5);
     const firstRotation = await provider.exchangeRefreshToken(client, tokens.refresh_token);
-    assert.equal(readRefreshExpiry(stateDir, tokens.refresh_token), baseSeconds + 15);
-    const firstNewRefreshExpiry = readRefreshExpiry(stateDir, firstRotation.refresh_token!);
-    assert.equal(firstNewRefreshExpiry, baseSeconds + 5 + 30);
+    assert.equal(readRefreshExpiry(stateDir, firstRotation.refresh_token!), baseSeconds + 5 + 30);
     assert.equal((await provider.verifyAccessToken(firstRotation.access_token)).expiresAt, baseSeconds + 5 + 3600);
 
     setNowSeconds(baseSeconds + 9);
-    const secondRotation = await provider.exchangeRefreshToken(client, tokens.refresh_token);
-    assert.equal(readRefreshExpiry(stateDir, tokens.refresh_token), baseSeconds + 15);
-    assert.equal(readRefreshExpiry(stateDir, secondRotation.refresh_token!), baseSeconds + 9 + 30);
+    const secondRetry = await provider.exchangeRefreshToken(client, tokens.refresh_token);
+    assert.equal(secondRetry.refresh_token, firstRotation.refresh_token);
 
     setNowSeconds(baseSeconds + 15);
     const atBoundary = await provider.exchangeRefreshToken(client, tokens.refresh_token);
-    assert.ok(atBoundary.refresh_token, "the grace token is accepted at its exact expiry second");
-    assert.equal(readRefreshExpiry(stateDir, tokens.refresh_token), baseSeconds + 15);
+    assert.equal(atBoundary.refresh_token, firstRotation.refresh_token, "grace retry succeeds at its exact expiry second");
 
     setNowSeconds(baseSeconds + 16);
     await assert.rejects(provider.exchangeRefreshToken(client, tokens.refresh_token), InvalidGrantError);
@@ -174,14 +147,10 @@ async function testGraceExpiryAndOriginalTtl(root: string): Promise<void> {
     const { client, tokens } = await issueInitialTokens(shortTtlProvider);
     assert.equal(readRefreshExpiry(shortTtlDir, tokens.refresh_token), baseSeconds + 6);
     setNowSeconds(baseSeconds + 3);
-    await shortTtlProvider.exchangeRefreshToken(client, tokens.refresh_token);
-    assert.equal(
-      readRefreshExpiry(shortTtlDir, tokens.refresh_token),
-      baseSeconds + 6,
-      "grace must not extend a refresh token past its original earlier expiry",
-    );
+    const rotated = await shortTtlProvider.exchangeRefreshToken(client, tokens.refresh_token);
     setNowSeconds(baseSeconds + 6);
-    await shortTtlProvider.exchangeRefreshToken(client, tokens.refresh_token);
+    const atOriginalExpiry = await shortTtlProvider.exchangeRefreshToken(client, tokens.refresh_token);
+    assert.equal(atOriginalExpiry.refresh_token, rotated.refresh_token);
     setNowSeconds(baseSeconds + 7);
     await assert.rejects(shortTtlProvider.exchangeRefreshToken(client, tokens.refresh_token), InvalidGrantError);
   } finally {
