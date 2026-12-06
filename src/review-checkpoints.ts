@@ -128,7 +128,7 @@ export function createReviewCheckpointManager(): ReviewCheckpointManager {
       }
 
       const baselineRef = effectiveSince === "workspace_open" ? state.openRef : state.baselineRef;
-      const baseline = (await git(state.gitRoot, ["rev-parse", "--verify", `${baselineRef}^{commit}`])).stdout.trim();
+      const baseline = (await git(state.gitRoot, ["rev-parse", "--verify", "--end-of-options", `${baselineRef}^{commit}`])).stdout.trim();
       const current = await createWorkingTreeSnapshot(state.gitRoot, baseline);
       const review = await readReviewBetween(state.gitRoot, baseline, current);
 
@@ -299,7 +299,7 @@ function isReadyState(state: WorkspaceReviewState | undefined): boolean {
 
 async function commitForRef(gitRoot: string, ref: string): Promise<string | undefined> {
   try {
-    return (await git(gitRoot, ["rev-parse", "--verify", `${ref}^{commit}`])).stdout.trim();
+    return (await git(gitRoot, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`])).stdout.trim();
   } catch {
     return undefined;
   }
@@ -338,7 +338,7 @@ async function createWorkingTreeSnapshot(gitRoot: string, parent?: string): Prom
 }
 
 async function readReviewCommit(gitRoot: string, reviewRef: string): Promise<ReviewChangesResult> {
-  const parent = (await git(gitRoot, ["rev-parse", "--verify", `${reviewRef}^1`])).stdout.trim();
+  const parent = (await git(gitRoot, ["rev-parse", "--verify", "--end-of-options", `${reviewRef}^1`])).stdout.trim();
   const review = await readReviewBetween(gitRoot, parent, reviewRef);
 
   return {
@@ -381,7 +381,7 @@ async function resolveReviewCommit(gitRoot: string, reviewRef: string): Promise<
     throw new Error(`Invalid review reference: ${reviewRef}`);
   }
 
-  return (await git(gitRoot, ["rev-parse", "--verify", `${reviewRef}^{commit}`])).stdout.trim();
+  return (await git(gitRoot, ["rev-parse", "--verify", "--end-of-options", `${reviewRef}^{commit}`])).stdout.trim();
 }
 
 async function resolveReviewCommitOrUndefined(
