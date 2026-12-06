@@ -29,6 +29,7 @@ for (const [file, from, to] of [
 ' "$old" "$rev" "$version"
 
 npm ci --ignore-scripts --no-audit --no-fund
+npm run build
 npm test
 
 work=$(mktemp -d)
