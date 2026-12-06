@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { transaction, type SqliteDatabase } from "./sqlite.js";
 
 interface Migration {
@@ -125,6 +126,11 @@ const migrations: Migration[] = [
       addColumnIfMissing(sqlite, "local_agent_sessions", "previously_unsandboxed", "text");
       addColumnIfMissing(sqlite, "local_agent_sessions", "last_unsandboxed_at", "text");
     },
+  },
+  {
+    version: 18,
+    name: "oauth-hardening",
+    up: migrateOAuthHardening,
   },
 ];
 
@@ -281,6 +287,36 @@ function migrateOAuthState(sqlite: SqliteDatabase): void {
     create index if not exists oauth_refresh_tokens_expires_at_idx
       on oauth_refresh_tokens(expires_at);
   `);
+}
+
+function migrateOAuthHardening(sqlite: SqliteDatabase): void {
+  const refreshTokensTable = sqlite
+    .prepare("select 1 from sqlite_master where type = 'table' and name = 'oauth_refresh_tokens'")
+    .get();
+
+  if (!refreshTokensTable) return;
+
+  addColumnIfMissing(sqlite, "oauth_refresh_tokens", "issued_at", "integer");
+  addColumnIfMissing(sqlite, "oauth_refresh_tokens", "first_issued_at", "integer");
+  sqlite.exec("create table if not exists oauth_settings (key text primary key, value text not null)");
+
+  // SAFETY: These are the two non-null columns selected from oauth_clients.
+  const clients = sqlite.prepare("select client_id, client_json from oauth_clients").all() as Array<{
+    client_id: string;
+    client_json: string;
+  }>;
+
+  const updateClient = sqlite.prepare("update oauth_clients set client_json = ? where client_id = ?");
+
+  for (const client of clients) {
+    // SAFETY: Existing client JSON is written by the SDK's metadata schema.
+    const value = JSON.parse(client.client_json) as { client_secret?: string };
+
+    if (!value.client_secret) continue;
+
+    value.client_secret = createHash("sha256").update(value.client_secret).digest("base64url");
+    updateClient.run(JSON.stringify(value), client.client_id);
+  }
 }
 
 function migrateLocalAgentSessions(sqlite: SqliteDatabase): void {
@@ -508,7 +544,7 @@ function migrateWorkspaceActivity(sqlite: SqliteDatabase): void {
 
 function addColumnIfMissing(
   sqlite: SqliteDatabase,
-  table: "workspace_sessions" | "local_agent_sessions" | "local_agent_turns",
+  table: "workspace_sessions" | "local_agent_sessions" | "local_agent_turns" | "oauth_refresh_tokens",
   column: string,
   definition: string,
 ): void {

@@ -5,11 +5,26 @@ import { once } from "node:events";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { loadConfig } from "./config.js";
+import type { DevspaceConfig } from "./config-schema.js";
+import { openDatabase } from "./db/client.js";
+import { hashClientSecret } from "./oauth-store.js";
 import { SqliteOAuthStore } from "./oauth-store.js";
 import { createServer } from "./server.js";
 import { writeTestDevspaceConfig } from "./test-support/config.js";
+import { OAuthClientInformationFullSchema } from "@modelcontextprotocol/sdk/shared/auth.js";
+import type { OAuthClientMetadata } from "@modelcontextprotocol/sdk/shared/auth.js";
+import * as z from "zod/v4";
+
+const ownerToken = "test-owner-token-that-is-long-enough";
+const resourceUrl = "https://agent.example.com/mcp";
+const callbackUrl = "http://127.0.0.1/callback";
+const clientIdResponseSchema = z.object({ client_id: z.string() });
+const confidentialClientResponseSchema = z.object({ client_id: z.string(), client_secret: z.string() });
+const accessTokenResponseSchema = z.object({ access_token: z.string() });
+const tokenPairResponseSchema = z.object({ access_token: z.string(), refresh_token: z.string() });
+const oauthErrorResponseSchema = z.object({ error: z.string() });
 
 test("HTTP MCP enforces canonical and exact alias bearer resources", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "devspace-http-oauth-"));
@@ -79,3 +94,537 @@ test("HTTP MCP enforces canonical and exact alias bearer resources", async (t) =
     if (accepted) assert.match(body, /"serverInfo"/);
   }
 });
+
+test("redirect URIs are restricted at registration and authorization", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-redirects-"));
+  const config = oauthConfig(root, { allowedRedirectHosts: ["chatgpt.com", "claude.ai"] });
+  const server = await startOAuthServer(t, root, config);
+
+  for (const uri of [
+    "https://chatgpt.com:8443/cb?x=1",
+    "https://claude.ai/callback",
+    "http://localhost:43210/cb",
+    "http://127.0.0.1:9/cb",
+    "http://[::1]:7777/cb",
+  ]) {
+    const response = await registerClient(server.url, { redirect_uris: [uri] });
+    assert.equal(response.status, 201, `${uri}: ${await response.text()}`);
+  }
+
+  for (const uri of [
+    "http://claude.ai/cb",
+    "http://chatgpt.com/cb",
+    "https://localhost/cb",
+    "https://127.0.0.1/cb",
+    "https://[::1]/cb",
+    "https://user@chatgpt.com/cb",
+    "https://chatgpt.com/cb#fragment",
+    "https://evil.example/cb",
+  ]) {
+    const response = await registerClient(server.url, { redirect_uris: [uri] });
+    assert.equal(response.status, 400, `${uri}: ${await response.text()}`);
+  }
+
+  const legacy = openDatabase(config.stateDir);
+  legacy.sqlite.prepare("insert into oauth_clients (client_id, client_json, issued_at) values (?, ?, ?)")
+    .run("legacy-insecure-client", JSON.stringify({
+      client_id: "legacy-insecure-client",
+      redirect_uris: ["http://claude.ai/cb"],
+      token_endpoint_auth_method: "none",
+    }), Math.floor(Date.now() / 1000));
+  legacy.close();
+
+  const rejected = await fetch(`${server.url}/authorize?${new URLSearchParams({
+    client_id: "legacy-insecure-client",
+    redirect_uri: "http://claude.ai/cb",
+    response_type: "code",
+    code_challenge: "challenge",
+    code_challenge_method: "S256",
+    scope: "devspace",
+    resource: resourceUrl,
+  })}`);
+
+  assert.equal(rejected.status, 400, "a stored callback is revalidated before the provider can redirect to it");
+});
+
+test("consent shows the exact client and callbacks and binds approval to a single-use nonce", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-consent-"));
+  const config = oauthConfig(root);
+  const server = await startOAuthServer(t, root, config);
+
+  const registered = await registerClient(server.url, {
+    client_name: "Familiar Client",
+    redirect_uris: [callbackUrl, "http://localhost:4321/second"],
+    token_endpoint_auth_method: "none",
+  });
+
+  assert.equal(registered.status, 201);
+  const client = await parseResponse(registered, clientIdResponseSchema);
+  const params = authorizationParams(client.client_id, callbackUrl);
+  const verifier = "consent-flow-verifier-01234567890123456789";
+  params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
+  const consent = await getConsent(server.url, params);
+
+  assert.match(consent.html, /Familiar Client/);
+  assert.match(consent.html, new RegExp(client.client_id));
+  assert.match(consent.html, /http:\/\/127\.0\.0\.1\/callback/);
+  assert.match(consent.html, /http:\/\/localhost:4321\/second/);
+  assert.match(consent.html, /devspace/);
+  assert.match(consent.html, new RegExp(resourceUrl.replaceAll("/", "\\/")));
+
+  const missingNonce = await postConsent(server.url, params, "", ownerToken);
+  assert.equal(missingNonce.status, 400);
+
+  const differentRequest = { ...params, code_challenge: "different-challenge" };
+  const mismatch = await postConsent(server.url, differentRequest, consent.nonce, ownerToken);
+  assert.equal(mismatch.status, 400);
+
+  const crossSiteConsent = await getConsent(server.url, params);
+
+  const crossSite = await postConsent(server.url, params, crossSiteConsent.nonce, ownerToken, {
+    origin: "https://attacker.example",
+    fetchSite: "cross-site",
+  });
+
+  assert.equal(crossSite.status, 403);
+
+  const approval = await postConsent(server.url, params, crossSiteConsent.nonce, ownerToken);
+  assert.equal(approval.status, 302);
+  const locationHeader = approval.headers.get("location");
+  assert.ok(locationHeader);
+  const location = new URL(locationHeader);
+  const code = location.searchParams.get("code");
+  assert.ok(code);
+  assert.equal(location.searchParams.get("state"), "oauth-test-state");
+  assert.equal(location.searchParams.get("iss"), new URL(config.publicBaseUrl).href);
+
+  const replay = await postConsent(server.url, params, crossSiteConsent.nonce, ownerToken);
+  assert.equal(replay.status, 400);
+
+  const exchange = await postForm(server.url, "/token", {
+    grant_type: "authorization_code",
+    client_id: client.client_id,
+    code,
+    code_verifier: verifier,
+    redirect_uri: callbackUrl,
+    resource: resourceUrl,
+  });
+
+  assert.equal(exchange.status, 200, await exchange.clone().text());
+  const tokens = await parseResponse(exchange, accessTokenResponseSchema);
+
+  const otherRegistration = await registerClient(server.url, {
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "none",
+  });
+
+  const otherClient = await parseResponse(otherRegistration, clientIdResponseSchema);
+
+  const revocation = await postForm(server.url, "/revoke", {
+    client_id: otherClient.client_id,
+    token: tokens.access_token,
+  });
+
+  assert.equal(revocation.status, 200, await revocation.clone().text());
+
+  const stillAuthorized = await fetch(`${server.url}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${tokens.access_token}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "oauth-revoke-test", version: "1" } },
+    }),
+  });
+
+  assert.equal(stillAuthorized.status, 200, "a different client cannot revoke the token");
+
+  const nonBrowserConsent = await getConsent(server.url, params);
+
+  const nonBrowserApproval = await postConsent(server.url, params, nonBrowserConsent.nonce, ownerToken, {
+    omitOrigin: true,
+    omitFetchSite: true,
+  });
+
+  assert.equal(nonBrowserApproval.status, 302, "a non-browser POST without Origin still needs a valid nonce");
+
+  const expiredConsent = await getConsent(server.url, params);
+  const realDateNow = Date.now;
+  Date.now = () => realDateNow() + 11 * 60 * 1000;
+
+  try {
+    const expired = await postConsent(server.url, params, expiredConsent.nonce, ownerToken);
+    assert.equal(expired.status, 400);
+  } finally {
+    Date.now = realDateNow;
+  }
+});
+
+test("failed consent passwords are throttled per IP and client registration has a quota", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-throttle-"));
+  const config = oauthConfig(root, { maxRegisteredClients: 1 });
+  const server = await startOAuthServer(t, root, config);
+  const registration = await registerClient(server.url, { redirect_uris: [callbackUrl] });
+  assert.equal(registration.status, 201);
+  const client = await parseResponse(registration, clientIdResponseSchema);
+  const overQuota = await registerClient(server.url, { redirect_uris: [callbackUrl] });
+  assert.equal(overQuota.status, 429);
+  assert.equal((await parseResponse(overQuota, oauthErrorResponseSchema)).error, "too_many_requests");
+
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    const params = authorizationParams(client.client_id, callbackUrl, `bad-${attempt}`);
+    const consent = await getConsent(server.url, params, "198.51.100.10");
+
+    const denied = await postConsent(server.url, params, consent.nonce, "wrong-owner-password", {
+      ip: "198.51.100.10",
+    });
+
+    assert.equal(denied.status, 401, `failed password attempt ${attempt + 1}`);
+  }
+
+  const blockedParams = authorizationParams(client.client_id, callbackUrl, "blocked");
+  const blockedConsent = await getConsent(server.url, blockedParams, "198.51.100.10");
+
+  const blocked = await postConsent(server.url, blockedParams, blockedConsent.nonce, ownerToken, {
+    ip: "198.51.100.10",
+  });
+
+  assert.equal(blocked.status, 429);
+
+  const otherIpParams = authorizationParams(client.client_id, callbackUrl, "other-ip");
+  const otherIpConsent = await getConsent(server.url, otherIpParams, "198.51.100.11");
+
+  const otherIpApproval = await postConsent(server.url, otherIpParams, otherIpConsent.nonce, ownerToken, {
+    ip: "198.51.100.11",
+  });
+
+  assert.equal(otherIpApproval.status, 302);
+});
+
+test("legacy confidential clients keep their secret and can exchange and refresh after migration", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-secret-"));
+  const config = oauthConfig(root);
+  const initial = await startOAuthServer(t, root, config);
+
+  const registration = await registerClient(initial.url, {
+    client_name: "Legacy confidential client",
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "client_secret_post",
+  });
+
+  assert.equal(registration.status, 201);
+  const client = await parseResponse(registration, confidentialClientResponseSchema);
+  const liveRefreshToken = "legacy-live-refresh-token-before-upgrade";
+  const seedStore = new SqliteOAuthStore(config.stateDir);
+  seedStore.saveRefreshToken(createHash("sha256").update(liveRefreshToken).digest("base64url"), {
+    clientId: client.client_id,
+    scopes: ["devspace"],
+    expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    resource: resourceUrl,
+  });
+  seedStore.close();
+  await initial.close();
+
+  const legacy = openDatabase(config.stateDir);
+
+  const row = legacy.sqlite.prepare("select client_json from oauth_clients where client_id = ?")
+    .get(client.client_id);
+
+  assert.ok(row);
+
+  const clientJson = OAuthClientInformationFullSchema.parse(JSON.parse(String(row.client_json)));
+  legacy.sqlite.prepare("update oauth_clients set client_json = ? where client_id = ?")
+    .run(JSON.stringify({ ...clientJson, client_secret: client.client_secret }), client.client_id);
+  legacy.sqlite.prepare("delete from devspace_schema_migrations where version = 18").run();
+  legacy.sqlite.exec(`
+    alter table oauth_refresh_tokens drop column first_issued_at;
+    alter table oauth_refresh_tokens drop column issued_at;
+    drop table oauth_settings;
+  `);
+  legacy.close();
+
+  const upgraded = await startOAuthServer(t, root, config);
+  const migrated = openDatabase(config.stateDir);
+
+  try {
+    const migratedRow = migrated.sqlite.prepare("select client_json from oauth_clients where client_id = ?")
+      .get(client.client_id);
+
+    assert.ok(migratedRow);
+
+    const migratedClient = OAuthClientInformationFullSchema.parse(JSON.parse(String(migratedRow.client_json)));
+    assert.equal(migratedClient.client_id, client.client_id);
+    assert.equal(migratedClient.client_secret, hashClientSecret(client.client_secret));
+    assert.notEqual(migratedClient.client_secret, client.client_secret);
+  } finally {
+    migrated.close();
+  }
+
+  const legacyRefresh = await postForm(upgraded.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    client_secret: client.client_secret,
+    refresh_token: liveRefreshToken,
+    resource: resourceUrl,
+  });
+
+  assert.equal(legacyRefresh.status, 200, await legacyRefresh.clone().text());
+
+  const verifier = "confidential-client-pkce-verifier-0123456789";
+  const params = authorizationParams(client.client_id, callbackUrl);
+  params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
+  const consent = await getConsent(upgraded.url, params);
+  const approval = await postConsent(upgraded.url, params, consent.nonce, ownerToken);
+  assert.equal(approval.status, 302);
+  const locationHeader = approval.headers.get("location");
+  assert.ok(locationHeader);
+  const code = new URL(locationHeader).searchParams.get("code");
+  assert.ok(code);
+
+  const exchange = await postForm(upgraded.url, "/token", {
+    grant_type: "authorization_code",
+    client_id: client.client_id,
+    client_secret: client.client_secret,
+    code,
+    code_verifier: verifier,
+    redirect_uri: callbackUrl,
+    resource: resourceUrl,
+  });
+
+  assert.equal(exchange.status, 200, await exchange.clone().text());
+  const tokens = await parseResponse(exchange, tokenPairResponseSchema);
+
+  const refreshedResponse = await postForm(upgraded.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    client_secret: client.client_secret,
+    refresh_token: tokens.refresh_token,
+    resource: resourceUrl,
+  });
+
+  assert.equal(refreshedResponse.status, 200, await refreshedResponse.clone().text());
+  const refreshed = await parseResponse(refreshedResponse, tokenPairResponseSchema);
+  assert.notEqual(refreshed.access_token, tokens.access_token);
+
+  const mcp = await fetch(`${upgraded.url}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${refreshed.access_token}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "oauth-test", version: "1" } },
+    }),
+  });
+
+  assert.equal(mcp.status, 200, await mcp.text());
+});
+
+test("HTTP grants survive a same-credential restart and are revoked by a changed owner credential", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-owner-restart-"));
+  const config = oauthConfig(root);
+  const first = await startOAuthServer(t, root, config);
+
+  const registration = await registerClient(first.url, {
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "none",
+  });
+
+  const client = await parseResponse(registration, clientIdResponseSchema);
+  const verifier = "owner-restart-pkce-verifier-01234567890123456789";
+  const params = authorizationParams(client.client_id, callbackUrl);
+  params.code_challenge = createHash("sha256").update(verifier).digest("base64url");
+  const consent = await getConsent(first.url, params);
+  const approval = await postConsent(first.url, params, consent.nonce, ownerToken);
+  const locationHeader = approval.headers.get("location");
+  assert.ok(locationHeader);
+  const code = new URL(locationHeader).searchParams.get("code");
+  assert.ok(code);
+
+  const exchange = await postForm(first.url, "/token", {
+    grant_type: "authorization_code",
+    client_id: client.client_id,
+    code,
+    code_verifier: verifier,
+    redirect_uri: callbackUrl,
+    resource: resourceUrl,
+  });
+
+  assert.equal(exchange.status, 200);
+  const original = await parseResponse(exchange, tokenPairResponseSchema);
+  await first.close();
+
+  const sameCredential = await startOAuthServer(t, root, config);
+  assert.equal((await mcpInitialize(sameCredential.url, original.access_token)).status, 200);
+
+  const sameRefresh = await postForm(sameCredential.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    refresh_token: original.refresh_token,
+    resource: resourceUrl,
+  });
+
+  assert.equal(sameRefresh.status, 200, await sameRefresh.clone().text());
+  const sameCredentialTokens = await parseResponse(sameRefresh, tokenPairResponseSchema);
+  await sameCredential.close();
+
+  const changedConfig = {
+    ...config,
+    oauth: { ...config.oauth, ownerToken: "a-new-owner-password-that-is-long-enough" },
+  };
+
+  const changedCredential = await startOAuthServer(t, root, changedConfig);
+  assert.equal((await mcpInitialize(changedCredential.url, original.access_token)).status, 401);
+
+  const revokedRefresh = await postForm(changedCredential.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    refresh_token: sameCredentialTokens.refresh_token,
+    resource: resourceUrl,
+  });
+
+  assert.equal(revokedRefresh.status, 400);
+  assert.equal((await parseResponse(revokedRefresh, oauthErrorResponseSchema)).error, "invalid_grant");
+});
+
+function oauthConfig(root: string, oauth: Partial<DevspaceConfig["oauth"]> = {}) {
+  return loadConfig(writeTestDevspaceConfig(join(root, "config"), {
+    server: { port: 1, publicBaseUrl: "https://agent.example.com" },
+    storage: { stateDir: join(root, "state") },
+    workspaces: { allowedRoots: [root] },
+    oauth,
+    logging: { level: "silent" },
+  }));
+}
+
+async function startOAuthServer(t: TestContext, root: string, config: ReturnType<typeof oauthConfig>) {
+  const running = createServer(config, { incomingArtifactAdapters: [] });
+  const listener = running.app.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const address = listener.address();
+  assert.ok(address && !isJsonString(address));
+  let closed = false;
+
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    await running.close();
+    listener.closeAllConnections();
+
+    if (listener.listening) {
+      await new Promise<void>((resolve, reject) => listener.close((error) => error ? reject(error) : resolve()));
+    }
+  };
+
+  t.after(async () => {
+    await close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  return { url: `http://127.0.0.1:${address.port}`, close };
+}
+
+async function registerClient(url: string, metadata: OAuthClientMetadata): Promise<Response> {
+  return fetch(`${url}/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(metadata),
+  });
+}
+
+async function parseResponse<T extends z.ZodType>(response: Response, schema: T): Promise<z.output<T>> {
+  return schema.parse(await response.json());
+}
+
+function authorizationParams(clientId: string, redirectUri: string, state = "oauth-test-state") {
+  return {
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: "code",
+    code_challenge: "initial-code-challenge",
+    code_challenge_method: "S256",
+    scope: "devspace",
+    state,
+    resource: resourceUrl,
+  };
+}
+
+async function getConsent(
+  url: string,
+  params: ReturnType<typeof authorizationParams>,
+  ip?: string,
+): Promise<{ html: string; nonce: string }> {
+  const response = await fetch(`${url}/authorize?${new URLSearchParams(params)}`, {
+    headers: ip ? { "x-forwarded-for": ip } : undefined,
+  });
+
+  const html = await response.text();
+  assert.equal(response.status, 200, html);
+  const nonce = html.match(/name="consent_nonce" value="([^"]+)"/)?.[1];
+  assert.ok(nonce, "consent includes a server-issued nonce");
+
+  return { html, nonce };
+}
+
+async function postConsent(
+  url: string,
+  params: ReturnType<typeof authorizationParams>,
+  nonce: string,
+  password: string,
+  options: {
+    origin?: string;
+    fetchSite?: string;
+    ip?: string;
+    omitOrigin?: boolean;
+    omitFetchSite?: boolean;
+  } = {},
+): Promise<Response> {
+  const headers = new Headers({ "content-type": "application/x-www-form-urlencoded" });
+
+  if (!options.omitOrigin) headers.set("origin", options.origin ?? url);
+
+  if (!options.omitFetchSite) headers.set("sec-fetch-site", options.fetchSite ?? "same-origin");
+
+  if (options.ip) headers.set("x-forwarded-for", options.ip);
+
+  return fetch(`${url}/authorize`, {
+    method: "POST",
+    redirect: "manual",
+    headers,
+    body: new URLSearchParams({ ...params, consent_nonce: nonce, owner_token: password }),
+  });
+}
+
+async function postForm(url: string, path: string, body: Record<string, string>): Promise<Response> {
+  return fetch(`${url}${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(body),
+  });
+}
+
+function mcpInitialize(url: string, accessToken: string): Promise<Response> {
+  return fetch(`${url}/mcp`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "oauth-restart-test", version: "1" } },
+    }),
+  });
+}

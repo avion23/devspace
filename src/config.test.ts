@@ -34,6 +34,8 @@ test("an empty config dir loads secure-by-default server config", (t) => {
   assert.deepEqual(defaults.oauth.allowedResourceUrls, []);
   assert.deepEqual(defaults.oauth.allowedRedirectHosts, ["chatgpt.com", "claude.ai", "claude.com", "localhost", "127.0.0.1"]);
   assert.equal(defaults.oauth.refreshTokenGraceSeconds, 0);
+  assert.equal(defaults.oauth.refreshTokenAbsoluteTtlSeconds, null);
+  assert.equal(defaults.oauth.maxRegisteredClients, 100);
   assert.equal(defaults.logging.shellCommands, false);
   assert.equal(defaults.logging.trustProxy, "loopback");
 });
@@ -80,7 +82,9 @@ test("the config file and persisted auth configure the server, and the env owner
     oauth: {
       accessTokenTtlSeconds: 120,
       refreshTokenTtlSeconds: 240,
+      refreshTokenAbsoluteTtlSeconds: 7200,
       refreshTokenGraceSeconds: 60,
+      maxRegisteredClients: 42,
       scopes: ["devspace", "admin"],
       allowedResourceUrls: ["https://tunnel.example.com/v1/mcp/tunnel_123"],
       allowedRedirectHosts: ["chatgpt.com", "example.com"],
@@ -115,7 +119,9 @@ test("the config file and persisted auth configure the server, and the env owner
   assert.equal(configured.subagents.instructions, "preload");
   assert.equal(configured.oauth.ownerToken, "persisted-owner-token-long-enough");
   assert.equal(configured.oauth.accessTokenTtlSeconds, 120);
+  assert.equal(configured.oauth.refreshTokenAbsoluteTtlSeconds, 7200);
   assert.equal(configured.oauth.refreshTokenGraceSeconds, 60);
+  assert.equal(configured.oauth.maxRegisteredClients, 42);
   assert.deepEqual(configured.oauth.scopes, ["devspace", "admin"]);
   assert.deepEqual(configured.oauth.allowedResourceUrls, [
     "https://tunnel.example.com/v1/mcp/tunnel_123",

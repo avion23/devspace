@@ -91,6 +91,36 @@ from a git tag) and is not committed.
   `/.well-known/oauth-protected-resource` and the suffixed
   `/.well-known/oauth-authorization-server/mcp`; a GET-only `req.url`
   rewrite aliases both to the canonical documents the SDK serves.
+- Redirects are limited to HTTP loopback callbacks (`localhost`,
+  `127.0.0.1`, `[::1]`, with RFC 8252's any-port matching) or HTTPS callbacks
+  on `oauth.allowedRedirectHosts`; userinfo and fragments are rejected both
+  at registration and again before authorization redirects.
+- The consent page shows the client name and ID, every exact registered
+  callback URL, requested scopes and resource. Approval requires a random,
+  server-stored, single-use nonce bound to the complete authorization request
+  for ten minutes. `Origin` must match the request origin and
+  `Sec-Fetch-Site`, when present, must be `same-origin`. A missing `Origin` is
+  accepted only when `Sec-Fetch-Site` is also absent (treated as a
+  non-browser client) and the POST presents a valid nonce; the owner password
+  alone never authorizes a request.
+- Wrong consent passwords incur a fixed 100 ms delay and ten failures per IP
+  block further approvals from that IP for the remainder of a 15-minute
+  window. Client registrations are capped by `oauth.maxRegisteredClients`
+  (default 100); a full table returns 429 and logs a warning.
+- Confidential client secrets are returned only during registration and
+  persisted as SHA-256 digests; token and revocation requests hash submitted
+  secrets and compare digests in constant time. Refresh-token rotation
+  preserves each grant's first-issuance time when
+  `oauth.refreshTokenAbsoluteTtlSeconds` is set (default `null`, retaining
+  rolling lifetimes). Revocation only affects tokens owned by the requesting
+  client.
+- Migration 18 (`oauth-hardening`) converts existing cleartext client secrets
+  in place, adds refresh-token issuance timestamps and the owner-fingerprint
+  setting. The first start initializes the fingerprint without revoking
+  existing grants; a later start with a different owner credential deletes
+  all authorization grants, while keeping registered clients. Thus an
+  existing client keeps its ID, secret and live refresh token when the owner
+  credential is unchanged.
 
 ## Defaults and serve (`src/config-schema.ts`, `src/cli.ts`)
 

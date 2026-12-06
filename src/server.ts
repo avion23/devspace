@@ -89,6 +89,11 @@ import {
 
 const WORKSPACE_APP_MANIFEST_ENTRY = "workspace-app.html";
 
+const oauthClientCredentialBodySchema = z.object({
+  client_id: z.string(),
+  client_secret: z.string().optional(),
+}).passthrough();
+
 function mcpServerInfo() {
   return {
     name: "devspace",
@@ -1302,7 +1307,7 @@ export function createServer(
     // SAFETY: Express overloads redirect(url) and redirect(status, url); both pass through.
     res.redirect = ((...args: [string] | [number, string]) => {
       const status = args.length === 2 ? args[0] : undefined;
-      let url = args[args.length - 1] as string;
+      let url = args.length === 2 ? args[1] : args[0];
 
       try {
         const target = new URL(url, issuerUrl);
@@ -1319,6 +1324,53 @@ export function createServer(
     }) as Response["redirect"];
 
     next();
+  });
+
+  app.use(["/token", "/revoke"], express.urlencoded({ extended: false }));
+  app.use(["/token", "/revoke"], (req, res, next) => {
+    const credentials = oauthClientCredentialBodySchema.safeParse(req.body);
+
+    if (!credentials.success) return next();
+
+    const clientId = credentials.data.client_id;
+    const submittedSecret = credentials.data.client_secret;
+
+    if (!clientId || !submittedSecret) return next();
+
+    const normalizedSecret = oauthProvider.normalizeClientSecret(clientId, submittedSecret);
+
+    if (normalizedSecret === null) {
+      res.status(400).json({ error: "invalid_client" });
+
+      return;
+    }
+
+    if (!normalizedSecret) return next();
+
+    req.body.client_secret = normalizedSecret;
+    next();
+  });
+  app.use("/register", (req, res, next) => {
+    if (req.method !== "POST") return next();
+
+    const release = oauthProvider.reserveClientRegistration();
+
+    if (release) {
+      res.once("finish", release);
+      res.once("close", release);
+
+      return next();
+    }
+
+    logEvent(config.logging, "warn", "oauth_client_registration_limit", {
+      clientCount: oauthProvider.registeredClientCount(),
+      limit: config.oauth.maxRegisteredClients ?? 100,
+      ip: requestIp(req, config.logging.trustProxy),
+    });
+    res.status(429).json({
+      error: "too_many_requests",
+      error_description: "The OAuth client registration limit has been reached",
+    });
   });
 
   app.use(
