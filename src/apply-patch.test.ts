@@ -92,6 +92,25 @@ test("one patch adds, updates LF and CRLF files, and deletes", async (t) => {
   await assert.rejects(readFile(join(root, "remove.txt"), "utf8"), /ENOENT/);
 });
 
+test("adding a file beneath a directory with a literal backslash works", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const root = await fixture(t);
+  const directory = "literal\\backslash";
+  const path = `${directory}/added.txt`;
+
+  const result = await applyPatch(
+    root,
+    `*** Begin Patch
+*** Add File: ${path}
++content
+*** End Patch`,
+  );
+
+  assert.deepEqual(result.files, [{ path, operation: "add" }]);
+  assert.equal(await readFile(join(root, directory, "added.txt"), "utf8"), "content\n");
+});
+
 test("a moved file keeps its executable mode and leaves no source behind", async (t) => {
   const root = await fixture(t);
   await writeFile(join(root, "alpha.txt"), "one\nchanged\nthree\n");
