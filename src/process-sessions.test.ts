@@ -82,16 +82,15 @@ test("a process started after environment-based server configuration does not in
   const configDir = mkdtempSync(join(tmpdir(), "devspace-owner-env-test-"));
   t.after(() => rmSync(configDir, { recursive: true, force: true }));
   const previousToken = process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
+  const previousConfigDir = process.env.DEVSPACE_CONFIG_DIR;
   const ownerToken = "owner-token-not-for-children";
   process.env.DEVSPACE_OAUTH_OWNER_TOKEN = ownerToken;
+  process.env.DEVSPACE_CONFIG_DIR = configDir;
 
   try {
-    const config = loadConfig({
-      ...process.env,
-      DEVSPACE_CONFIG_DIR: configDir,
-      DEVSPACE_OAUTH_OWNER_TOKEN: ownerToken,
-    });
+    const config = loadConfig();
     assert.equal(config.oauth.ownerToken, ownerToken);
+    assert.equal(process.env.DEVSPACE_OAUTH_OWNER_TOKEN, undefined);
 
     const child = await manager.start({
       workspaceId: "workspace-a",
@@ -104,6 +103,8 @@ test("a process started after environment-based server configuration does not in
   } finally {
     if (previousToken === undefined) delete process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
     else process.env.DEVSPACE_OAUTH_OWNER_TOKEN = previousToken;
+    if (previousConfigDir === undefined) delete process.env.DEVSPACE_CONFIG_DIR;
+    else process.env.DEVSPACE_CONFIG_DIR = previousConfigDir;
   }
 });
 
