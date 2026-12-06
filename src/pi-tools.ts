@@ -3,6 +3,7 @@ import { constants } from "node:fs";
 import { lstat, open, type FileHandle } from "node:fs/promises";
 import { assertNoSymlinkPathAncestors } from "./roots.js";
 import { finished } from "node:stream/promises";
+import { processImage } from "../node_modules/@earendil-works/pi-coding-agent/dist/utils/image-process.js";
 import {
   createEditTool,
   createWriteTool,
@@ -359,8 +360,14 @@ export async function readFileTool(
         throw new Error(formatImageReadLimitError(params.path, stats.size));
       }
 
+      const processed = await processImage(await fileHandle.readFile(), mimeType);
+
+      if (!processed.ok) {
+        return { content: [{ type: "text", text: processed.message }], details: undefined };
+      }
+
       return {
-        content: [{ type: "image", data: (await fileHandle.readFile()).toString("base64"), mimeType }],
+        content: [{ type: "image", data: processed.data, mimeType: processed.mimeType }],
         details: undefined,
       };
     } finally {
