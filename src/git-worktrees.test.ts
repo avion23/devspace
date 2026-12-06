@@ -31,11 +31,15 @@ test("caller-provided base refs and branch names are bounded and option-safe", a
 
   await assert.rejects(
     createManagedWorktree({ sourcePath: fixture.sourceRoot, baseRef: "--help", config }),
+    /cannot start with '-'/,
+  );
+  await assert.rejects(
+    createManagedWorktree({ sourcePath: fixture.sourceRoot, baseRef: "nonexistent-base-ref", config }),
     /does not resolve to a commit/,
   );
   await assert.rejects(
     createManagedWorktree({ sourcePath: fixture.sourceRoot, baseRef: "x".repeat(257), config }),
-    /at most 256 characters/,
+    /1\.\.256 characters/,
   );
   await assert.rejects(
     createManagedWorktree({ sourcePath: fixture.sourceRoot, branch: "--help", config }),

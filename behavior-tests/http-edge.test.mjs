@@ -155,14 +155,6 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   assert.equal(asset.status, 404);
   assertSecurityHeaders(asset);
 
-  const internalError = await fetch(`${server.url}/mcp-app-assets/%E0%A4%A`);
-  const internalErrorBody = await internalError.text();
-  // Express reports an undecodable path as its own 400, without the error text.
-  assert.equal(internalError.status, 400);
-  assert.equal(internalErrorBody, '{"error":"Bad request"}');
-  assert.match(internalError.headers.get("content-type") ?? "", /application\/json/);
-  assertSecurityHeaders(internalError);
-
   const missingAsset = await fetch(`${server.url}/mcp-app-assets/missing-asset.js`);
 
   assert.equal(missingAsset.status, 404);

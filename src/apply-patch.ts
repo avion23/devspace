@@ -546,12 +546,8 @@ async function ensurePatchDirectories(root: string, directory: string): Promise<
     try {
       await mkdir(current);
     } catch (error) {
-    try {
-      await mkdir(current);
-    } catch (error) {
       // SAFETY: mkdir throws NodeJS.ErrnoException with string errno codes such as EEXIST.
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
     }
 
     const checked = await lstat(current);

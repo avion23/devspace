@@ -692,6 +692,7 @@ export function registerMcpSurface(
       const response = await readFileTool(
         { ...input, path: readPath.absolutePath },
         { cwd: workspace.root },
+        readPath.ancestorRoot,
       );
 
       if (response.isError) {

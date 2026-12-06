@@ -113,28 +113,28 @@ test("readFileTool awaits readTextFile cleanly and handles EOF without ERR_STREA
   const largeLines = Array.from({ length: 1_500 }, (_, index) => `line-${index}-${"x".repeat(60)}`);
   await writeFile(largeFile, `${largeLines.join("\n")}\n`);
 
-  const emptyResult = await readFileTool({ path: emptyFile }, { cwd: root });
+  const emptyResult = await readFileTool({ path: emptyFile }, { cwd: root }, root);
   assert.equal(emptyResult.isError, undefined);
   assert.equal(emptyResult.content[0]?.type, "text");
   assert.equal(emptyResult.content[0]?.type === "text" ? emptyResult.content[0].text : undefined, "");
 
-  const fullSmall = await readFileTool({ path: smallFile }, { cwd: root });
+  const fullSmall = await readFileTool({ path: smallFile }, { cwd: root }, root);
   assert.equal(fullSmall.isError, undefined);
   assert.equal(fullSmall.content[0]?.type === "text" ? fullSmall.content[0].text : undefined, "alpha\nbeta\ngamma\n");
 
-  const boundedSmall = await readFileTool({ path: smallFile, offset: 2, limit: 1 }, { cwd: root });
+  const boundedSmall = await readFileTool({ path: smallFile, offset: 2, limit: 1 }, { cwd: root }, root);
   assert.equal(boundedSmall.isError, undefined);
   const boundedText = boundedSmall.content[0]?.type === "text" ? boundedSmall.content[0].text : "";
   assert.match(boundedText, /^beta/);
   assert.match(boundedText, /Use offset=3 to continue/);
 
-  const multiChunkFull = await readFileTool({ path: largeFile }, { cwd: root });
+  const multiChunkFull = await readFileTool({ path: largeFile }, { cwd: root }, root);
   assert.equal(multiChunkFull.isError, undefined);
   const multiChunkText = multiChunkFull.content[0]?.type === "text" ? multiChunkFull.content[0].text : "";
   assert.match(multiChunkText, /^line-0-/);
   assert.doesNotMatch(multiChunkText, /ERR_STREAM_PREMATURE_CLOSE/);
 
-  const multiChunkBounded = await readFileTool({ path: largeFile, offset: 10, limit: 5 }, { cwd: root });
+  const multiChunkBounded = await readFileTool({ path: largeFile, offset: 10, limit: 5 }, { cwd: root }, root);
   assert.equal(multiChunkBounded.isError, undefined);
   const boundedLargeText = multiChunkBounded.content[0]?.type === "text" ? multiChunkBounded.content[0].text : "";
   assert.match(boundedLargeText, /^line-9-/);
@@ -167,7 +167,7 @@ test("pi-tools and workspace read resolution reject out-of-root paths", async (t
     AccessDeniedError,
   );
 
-  const dirRead = await readFileTool({ path: root }, { cwd: workspace.root });
+  const dirRead = await readFileTool({ path: root }, { cwd: workspace.root }, workspace.canonicalRoot);
   assert.equal(dirRead.isError, true);
 
   const writeOutside = await writeFileTool({ path: "../outside/pwned.txt", content: "escaped" }, { cwd: workspace.root });

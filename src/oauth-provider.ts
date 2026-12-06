@@ -156,8 +156,6 @@ function requestedScopesAllowed(requested: string[], supported: string[]): boole
 function setAuthorizeSecurityHeaders(res: Response): void {
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Cache-Control", "no-store");
-  // Omit form-action 'self' so POST /authorize -> 302 external redirect_uri succeeds in Chrome/Safari.
-  res.setHeader("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'");
 }
 
 export class SingleUserOAuthProvider implements OAuthServerProvider {
