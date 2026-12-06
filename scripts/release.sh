@@ -16,16 +16,25 @@ git fetch -q origin
 git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null && { echo "tag $tag already exists" >&2; exit 1; }
 
 old=$(sed -n 's/^export const FORK_REVISION = "\(.*\)";$/\1/p' src/fork-revision.ts)
-sed -i "s/\"$old\"/\"$rev\"/" src/fork-revision.ts
-sed -i "s/$version-$old/$version-$rev/g" README.md PATCHES.md
+node -e '
+const fs = require("node:fs");
+const [oldRev, newRev, ver] = process.argv.slice(1);
+for (const [file, from, to] of [
+  ["src/fork-revision.ts", `"${oldRev}"`, `"${newRev}"`],
+  ["README.md", `${ver}-${oldRev}`, `${ver}-${newRev}`],
+  ["PATCHES.md", `${ver}-${oldRev}`, `${ver}-${newRev}`],
+]) {
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replaceAll(from, to));
+}
+' "$old" "$rev" "$version"
 
-npm ci --no-audit --no-fund
+npm ci --ignore-scripts --no-audit --no-fund
 npm test
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 tarball=$(npm pack --silent --pack-destination "$work" | tail -1)
-npm i -g --no-audit --no-fund --prefix "$work/prefix" "$work/$tarball"
+npm i -g --ignore-scripts --no-audit --no-fund --prefix "$work/prefix" "$work/$tarball"
 node scripts/smoke.mjs "$work/prefix/lib/node_modules/@waishnav/devspace"
 
 git commit -qam "Release $rev"

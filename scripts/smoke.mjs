@@ -64,6 +64,9 @@ async function waitListening(server) {
 }
 
 async function checkOAuthDiscovery(server) {
+  const healthResponse = await fetch(`${server.url}/healthz`);
+  const health = await healthResponse.json();
+  ok(healthResponse.status === 200 && health.ok === true && Boolean(health.version) && Boolean(health.revision), `GET /healthz 200 (${health.version}-${health.revision})`);
   for (const path of ["/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server/mcp"]) {
     ok((await fetch(`${server.url}${path}`)).status === 200, `GET ${path} 200`);
   }
