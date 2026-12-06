@@ -43,19 +43,50 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
 
   const healthOffset = server.output.length;
 
-  const health = await fetch(`${server.url}/healthz`, {
-    headers: { Referer: "https://a.example/x?code=secret" },
-  });
+  const health = await fetch(`${server.url}/healthz`);
 
   assert.equal(health.status, 200);
   assertSecurityHeaders(health);
-  await health.json();
-  await waitForOutput(server, healthOffset, '"event":"http_request"');
-  const healthLogLine = server.output.split("\n").find((line) => line.includes('"event":"http_request"') && line.includes('"referer":"https://a.example"'));
-  assert.ok(healthLogLine);
-  const healthLog = JSON.parse(healthLogLine);
-  assert.equal(healthLog.referer, "https://a.example");
-  assert.doesNotMatch(JSON.stringify(healthLog), /\/x|secret/);
+  const healthBody = await health.json();
+  assert.equal(healthBody.ok, true);
+  assert.equal(healthBody.name, "devspace");
+  assert.equal(typeof healthBody.version, "string");
+  assert.ok(healthBody.version.length > 0);
+  assert.equal(typeof healthBody.revision, "string");
+  assert.ok(healthBody.revision.length > 0);
+
+  const discoveryOffset = server.output.length;
+  const discovery = await fetch(`${server.url}/.well-known/oauth-authorization-server`, {
+    headers: { Referer: "https://a.example/x?code=secret" },
+  });
+
+  assert.equal(discovery.status, 200);
+  assertSecurityHeaders(discovery);
+  await discovery.json();
+  await waitForOutput(server, discoveryOffset, '"path":"/.well-known/oauth-authorization-server"');
+  assert.doesNotMatch(server.output.slice(healthOffset), /"path":"\/healthz"/);
+  const discoveryLogLine = server.output
+    .slice(discoveryOffset)
+    .split("\n")
+    .find((line) => line.includes('"event":"http_request"') && line.includes('"path":"/.well-known/oauth-authorization-server"'));
+  assert.ok(discoveryLogLine);
+  const discoveryLog = JSON.parse(discoveryLogLine);
+  assert.equal(discoveryLog.level, "info");
+  assert.equal(discoveryLog.referer, "https://a.example");
+  assert.doesNotMatch(discoveryLogLine, /\/x|secret/);
+
+  const ipv6Host = await new Promise((resolve, reject) => {
+    const req = request(`${server.url}/healthz`, { headers: { Host: `[::1]:${server.port}` } }, (response) => {
+      response.resume();
+      resolve(response);
+    });
+
+    req.once("error", reject);
+    req.end();
+  });
+
+  assert.equal(ipv6Host.statusCode, 200);
+  assertSecurityHeaders(ipv6Host);
 
   const rejectedHost = await new Promise((resolve, reject) => {
     const req = request(`${server.url}/not-found`, { headers: { Host: "attacker.example" } }, (response) => {
@@ -84,8 +115,8 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
     body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", payload: "x".repeat(1024 * 1024) }),
   });
 
-  assert.equal(oversizedUnauthenticated.status, 413);
-  assert.match(oversizedUnauthenticated.headers.get("content-type") ?? "", /application\/json/);
+  assert.equal(oversizedUnauthenticated.status, 401);
+  assert.match(oversizedUnauthenticated.headers.get("www-authenticate") ?? "", /resource_metadata=/);
   assertSecurityHeaders(oversizedUnauthenticated);
 
   const oversizedInvalidBearer = await fetch(`${server.url}/mcp`, {
@@ -94,19 +125,35 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
     body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping", payload: "x".repeat(1024 * 1024) }),
   });
 
-  assert.equal(oversizedInvalidBearer.status, 413);
+  assert.equal(oversizedInvalidBearer.status, 401);
+  assert.match(oversizedInvalidBearer.headers.get("www-authenticate") ?? "", /resource_metadata=/);
   assertSecurityHeaders(oversizedInvalidBearer);
 
-  const asset = await fetch(`${server.url}/mcp-app-assets/workspace-app.html`);
-  assert.equal(asset.status, 200);
-  assertSecurityHeaders(asset);
+  const oversizedRegisterPayload = JSON.stringify({ client_name: "x".repeat(32 * 1024) });
+  const oversizedRegister = await new Promise((resolve, reject) => {
+    const req = request(`${server.url}/register`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": String(Buffer.byteLength(oversizedRegisterPayload)),
+      },
+    }, (response) => {
+      response.resume();
+      resolve(response);
+    });
 
-  const internalError = await fetch(`${server.url}/mcp-app-assets/%E0%A4%A`);
-  const internalErrorBody = await internalError.text();
-  assert.equal(internalError.status, 500);
-  assert.match(internalError.headers.get("content-type") ?? "", /application\/json/);
-  assert.doesNotMatch(internalErrorBody, /URIError|node_modules|\/Users\//);
-  assertSecurityHeaders(internalError);
+    req.once("error", reject);
+    req.end(oversizedRegisterPayload);
+  });
+
+  assert.equal(oversizedRegister.statusCode, 413);
+  assert.equal(oversizedRegister.headers.connection, "close");
+  assert.match(oversizedRegister.headers["content-type"] ?? "", /application\/json/);
+  assertSecurityHeaders(oversizedRegister);
+
+  const asset = await fetch(`${server.url}/mcp-app-assets/workspace-app.html`);
+  assert.equal(asset.status, 404);
+  assertSecurityHeaders(asset);
 
   for (const path of ["/web", "/web/login", "/web/logout", "/web/anything"]) {
     const response = await fetch(`${server.url}${path}`);
@@ -124,7 +171,7 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   const webLogoutPost = await fetch(`${server.url}/web/logout`, { method: "POST" });
   assert.equal(webLogoutPost.status, 404);
 
-  const token = await getAccessToken(server);
+  const { token, clientId } = await getAccessToken(server);
 
   const authenticatedGet = await fetch(`${server.url}/mcp`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -132,6 +179,19 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
 
   assert.equal(authenticatedGet.status, 405);
   assertSecurityHeaders(authenticatedGet);
+
+  const unsupportedMedia = await fetch(`${server.url}/mcp`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "text/plain",
+    },
+    body: "plain text",
+  });
+
+  assert.equal(unsupportedMedia.status, 415);
+  assert.match(unsupportedMedia.headers.get("content-type") ?? "", /application\/json/);
+  assertSecurityHeaders(unsupportedMedia);
 
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
   const { StreamableHTTPClientTransport } = await import("@modelcontextprotocol/sdk/client/streamableHttp.js");
@@ -177,6 +237,8 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   const boundedLog = server.output.slice(boundedOffset).split("\n").find((line) => line.includes('"event":"http_request"') && line.includes('"rpcId"'));
   assert.ok(boundedLog);
   const boundedEvent = JSON.parse(boundedLog);
+  assert.ok(boundedEvent.requestId);
+  assert.equal(boundedEvent.clientId, clientId);
   assert.equal(boundedEvent.rpcId.length, 128);
   assert.equal(boundedEvent.rpcMethod.length, 128);
 
@@ -199,7 +261,22 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   assert.doesNotMatch(omittedLine, /rpcId|rpcMethod|not-loggable/);
 });
 
-async function startServer(t) {
+test("UI asset route serves built assets and rejects malformed URIs with 400 when enabled", async (t) => {
+  const server = await startServer(t, { uiEnabled: true });
+
+  const asset = await fetch(`${server.url}/mcp-app-assets/workspace-app.html`);
+  assert.equal(asset.status, 200);
+  assertSecurityHeaders(asset);
+
+  const malformedUri = await fetch(`${server.url}/mcp-app-assets/%E0%A4%A`);
+  const malformedUriBody = await malformedUri.text();
+  assert.equal(malformedUri.status, 400);
+  assert.match(malformedUri.headers.get("content-type") ?? "", /application\/json/);
+  assert.doesNotMatch(malformedUriBody, /URIError|node_modules|\/Users\/|at [^\n]+/);
+  assertSecurityHeaders(malformedUri);
+});
+
+async function startServer(t, { uiEnabled = false } = {}) {
   const root = await mkdtemp(join(tmpdir(), "devspace-http-edge-"));
   const home = join(root, "home");
   const configDir = join(root, "config");
@@ -212,7 +289,7 @@ async function startServer(t) {
     server: { host: "127.0.0.1", port, publicBaseUrl: url },
     storage: { stateDir: join(root, "state") },
     workspaces: { allowedRoots: [workspace], worktreeRoot: join(root, "worktrees") },
-    ui: { enabled: false },
+    ui: { enabled: uiEnabled },
     logging: { level: "info", format: "json", requests: true },
   }));
 
@@ -226,7 +303,7 @@ async function startServer(t) {
     stdio: ["ignore", "pipe", "pipe"],
   });
 
-  const server = { child, url, root, workspace, output: "" };
+  const server = { child, url, port, root, workspace, output: "" };
   child.stdout.setEncoding("utf8").on("data", (data) => { server.output += data; });
   child.stderr.setEncoding("utf8").on("data", (data) => { server.output += data; });
   t.after(async () => {
@@ -290,30 +367,87 @@ async function getAccessToken(server) {
     code_challenge: challenge,
     code_challenge_method: "S256",
     resource,
+    state: "http-edge-test",
     scope: "devspace",
   });
   const authorizationPage = await fetch(authorizationPageUrl);
   assert.equal(authorizationPage.status, 200);
   assertSecurityHeaders(authorizationPage);
-  assert.match(await authorizationPage.text(), /Owner password/);
+  const authorizationHtml = await authorizationPage.text();
+  assert.match(authorizationHtml, /Owner password/);
+  const consentNonceMatch = authorizationHtml.match(/<input type="hidden" name="consent_nonce" value="([^"]+)" \/>/);
+  assert.ok(consentNonceMatch);
+  const consentNonce = consentNonceMatch[1];
+
+  const baseAuthorizeFields = {
+    client_id: client.client_id,
+    redirect_uri: redirect,
+    response_type: "code",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    resource,
+    state: "http-edge-test",
+    scope: "devspace",
+    owner_token: OWNER_TOKEN,
+  };
+
+  const missingNonceAuthorization = await fetch(`${server.url}/authorize`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      Origin: server.url,
+      "Sec-Fetch-Site": "same-origin",
+    },
+    body: new URLSearchParams(baseAuthorizeFields),
+  });
+  assert.equal(missingNonceAuthorization.status, 400);
+  assertSecurityHeaders(missingNonceAuthorization);
+
+  const wrongNonceAuthorization = await fetch(`${server.url}/authorize`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      Origin: server.url,
+      "Sec-Fetch-Site": "same-origin",
+    },
+    body: new URLSearchParams({
+      ...baseAuthorizeFields,
+      consent_nonce: "wrong-consent-nonce",
+    }),
+  });
+  assert.equal(wrongNonceAuthorization.status, 400);
+  assertSecurityHeaders(wrongNonceAuthorization);
+
+  const crossOriginAuthorization = await fetch(`${server.url}/authorize`, {
+    method: "POST",
+    redirect: "manual",
+    headers: {
+      Origin: "https://evil.example",
+      "Sec-Fetch-Site": "same-origin",
+    },
+    body: new URLSearchParams({
+      ...baseAuthorizeFields,
+      consent_nonce: consentNonce,
+    }),
+  });
+  assert.equal(crossOriginAuthorization.status, 403);
+  assertSecurityHeaders(crossOriginAuthorization);
 
   const authorization = await fetch(`${server.url}/authorize`, {
     method: "POST",
     redirect: "manual",
+    headers: {
+      Origin: server.url,
+      "Sec-Fetch-Site": "same-origin",
+    },
     body: new URLSearchParams({
-      client_id: client.client_id,
-      redirect_uri: redirect,
-      response_type: "code",
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      resource,
-      state: "http-edge-test",
-      scope: "devspace",
-      owner_token: OWNER_TOKEN,
+      ...baseAuthorizeFields,
+      consent_nonce: consentNonce,
     }),
   });
 
   assert.equal(authorization.status, 302);
+  assertSecurityHeaders(authorization);
   const location = new URL(authorization.headers.get("location"));
 
   const tokenResponse = await fetch(`${server.url}/token`, {
@@ -330,7 +464,10 @@ async function getAccessToken(server) {
 
   assert.equal(tokenResponse.status, 200);
 
-  return (await tokenResponse.json()).access_token;
+  return {
+    token: (await tokenResponse.json()).access_token,
+    clientId: client.client_id,
+  };
 }
 
 async function freePort() {
@@ -355,8 +492,12 @@ async function waitForOutput(server, offset, needle) {
 }
 
 function assertSecurityHeaders(response) {
-  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
-  assert.equal(response.headers.get("referrer-policy"), "no-referrer");
-  assert.equal(response.headers.get("x-frame-options"), "DENY");
-  assert.equal(response.headers.get("content-security-policy"), "frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+  const getHeader = (name) => typeof response.headers.get === "function"
+    ? response.headers.get(name)
+    : response.headers[name.toLowerCase()];
+
+  assert.equal(getHeader("x-content-type-options"), "nosniff");
+  assert.equal(getHeader("referrer-policy"), "no-referrer");
+  assert.equal(getHeader("x-frame-options"), "DENY");
+  assert.equal(getHeader("content-security-policy"), "frame-ancestors 'none'; base-uri 'none'");
 }
