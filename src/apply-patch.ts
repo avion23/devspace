@@ -536,7 +536,7 @@ async function writeTextFile(root: string, destination: string, content: string,
 
 async function ensurePatchDirectories(root: string, directory: string): Promise<void> {
   const relationship = relative(root, directory);
-  const parts = relationship ? relationship.split(/[\\/]/) : [];
+  const parts = relationship ? relationship.split(sep) : [];
   let current = root;
 
   for (const part of parts) {
@@ -578,7 +578,7 @@ async function assertSafePatchDirectories(root: string, directory: string): Prom
     throw patchError(`path escapes the workspace: ${directory}`);
   }
 
-  const parts = relationship ? relationship.split(/[\\/]/) : [];
+  const parts = relationship ? relationship.split(sep) : [];
   let current = root;
   const directories = [root];
 

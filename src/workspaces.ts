@@ -485,11 +485,16 @@ export class WorkspaceRegistry {
         "CLAUDE.md",
       );
 
-      if (await realpath(globalClaudeInstructions) !== canonicalGlobalClaudeInstructions) {
+      const resolvedGlobalClaudeInstructions = await realpath(globalClaudeInstructions);
+
+      if (resolvedGlobalClaudeInstructions !== canonicalGlobalClaudeInstructions) {
         throw new AccessDeniedError(`Path resolves outside allowed roots: ${inputPath}`);
       }
 
-      return { absolutePath: globalClaudeInstructions, ancestorRoot: dirname(globalClaudeInstructions) };
+      return {
+        absolutePath: resolvedGlobalClaudeInstructions,
+        ancestorRoot: dirname(resolvedGlobalClaudeInstructions),
+      };
     }
 
     try {
@@ -622,8 +627,8 @@ export class WorkspaceRegistry {
 
       return {
         available: true,
-        agentsFiles: agentsFiles.map((file) => formatAgentsPath(file.path, session.root)),
-        availableAgentsFiles: availableAgentsFiles.map((file) => formatAgentsPath(file.path, session.root)),
+        agentsFiles: agentsFiles.map((file) => formatAgentsPath(file.path, canonicalRoot)),
+        availableAgentsFiles: availableAgentsFiles.map((file) => formatAgentsPath(file.path, canonicalRoot)),
         skills: this.loadSkillsForWorkspace(canonicalRoot).skills
           .filter((skill) => !skill.disableModelInvocation)
           .map((skill) => ({ name: skill.name, description: skill.description })),

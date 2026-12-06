@@ -30,6 +30,15 @@ const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const MAX_READ_IMAGE_BYTES = 5 * 1024 * 1024;
 const READ_NO_FOLLOW = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
 
+const PI_IMAGE_PROCESSOR_URL = new URL(
+  "./utils/image-process.js",
+  import.meta.resolve("@earendil-works/pi-coding-agent"),
+).href;
+
+type PiImageProcessResult =
+  | { ok: true; data: string; mimeType: string; hints: string[] }
+  | { ok: false; message: string };
+
 function detectSupportedImageMimeType(buffer: Buffer): string | undefined {
   if (startsWithBytes(buffer, [0xff, 0xd8, 0xff])) {
     return buffer[3] === 0xf7 ? undefined : "image/jpeg";
@@ -359,8 +368,19 @@ export async function readFileTool(
         throw new Error(formatImageReadLimitError(params.path, stats.size));
       }
 
+      // SAFETY: Pi's read tool imports this function from the same dependency's shipped image-process module.
+      const { processImage } = await import(PI_IMAGE_PROCESSOR_URL) as {
+        processImage: (bytes: Uint8Array, mimeType: string) => Promise<PiImageProcessResult>;
+      };
+
+      const processed = await processImage(await fileHandle.readFile(), mimeType);
+
+      if (!processed.ok) {
+        return { content: [{ type: "text", text: processed.message }], details: undefined };
+      }
+
       return {
-        content: [{ type: "image", data: (await fileHandle.readFile()).toString("base64"), mimeType }],
+        content: [{ type: "image", data: processed.data, mimeType: processed.mimeType }],
         details: undefined,
       };
     } finally {
