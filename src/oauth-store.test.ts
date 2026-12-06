@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { InvalidGrantError, InvalidRequestError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { databasePath, openDatabase } from "./db/client.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
-import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
+import { ClientRegistrationLimitError, SqliteOAuthClientsStore, SqliteOAuthStore, hashClientSecret } from "./oauth-store.js";
 
 const oauthConfig = {
   ownerToken: "test-owner-token-that-is-long-enough",
@@ -46,6 +46,22 @@ test("refresh tokens without a resource are rejected when no alias is configured
   await testRefreshResourcePolicy(await stateDirFixture(t, "refresh-policy"));
 });
 
+test("redirect registration accepts only secure callbacks and HTTP loopback callbacks", async (t) => {
+  await testRedirectValidation(await stateDirFixture(t, "redirect-validation"));
+});
+
+test("client registration stops at its configured quota", async (t) => {
+  await testClientQuota(await stateDirFixture(t, "client-quota"));
+});
+
+test("migration hashes a legacy client secret without changing its client or live grants", async (t) => {
+  await testLegacyClientSecretMigration(await stateDirFixture(t, "secret-migration"));
+});
+
+test("a different client cannot revoke another client's tokens", async (t) => {
+  await testRevocationOwnership(await stateDirFixture(t, "revocation-ownership"));
+});
+
 async function stateDirFixture(t: TestContext, name: string): Promise<string> {
   const root = await mkdtemp(join(tmpdir(), "devspace-oauth-test-"));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -81,6 +97,163 @@ async function testDatabaseConfiguration(stateDir: string): Promise<void> {
     assert.equal((await stat(stateDir)).mode & 0o777, 0o700);
     assert.equal((await stat(databasePath(stateDir))).mode & 0o777, 0o600);
   }
+}
+
+function testRedirectValidation(stateDir: string): void {
+  const store = new SqliteOAuthStore(stateDir);
+  const allowed = ["chatgpt.com", "claude.ai"];
+
+  const accepted = [
+    "https://chatgpt.com/callback",
+    "https://claude.ai:8443/path?continue=1",
+    "http://localhost:39281/callback?state=a",
+    "http://127.0.0.1:9/callback",
+    "http://[::1]:32100/callback",
+  ];
+
+  const rejected = [
+    "http://claude.ai/callback",
+    "http://chatgpt.com/callback",
+    "https://localhost/callback",
+    "https://127.0.0.1/callback",
+    "https://[::1]/callback",
+    "https://user@chatgpt.com/callback",
+    "https://@chatgpt.com/callback",
+    "https://chatgpt.com/callback#fragment",
+    "https://chatgpt.com/callback#",
+    "https://evil.example/callback",
+  ];
+
+  try {
+    for (const uri of accepted) {
+      assert.equal(store.registerClient({ redirect_uris: [uri] }, allowed).redirect_uris[0], uri);
+    }
+
+    for (const uri of rejected) {
+      assert.throws(
+        () => store.registerClient({ redirect_uris: [uri] }, allowed),
+        InvalidRequestError,
+        uri,
+      );
+    }
+  } finally {
+    store.close();
+  }
+}
+
+function testClientQuota(stateDir: string): void {
+  const store = new SqliteOAuthStore(stateDir, 0, 1);
+
+  try {
+    store.registerClient({ redirect_uris: [redirectUri] }, oauthConfig.allowedRedirectHosts);
+    assert.equal(store.getRegisteredClientCount(), 1);
+    assert.throws(
+      () => store.registerClient({ redirect_uris: [redirectUri] }, oauthConfig.allowedRedirectHosts),
+      ClientRegistrationLimitError,
+    );
+    assert.equal(store.getRegisteredClientCount(), 1);
+  } finally {
+    store.close();
+  }
+}
+
+async function testLegacyClientSecretMigration(stateDir: string): Promise<void> {
+  const secret = "legacy-confidential-client-secret";
+  const accessToken = "live-access-token-before-upgrade";
+  const refreshToken = "live-refresh-token-before-upgrade";
+  const before = new SqliteOAuthStore(stateDir);
+
+  const client = before.registerClient({
+    redirect_uris: [redirectUri],
+    token_endpoint_auth_method: "client_secret_post",
+    client_secret: secret,
+  }, oauthConfig.allowedRedirectHosts);
+
+  const expiresAt = Math.floor(Date.now() / 1000) + 3600;
+  before.saveAccessToken(hashToken(accessToken), {
+    clientId: client.client_id,
+    scopes: ["devspace"],
+    expiresAt,
+    resource: mcpUrl.href,
+  });
+  before.saveRefreshToken(hashToken(refreshToken), {
+    clientId: client.client_id,
+    scopes: ["devspace"],
+    expiresAt: expiresAt + 3600,
+    resource: mcpUrl.href,
+  });
+  before.close();
+
+  const legacy = openDatabase(stateDir);
+  legacy.sqlite.prepare("update oauth_clients set client_json = ? where client_id = ?")
+    .run(JSON.stringify(client), client.client_id);
+  legacy.sqlite.prepare("delete from devspace_schema_migrations where version = 18").run();
+  legacy.close();
+
+  const upgraded = openDatabase(stateDir);
+
+  try {
+    // SAFETY: The client was inserted above and client_json is non-null.
+    const stored = upgraded.sqlite.prepare("select client_json from oauth_clients where client_id = ?")
+      .get(client.client_id) as { client_json: string };
+
+    // SAFETY: The test seeded this row with the registration document shape.
+    const persisted = JSON.parse(stored.client_json) as { client_id: string; client_secret: string };
+    assert.equal(persisted.client_id, client.client_id);
+    assert.equal(persisted.client_secret, hashClientSecret(secret));
+    assert.notEqual(persisted.client_secret, secret);
+    assert.equal(upgraded.sqlite.prepare("select count(*) as count from oauth_access_tokens where token_hash = ?")
+      .get(hashToken(accessToken))?.count, 1);
+    assert.equal(upgraded.sqlite.prepare("select count(*) as count from oauth_refresh_tokens where token_hash = ?")
+      .get(hashToken(refreshToken))?.count, 1);
+  } finally {
+    upgraded.close();
+  }
+
+  const provider = new SingleUserOAuthProvider(oauthConfig, mcpUrl, stateDir);
+
+  try {
+    assert.equal((await provider.verifyAccessToken(accessToken)).clientId, client.client_id);
+    assert.equal(provider.normalizeClientSecret(client.client_id, secret), hashClientSecret(secret));
+    const refreshed = await provider.exchangeRefreshToken(client, refreshToken);
+    assert.ok(refreshed.refresh_token);
+  } finally {
+    provider.close();
+  }
+}
+
+async function testRevocationOwnership(stateDir: string): Promise<void> {
+  const provider = new SingleUserOAuthProvider(oauthConfig, mcpUrl, stateDir);
+
+  try {
+    const { client, tokens } = await issueProviderTokens(provider);
+    const refreshToken = tokens.refresh_token;
+    assert.ok(refreshToken);
+    const other = await provider.clientsStore.registerClient?.({ redirect_uris: [redirectUri] });
+    assert.ok(other);
+
+    await provider.revokeToken(other, { token: tokens.access_token });
+    await provider.revokeToken(other, { token: refreshToken });
+    assert.equal((await provider.verifyAccessToken(tokens.access_token)).clientId, client.client_id);
+    assert.ok((await provider.exchangeRefreshToken(client, refreshToken)).refresh_token);
+  } finally {
+    provider.close();
+  }
+}
+
+async function issueProviderTokens(provider: SingleUserOAuthProvider) {
+  const client = await provider.clientsStore.registerClient?.({ redirect_uris: [redirectUri] });
+  assert.ok(client);
+  const code = `owned-code-${randomUUID()}`;
+  provider["codes"].set(code, {
+    clientId: client.client_id,
+    params: { redirectUri, codeChallenge: "challenge", scopes: ["devspace"], resource: mcpUrl },
+    expiresAtMs: Date.now() + 60_000,
+  });
+
+  const tokens = await provider.exchangeAuthorizationCode(client, code, undefined, redirectUri, mcpUrl);
+
+  return { client, tokens };
 }
 
 function testPersistenceAndTokenHashing(stateDir: string): void {

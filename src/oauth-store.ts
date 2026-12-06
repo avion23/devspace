@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import { InvalidRequestError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthClientInformationFull } from "@modelcontextprotocol/sdk/shared/auth.js";
@@ -16,6 +16,8 @@ export interface PersistedRefreshTokenRecord {
   scopes: string[];
   expiresAt: number;
   resource?: string;
+  issuedAt?: number;
+  firstIssuedAt?: number;
 }
 
 export interface PersistedTokenPair {
@@ -25,7 +27,7 @@ export interface PersistedTokenPair {
   refreshToken: PersistedRefreshTokenRecord;
 }
 
-function redirectHostAllowed(redirectUri: string, allowedHosts: string[]): boolean {
+export function redirectUriAllowed(redirectUri: string, allowedHosts: string[]): boolean {
   let parsed: URL;
 
   try {
@@ -34,15 +36,25 @@ function redirectHostAllowed(redirectUri: string, allowedHosts: string[]): boole
     return false;
   }
 
-  if (["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname)) return true;
+  const authority = redirectUri.slice(redirectUri.indexOf("://") + 3).split(/[/?#]/, 1)[0] ?? "";
 
-  return allowedHosts.includes(parsed.hostname);
+  if (parsed.username || parsed.password || authority.includes("@") || redirectUri.includes("#")) return false;
+
+  if (["localhost", "127.0.0.1", "[::1]"].includes(parsed.hostname)) {
+    return parsed.protocol === "http:";
+  }
+
+  return parsed.protocol === "https:" && allowedHosts.includes(parsed.hostname);
 }
 
 export class SqliteOAuthStore {
   private readonly database: DatabaseHandle;
 
-  constructor(stateDir: string, private readonly refreshTokenGraceSeconds = 0) {
+  constructor(
+    stateDir: string,
+    private readonly refreshTokenGraceSeconds = 0,
+    private readonly maxRegisteredClients = 100,
+  ) {
     this.database = openDatabase(stateDir);
     this.deleteExpiredTokens(Math.floor(Date.now() / 1000));
   }
@@ -57,11 +69,16 @@ export class SqliteOAuthStore {
     return row ? (JSON.parse(row.client_json) as OAuthClientInformationFull) : undefined;
   }
 
+  getRegisteredClientCount(): number {
+    // SAFETY: SQLite returns the selected count as a number.
+    return (this.database.sqlite.prepare("select count(*) as count from oauth_clients").get() as { count: number }).count;
+  }
+
   registerClient(
     client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">,
     allowedRedirectHosts: string[],
   ): OAuthClientInformationFull {
-    if (!client.redirect_uris.every((uri) => redirectHostAllowed(String(uri), allowedRedirectHosts))) {
+    if (!client.redirect_uris.every((uri) => redirectUriAllowed(String(uri), allowedRedirectHosts))) {
       throw new InvalidRequestError("Client redirect_uri is not allowed for this DevSpace server");
     }
 
@@ -76,11 +93,52 @@ export class SqliteOAuthStore {
       response_types: client.response_types ?? ["code"],
     };
 
-    this.database.sqlite
-      .prepare("insert into oauth_clients (client_id, client_json, issued_at) values (?, ?, ?)")
-      .run(registered.client_id, JSON.stringify(registered), now);
+    const persisted = {
+      ...registered,
+      client_secret: registered.client_secret ? hashClientSecret(registered.client_secret) : undefined,
+    };
+
+    transaction(this.database.sqlite, () => {
+      if (this.getRegisteredClientCount() >= this.maxRegisteredClients) {
+        throw new ClientRegistrationLimitError();
+      }
+
+      this.database.sqlite
+        .prepare("insert into oauth_clients (client_id, client_json, issued_at) values (?, ?, ?)")
+        .run(registered.client_id, JSON.stringify(persisted), now);
+    }, "immediate");
 
     return registered;
+  }
+
+  bindOwnerCredential(fingerprint: string): void {
+    transaction(this.database.sqlite, () => {
+      // SAFETY: This fixed-key query selects the non-null value column from oauth_settings.
+      const current = this.database.sqlite
+        .prepare("select value from oauth_settings where key = 'owner_fingerprint'")
+        .get() as { value: string } | undefined;
+
+      if (!current) {
+        this.database.sqlite
+          .prepare("insert into oauth_settings (key, value) values ('owner_fingerprint', ?)")
+          .run(fingerprint);
+
+        return;
+      }
+
+      if (current.value === fingerprint) return;
+
+      this.database.sqlite.exec("delete from oauth_access_tokens; delete from oauth_refresh_tokens;");
+      this.database.sqlite
+        .prepare("update oauth_settings set value = ? where key = 'owner_fingerprint'")
+        .run(fingerprint);
+    }, "immediate");
+  }
+
+  initializeRefreshTokenIssueTimes(ttlSeconds: number): void {
+    this.database.sqlite
+      .prepare("update oauth_refresh_tokens set issued_at = expires_at - ? where issued_at is null")
+      .run(ttlSeconds);
   }
 
   saveAccessToken(tokenHash: string, record: PersistedAccessTokenRecord): void {
@@ -128,13 +186,15 @@ export class SqliteOAuthStore {
   saveRefreshToken(tokenHash: string, record: PersistedRefreshTokenRecord): void {
     this.database.sqlite
       .prepare(
-        `insert into oauth_refresh_tokens (token_hash, client_id, scopes_json, expires_at, resource)
-         values (?, ?, ?, ?, ?)
+        `insert into oauth_refresh_tokens (token_hash, client_id, scopes_json, expires_at, resource, issued_at, first_issued_at)
+         values (?, ?, ?, ?, ?, ?, ?)
          on conflict(token_hash) do update set
            client_id = excluded.client_id,
            scopes_json = excluded.scopes_json,
            expires_at = excluded.expires_at,
-           resource = excluded.resource`,
+           resource = excluded.resource,
+           issued_at = excluded.issued_at,
+           first_issued_at = excluded.first_issued_at`,
       )
       .run(
         tokenHash,
@@ -142,6 +202,8 @@ export class SqliteOAuthStore {
         JSON.stringify(record.scopes),
         record.expiresAt,
         record.resource ?? null,
+        record.issuedAt ?? Math.floor(Date.now() / 1000),
+        record.firstIssuedAt ?? record.issuedAt ?? Math.floor(Date.now() / 1000),
       );
   }
 
@@ -173,7 +235,7 @@ export class SqliteOAuthStore {
     // SAFETY: The surrounding checks or construction already match this type.
     const row = this.database.sqlite
       .prepare(
-        "select client_id, scopes_json, expires_at, resource from oauth_refresh_tokens where token_hash = ?",
+        "select client_id, scopes_json, expires_at, resource, issued_at, first_issued_at from oauth_refresh_tokens where token_hash = ?",
       )
       .get(tokenHash) as
       | {
@@ -181,6 +243,8 @@ export class SqliteOAuthStore {
           scopes_json: string;
           expires_at: number;
           resource: string | null;
+          issued_at: number | null;
+          first_issued_at: number | null;
         }
       | undefined;
 
@@ -211,6 +275,10 @@ export class SqliteOAuthClientsStore implements OAuthRegisteredClientsStore {
     return this.store.getClient(clientId);
   }
 
+  getRegisteredClientCount(): number {
+    return this.store.getRegisteredClientCount();
+  }
+
   registerClient(
     client: Omit<OAuthClientInformationFull, "client_id" | "client_id_issued_at">,
   ): OAuthClientInformationFull {
@@ -238,6 +306,8 @@ function rowToRefreshTokenRecord(row: {
   scopes_json: string;
   expires_at: number;
   resource: string | null;
+  issued_at: number | null;
+  first_issued_at: number | null;
 }): PersistedRefreshTokenRecord {
   return {
     clientId: row.client_id,
@@ -245,5 +315,18 @@ function rowToRefreshTokenRecord(row: {
     scopes: JSON.parse(row.scopes_json) as string[],
     expiresAt: row.expires_at,
     resource: row.resource ?? undefined,
+    issuedAt: row.issued_at ?? undefined,
+    firstIssuedAt: row.first_issued_at ?? undefined,
   };
+}
+
+export class ClientRegistrationLimitError extends Error {
+  constructor() {
+    super("Registered OAuth client limit reached");
+    this.name = "ClientRegistrationLimitError";
+  }
+}
+
+export function hashClientSecret(secret: string): string {
+  return createHash("sha256").update(secret).digest("base64url");
 }

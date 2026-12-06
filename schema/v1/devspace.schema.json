@@ -353,12 +353,33 @@
           "exclusiveMinimum": 0,
           "maximum": 9007199254740991
         },
+        "refreshTokenAbsoluteTtlSeconds": {
+          "default": null,
+          "description": "Optional absolute lifetime for a refresh-token grant, measured from its first token issuance.",
+          "anyOf": [
+            {
+              "type": "integer",
+              "exclusiveMinimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "refreshTokenGraceSeconds": {
           "default": 0,
           "description": "Allow refresh-token retries for up to this many seconds after rotation. Zero consumes tokens immediately.",
           "type": "integer",
           "minimum": 0,
           "maximum": 600
+        },
+        "maxRegisteredClients": {
+          "default": 100,
+          "description": "Maximum number of OAuth clients that may be registered.",
+          "type": "integer",
+          "exclusiveMinimum": 0,
+          "maximum": 9007199254740991
         },
         "scopes": {
           "default": [

@@ -476,7 +476,13 @@ export class WorkspaceRegistry {
     // workspace: exactly this file, never its directory, siblings, or a
     // symlink that redirects it elsewhere.
     if (resolve(workspace.root, expandHomePath(inputPath)) === globalClaudeInstructions) {
-      if (await realpath(globalClaudeInstructions) !== globalClaudeInstructions) {
+      const canonicalGlobalClaudeInstructions = join(
+        await realpath(homedir()),
+        ".claude",
+        "CLAUDE.md",
+      );
+
+      if (await realpath(globalClaudeInstructions) !== canonicalGlobalClaudeInstructions) {
         throw new AccessDeniedError(`Path resolves outside allowed roots: ${inputPath}`);
       }
 

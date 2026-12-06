@@ -411,17 +411,34 @@ async function issueAccessToken(baseUrl: string, ownerToken: string, clientName:
 
   if (!clientId) throw new Error("OAuth registration did not return a client_id");
 
+  const authorization = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: redirectUri,
+    response_type: "code",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    scope: "devspace",
+    resource,
+  });
+
+  const consent = await fetch(`${baseUrl}/authorize?${authorization}`);
+  const consentHtml = await consent.text();
+
+  if (!consent.ok) throw new Error(`OAuth consent failed: ${consentHtml}`);
+  const nonce = consentHtml.match(/name="consent_nonce" value="([^"]+)"/)?.[1];
+
+  if (!nonce) throw new Error("OAuth consent did not include its nonce");
+
   const approval = await fetch(`${baseUrl}/authorize`, {
     method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: baseUrl,
+      "sec-fetch-site": "same-origin",
+    },
     body: new URLSearchParams({
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      response_type: "code",
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      scope: "devspace",
-      resource,
+      ...Object.fromEntries(authorization),
+      consent_nonce: nonce,
       owner_token: ownerToken,
     }),
     redirect: "manual",

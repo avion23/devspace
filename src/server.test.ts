@@ -1553,18 +1553,33 @@ async function issueTestAccessToken(
   const client = await registration.json() as { client_id?: string };
   assert.ok(client.client_id);
 
+  const authorization = new URLSearchParams({
+    client_id: client.client_id,
+    redirect_uri: redirectUri,
+    response_type: "code",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    scope: "devspace",
+    resource,
+    state: "modern-test",
+  });
+
+  const consent = await fetch(`${localBaseUrl}/authorize?${authorization}`);
+  const consentHtml = await consent.text();
+  assert.equal(consent.status, 200, consentHtml);
+  const nonce = consentHtml.match(/name="consent_nonce" value="([^"]+)"/)?.[1];
+  assert.ok(nonce);
+
   const approval = await fetch(`${localBaseUrl}/authorize`, {
     method: "POST",
-    headers: { "content-type": "application/x-www-form-urlencoded" },
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: localBaseUrl,
+      "sec-fetch-site": "same-origin",
+    },
     body: new URLSearchParams({
-      client_id: client.client_id,
-      redirect_uri: redirectUri,
-      response_type: "code",
-      code_challenge: challenge,
-      code_challenge_method: "S256",
-      scope: "devspace",
-      resource,
-      state: "modern-test",
+      ...Object.fromEntries(authorization),
+      consent_nonce: nonce,
       owner_token: ownerToken,
     }),
     redirect: "manual",
