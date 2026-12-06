@@ -4,6 +4,7 @@ import { basename, dirname, join } from "node:path";
 import type { Request } from "express";
 
 export const CLIENT_SECRET_HASH_PREFIX = "sha256:";
+const UNPREFIXED_SHA256_BASE64URL_RE = /^[A-Za-z0-9_-]{43}$/;
 
 export function sha256Base64Url(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("base64url");
@@ -15,6 +16,10 @@ export function hashClientSecret(secret: string): string {
 
 export function isHashedClientSecret(value: string): boolean {
   return value.startsWith(CLIENT_SECRET_HASH_PREFIX);
+}
+
+export function isUnprefixedSha256Base64Url(value: string): boolean {
+  return UNPREFIXED_SHA256_BASE64URL_RE.test(value);
 }
 
 /**

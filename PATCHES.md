@@ -15,9 +15,12 @@ from a git tag) and is not committed.
   pnpm lock resolved, and ships in the package. `overrides.effect` pins
   `4.0.0-rc.112` (the version pnpm resolved), without which npm's root
   install fails with ERESOLVE (drizzle-orm's optional peer `effect>=4.0.0`).
-- `src/fork-revision.ts` holds the fork revision (`r24` until the next
+- `src/fork-revision.ts` holds the fork revision (`r25` until the next
   release); `devspace agents daemon status` reports
   `<package version>-<FORK_REVISION>`.
+- `r25` builds on `r24` with Migration 19 (`oauth-client-secret-prefix`),
+  which upgrades legacy `r23` unprefixed 43-char base64url SHA-256
+  `client_secret` digests in-place to `sha256:<digest>` without re-hashing.
 - `r24` builds on `r23` with the first-principles security and maintainability
   overhaul: shared confinement and safe filesystem/env helpers (`src/security.ts`),
   shared MCP tool-surface and agent CLI helpers (`src/mcp-surface.ts`,
@@ -147,6 +150,10 @@ from a git tag) and is not committed.
   all authorization grants, while keeping registered clients. Thus an
   existing client keeps its ID, secret and live refresh token when the owner
   credential is unchanged.
+- Migration 19 (`oauth-client-secret-prefix`) losslessly prefixes legacy `r23`
+  unprefixed 43-char base64url SHA-256 `client_secret` digests with `sha256:`
+  without re-hashing them, restoring confidential `POST /token` refreshes while
+  skipping already-prefixed `r24+` digests and public clients.
 
 ## Confinement (`src/child-environment.ts`, `src/config.ts`, `src/process-sessions.ts`, `src/code-mode-executions.ts`, `src/local-agent-config.ts`, `src/local-agent-provider-registry.ts`, `src/local-agent-client.ts`, `src/roots.ts`, `src/workspaces.ts`, `src/pi-tools.ts`, `src/apply-patch.ts`, `src/artifact-tools.ts`, `src/server.ts`, `src/tool-surfaces/codex.ts`, `src/tool-surfaces/claude.ts`, `src/git-worktrees.ts`, `src/review-checkpoints.ts`, `src/local-agent-profiles.ts`, `src/workspace-web.ts`)
 

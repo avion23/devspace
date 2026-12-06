@@ -788,6 +788,138 @@ test("Migration 18 (oauth-hardening) hashes plaintext client secrets idempotentl
   assert.equal(versionRows[0]?.name, "oauth-hardening");
 });
 
+test("Migration 19 (oauth-client-secret-prefix) upgrades r23 unprefixed SHA-256 client secrets losslessly and restores POST /token refresh", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-migration19-"));
+  const config = oauthConfig(root);
+  const initial = await startOAuthServer(t, root, config);
+
+  const registration = await registerClient(initial.url, {
+    client_name: "r23 Confidential Client",
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "client_secret_post",
+  });
+
+  assert.equal(registration.status, 201);
+  const client = await parseResponse(registration, confidentialClientResponseSchema);
+  const liveRefreshToken = "r23-live-refresh-token-before-upgrade";
+  const seedStore = new SqliteOAuthStore(config.stateDir);
+  seedStore.saveRefreshToken(createHash("sha256").update(liveRefreshToken).digest("base64url"), {
+    clientId: client.client_id,
+    scopes: ["devspace"],
+    expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    resource: resourceUrl,
+  });
+  seedStore.close();
+  await initial.close();
+
+  const r23Digest = createHash("sha256").update(client.client_secret, "utf8").digest("base64url");
+  assert.equal(r23Digest.length, 43);
+
+  const r24SecretHash = hashClientSecret("r24-client-secret");
+  const legacy = openDatabase(config.stateDir);
+  const row = legacy.sqlite.prepare("select client_json from oauth_clients where client_id = ?").get(client.client_id);
+  assert.ok(row);
+  const clientJson = OAuthClientInformationFullSchema.parse(JSON.parse(String(row.client_json)));
+
+  legacy.sqlite
+    .prepare("update oauth_clients set client_json = ? where client_id = ?")
+    .run(JSON.stringify({ ...clientJson, client_secret: r23Digest }), client.client_id);
+
+  const insertClient = legacy.sqlite.prepare("insert into oauth_clients (client_id, client_json, issued_at) values (?, ?, ?)");
+  const now = Math.floor(Date.now() / 1000);
+
+  insertClient.run("already-prefixed", JSON.stringify({
+    client_id: "already-prefixed",
+    client_secret: r24SecretHash,
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "client_secret_post",
+  }), now);
+
+  insertClient.run("public-client", JSON.stringify({
+    client_id: "public-client",
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "none",
+  }), now);
+
+  insertClient.run("non-digest-secret", JSON.stringify({
+    client_id: "non-digest-secret",
+    client_secret: "short-non-43-char",
+    redirect_uris: [callbackUrl],
+    token_endpoint_auth_method: "client_secret_post",
+  }), now);
+
+  const migration18 = legacy.sqlite
+    .prepare("select version, name from devspace_schema_migrations where version = 18")
+    .get();
+
+  assert.equal(migration18?.name, "oauth-hardening");
+  legacy.sqlite.prepare("delete from devspace_schema_migrations where version = 19").run();
+  legacy.close();
+
+  const upgraded = await startOAuthServer(t, root, config);
+  const migrated = openDatabase(config.stateDir);
+
+  try {
+    const readSecret = (clientId: string): string | undefined => {
+      const clientRow = migrated.sqlite.prepare("select client_json from oauth_clients where client_id = ?").get(clientId);
+      assert.ok(clientRow);
+
+      return OAuthClientInformationFullSchema.parse(JSON.parse(String(clientRow.client_json))).client_secret;
+    };
+
+    const upgradedSecret = readSecret(client.client_id);
+    assert.equal(upgradedSecret, hashClientSecret(client.client_secret));
+    assert.ok(upgradedSecret?.startsWith("sha256:"));
+    assert.equal(upgradedSecret?.length, 50);
+    assert.equal(readSecret("already-prefixed"), r24SecretHash);
+    assert.equal(readSecret("public-client"), undefined);
+    assert.equal(readSecret("non-digest-secret"), "short-non-43-char");
+
+    const migration19 = migrated.sqlite
+      .prepare("select version, name from devspace_schema_migrations where version = 19")
+      .all();
+
+    assert.equal(migration19.length, 1);
+    assert.equal(migration19[0]?.name, "oauth-client-secret-prefix");
+
+    migrateDatabase(migrated.sqlite);
+    migrated.sqlite.prepare("delete from devspace_schema_migrations where version = 19").run();
+    migrateDatabase(migrated.sqlite);
+
+    assert.equal(readSecret(client.client_id), hashClientSecret(client.client_secret));
+    assert.equal(readSecret("already-prefixed"), r24SecretHash);
+    assert.equal(readSecret("public-client"), undefined);
+    assert.equal(readSecret("non-digest-secret"), "short-non-43-char");
+  } finally {
+    migrated.close();
+  }
+
+  const refreshResponse = await postForm(upgraded.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    client_secret: client.client_secret,
+    refresh_token: liveRefreshToken,
+    resource: resourceUrl,
+  });
+
+  assert.equal(refreshResponse.status, 200, await refreshResponse.clone().text());
+  const refreshedTokens = await parseResponse(refreshResponse, tokenPairResponseSchema);
+
+  const mcpResponse = await mcpInitialize(upgraded.url, refreshedTokens.access_token);
+  assert.equal(mcpResponse.status, 200, await mcpResponse.clone().text());
+
+  const wrongSecretResponse = await postForm(upgraded.url, "/token", {
+    grant_type: "refresh_token",
+    client_id: client.client_id,
+    client_secret: "wrong-client-secret",
+    refresh_token: refreshedTokens.refresh_token,
+    resource: resourceUrl,
+  });
+
+  assert.equal(wrongSecretResponse.status, 400);
+  assert.equal((await parseResponse(wrongSecretResponse, oauthErrorResponseSchema)).error, "invalid_client");
+});
+
 test("OAuth and debug HTTP logs do not leak plaintext secrets or tokens", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "devspace-oauth-log-leak-"));
 

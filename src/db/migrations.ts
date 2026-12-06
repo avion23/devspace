@@ -1,5 +1,10 @@
 import { transaction, type SqliteDatabase } from "./sqlite.js";
-import { hashClientSecret, isHashedClientSecret } from "../security.js";
+import {
+  CLIENT_SECRET_HASH_PREFIX,
+  hashClientSecret,
+  isHashedClientSecret,
+  isUnprefixedSha256Base64Url,
+} from "../security.js";
 
 interface Migration {
   version: number;
@@ -132,12 +137,18 @@ const migrations: Migration[] = [
     name: "oauth-hardening",
     up: migrateOAuthHardening,
   },
+  {
+    version: 19,
+    name: "oauth-client-secret-prefix",
+    up: migrateOAuthClientSecretPrefix,
+  },
 ];
 
 const FORK_MIGRATIONS = migrations.filter((migration) =>
   migration.name === "local-agent-sandbox-metadata"
   || migration.name === "local-agent-sandbox-exposure"
-  || migration.name === "oauth-hardening");
+  || migration.name === "oauth-hardening"
+  || migration.name === "oauth-client-secret-prefix");
 
 /**
  * Fork migrations follow upstream's, so a rebase onto a release with new
@@ -315,6 +326,34 @@ function migrateOAuthHardening(sqlite: SqliteDatabase): void {
     if (!value.client_secret || isHashedClientSecret(value.client_secret)) continue;
 
     value.client_secret = hashClientSecret(value.client_secret);
+    updateClient.run(JSON.stringify(value), client.client_id);
+  }
+}
+
+function migrateOAuthClientSecretPrefix(sqlite: SqliteDatabase): void {
+  migrateOAuthState(sqlite);
+
+  // SAFETY: These are the two non-null columns selected from oauth_clients.
+  const clients = sqlite.prepare("select client_id, client_json from oauth_clients").all() as Array<{
+    client_id: string;
+    client_json: string;
+  }>;
+
+  const updateClient = sqlite.prepare("update oauth_clients set client_json = ? where client_id = ?");
+
+  for (const client of clients) {
+    // SAFETY: Existing client JSON is written by the SDK's metadata schema.
+    const value = JSON.parse(client.client_json) as { client_secret?: string };
+
+    if (
+      !value.client_secret
+      || isHashedClientSecret(value.client_secret)
+      || !isUnprefixedSha256Base64Url(value.client_secret)
+    ) {
+      continue;
+    }
+
+    value.client_secret = `${CLIENT_SECRET_HASH_PREFIX}${value.client_secret}`;
     updateClient.run(JSON.stringify(value), client.client_id);
   }
 }
