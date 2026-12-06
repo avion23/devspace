@@ -112,7 +112,7 @@ export class WorkspaceActivityJournal {
 
   private openTurnId(workspaceId: string, now: Date): number | undefined {
     return this.store.hasWorkspace(workspaceId)
-      ? this.store.openTurn(workspaceId, now).id
+      ? this.store.openTurnId(workspaceId, now)
       : undefined;
   }
 
@@ -138,7 +138,7 @@ export class WorkspaceActivityJournal {
 
     const turnId = reviewRef
       ? this.store.closeTurn(outcome.workspaceId, reviewRef, completedAt).id
-      : outcome.turnId ?? this.store.openTurn(outcome.workspaceId, completedAt).id;
+      : outcome.turnId ?? this.store.openTurnId(outcome.workspaceId, completedAt);
 
     const resultSummary = outcome.result === undefined ? undefined : summarizeResult(outcome.result);
 

@@ -45,6 +45,22 @@ test("closing a turn deletes closed turns beyond maxTurns with their calls", asy
   assert.deepEqual(activity.listTurns("ws_cap").map((turn) => turn.sequence), [3, 2]);
 });
 
+test("open turns keep only the newest maxToolCallsPerTurn tool calls", async (t) => {
+  const { journal, activity } = await journalFixture(t, ["ws_open_cap"], undefined, undefined, 3);
+
+  for (let index = 1; index <= 5; index += 1) {
+    await call(journal, "read", { workspace_id: "ws_open_cap", path: `file-${index}.md` });
+  }
+
+  const [turn] = activity.listTurns("ws_open_cap");
+  assert.equal(turn?.status, "open");
+  assert.equal(turn?.toolCalls, 3);
+  assert.deepEqual(
+    activity.listToolCalls(turn!.id).map((entry) => (isJsonObject(entry.arguments) ? entry.arguments.path : undefined)),
+    ["file-3.md", "file-4.md", "file-5.md"],
+  );
+});
+
 test("card replays are recorded without closing the turn", async (t) => {
   const { journal, activity } = await journalFixture(t, ["ws_card"]);
 
@@ -188,12 +204,13 @@ async function journalFixture(
   workspaceIds: string[],
   onError?: (error: WireInput) => void,
   maxTurns?: number,
+  maxToolCallsPerTurn?: number,
 ) {
   const stateDir = await mkdtemp(join(tmpdir(), "devspace-activity-journal-test-"));
   const workspaces = new SqliteWorkspaceStore(stateDir);
 
   for (const id of workspaceIds) workspaces.createSession({ id, root: "/tmp/project" });
-  const activity = new WorkspaceActivityStore(stateDir, maxTurns);
+  const activity = new WorkspaceActivityStore(stateDir, maxTurns, maxToolCallsPerTurn);
   const journal = new WorkspaceActivityJournal(activity, onError);
   t.after(async () => {
     try {

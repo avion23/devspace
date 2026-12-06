@@ -1,5 +1,5 @@
 import { optionalFields } from "./json-value.js";
-import { and, asc, count, desc, eq, max, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, lte, max, sql } from "drizzle-orm";
 import { openDatabase, transaction, type DatabaseHandle } from "./db/client.js";
 import {
   workspaceSessions,
@@ -72,6 +72,8 @@ export interface RecordWorkspaceToolCall {
   durationMs: number;
 }
 
+export const DEFAULT_MAX_TOOL_CALLS_PER_TURN = 500;
+
 /**
  * SQLite persistence for workspace turns and the tool calls made in them.
  * A workspace has at most one open turn; a review checkpoint closes it.
@@ -79,7 +81,11 @@ export interface RecordWorkspaceToolCall {
 export class WorkspaceActivityStore {
   private readonly database: DatabaseHandle;
 
-  constructor(stateDir: string, private readonly maxTurns = Number.POSITIVE_INFINITY) {
+  constructor(
+    stateDir: string,
+    private readonly maxTurns = Number.POSITIVE_INFINITY,
+    private readonly maxToolCallsPerTurn = DEFAULT_MAX_TOOL_CALLS_PER_TURN,
+  ) {
     this.database = openDatabase(stateDir);
   }
 
@@ -91,32 +97,14 @@ export class WorkspaceActivityStore {
       .get() !== undefined;
   }
 
+  /** Returns the workspace's open turn ID without joining or locking unless a new turn must be created. */
+  openTurnId(workspaceId: string, now = new Date()): number {
+    return this.findOrCreateOpenTurnRow(workspaceId, now).id;
+  }
+
   /** Returns the workspace's open turn, starting the next one when none is open. */
   openTurn(workspaceId: string, now = new Date()): WorkspaceTurn {
-    const open = transaction(this.database.sqlite, () => {
-      const existing = this.findOpenTurnRow(workspaceId);
-
-      if (existing) return existing;
-
-      const previous = this.database.db
-        .select({ sequence: max(workspaceTurns.sequence) })
-        .from(workspaceTurns)
-        .where(eq(workspaceTurns.workspaceSessionId, workspaceId))
-        .get();
-
-      return this.database.db
-        .insert(workspaceTurns)
-        .values({
-          workspaceSessionId: workspaceId,
-          sequence: (previous?.sequence ?? 0) + 1,
-          status: "open",
-          startedAt: now.toISOString(),
-        })
-        .returning()
-        .get();
-    }, "immediate");
-
-    return this.withCallCounts(open);
+    return this.withCallCounts(this.findOrCreateOpenTurnRow(workspaceId, now));
   }
 
   currentTurn(workspaceId: string): WorkspaceTurn | undefined {
@@ -156,6 +144,8 @@ export class WorkspaceActivityStore {
         durationMs: input.durationMs,
       })
       .run();
+
+    this.pruneTurnToolCalls(input.turnId);
 
     return Number(inserted.lastInsertRowid);
   }
@@ -242,6 +232,59 @@ export class WorkspaceActivityStore {
         limit ?
       )
     `).run(workspaceId, workspaceId, this.maxTurns);
+  }
+
+  /** Keeps the newest `maxToolCallsPerTurn` tool calls in one turn. */
+  private pruneTurnToolCalls(turnId: number): void {
+    if (!Number.isFinite(this.maxToolCallsPerTurn) || this.maxToolCallsPerTurn <= 0) return;
+
+    const cutoff = this.database.db
+      .select({ id: workspaceTurnToolCalls.id })
+      .from(workspaceTurnToolCalls)
+      .where(eq(workspaceTurnToolCalls.turnId, turnId))
+      .orderBy(desc(workspaceTurnToolCalls.id))
+      .limit(1)
+      .offset(this.maxToolCallsPerTurn)
+      .get();
+
+    if (!cutoff) return;
+
+    this.database.db
+      .delete(workspaceTurnToolCalls)
+      .where(and(
+        eq(workspaceTurnToolCalls.turnId, turnId),
+        lte(workspaceTurnToolCalls.id, cutoff.id),
+      ))
+      .run();
+  }
+
+  private findOrCreateOpenTurnRow(workspaceId: string, now: Date): WorkspaceTurnRow {
+    const existing = this.findOpenTurnRow(workspaceId);
+
+    if (existing) return existing;
+
+    return transaction(this.database.sqlite, () => {
+      const existingInTx = this.findOpenTurnRow(workspaceId);
+
+      if (existingInTx) return existingInTx;
+
+      const previous = this.database.db
+        .select({ sequence: max(workspaceTurns.sequence) })
+        .from(workspaceTurns)
+        .where(eq(workspaceTurns.workspaceSessionId, workspaceId))
+        .get();
+
+      return this.database.db
+        .insert(workspaceTurns)
+        .values({
+          workspaceSessionId: workspaceId,
+          sequence: (previous?.sequence ?? 0) + 1,
+          status: "open",
+          startedAt: now.toISOString(),
+        })
+        .returning()
+        .get();
+    }, "immediate");
   }
 
   private findOpenTurnRow(workspaceId: string): WorkspaceTurnRow | undefined {

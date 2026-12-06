@@ -155,9 +155,12 @@ export function createServer(
   const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
   const codeModeExecutions = codeModeRegistry ? new CodeModeExecutions(codeModeRegistry, processSessions) : undefined;
   const toolActivities = new ToolActivityTracker();
-  const workspaceActivity = new WorkspaceActivityStore(config.stateDir, config.activity.maxTurns);
 
-  const workspaceActivityJournal = config.activity.enabled
+  const workspaceActivity = config.uiEnabled || config.activity.enabled
+    ? new WorkspaceActivityStore(config.stateDir, config.activity.maxTurns)
+    : undefined;
+
+  const workspaceActivityJournal = workspaceActivity && config.activity.enabled
     ? new WorkspaceActivityJournal(workspaceActivity, (error) => {
       logEvent(config.logging, "warn", "workspace_activity_journal_error", {
         error: error instanceof Error ? error.message : String(error),
@@ -404,11 +407,13 @@ export function createServer(
       ));
     });
 
-    app.use(WORKSPACE_WEB_PATH, createWorkspaceWebRouter({
-      config,
-      activity: workspaceActivity,
-      workspaces,
-    }));
+    if (workspaceActivity) {
+      app.use(WORKSPACE_WEB_PATH, createWorkspaceWebRouter({
+        config,
+        activity: workspaceActivity,
+        workspaces,
+      }));
+    }
   }
 
   const mcpJsonParser = express.json({ limit: MCP_JSON_BODY_LIMIT, inflate: false });
@@ -547,7 +552,7 @@ export function createServer(
         await codeModeExecutions?.shutdown();
         await toolActivities.waitForIdle();
         await processSessions.shutdown();
-        workspaceActivity.close();
+        workspaceActivity?.close();
         oauthProvider.close();
         workspaceStore.close?.();
       })();
