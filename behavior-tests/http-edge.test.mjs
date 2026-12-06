@@ -187,8 +187,11 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
     await client.close();
   }
 
+  const trailingSlashOffset = server.output.length;
+
   // Express routes "/mcp/" to the same handler, so it must get the verified
-  // body limit as well.
+  // body limit as well. The later assertions read the request log from a fixed
+  // offset, so wait for this request's own log line first.
   const trailingSlash = await fetch(`${server.url}/mcp/`, {
     method: "POST",
     headers: {
@@ -210,6 +213,8 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   });
 
   assert.equal(trailingSlash.status, 200, await trailingSlash.clone().text());
+
+  await waitForOutput(server, trailingSlashOffset, '"event":"http_request"');
 
   const longId = "i".repeat(200);
   const longMethod = "unknown.".repeat(30);
