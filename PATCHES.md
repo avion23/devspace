@@ -15,9 +15,17 @@ from a git tag) and is not committed.
   pnpm lock resolved, and ships in the package. `overrides.effect` pins
   `4.0.0-rc.112` (the version pnpm resolved), without which npm's root
   install fails with ERESOLVE (drizzle-orm's optional peer `effect>=4.0.0`).
-- `src/fork-revision.ts` holds the fork revision (`r23` until the next
+- `src/fork-revision.ts` holds the fork revision (`r24` until the next
   release); `devspace agents daemon status` reports
   `<package version>-<FORK_REVISION>`.
+- `r24` builds on `r23` with the first-principles security and maintainability
+  overhaul: shared confinement and safe filesystem/env helpers (`src/security.ts`),
+  shared MCP tool-surface and agent CLI helpers (`src/mcp-surface.ts`,
+  `src/agents-cli.ts`), `AsyncLocalStorage` `requestId` and `clientId` request
+  correlation (`src/logger.ts`), `oauth.refreshTokenGraceSeconds` defaulting to
+  `30`, `src/git.ts` timed-out subprocess error parsing (`code: null`), and
+  cross-platform `scripts/{release.sh,deploy.sh,smoke.mjs}` supporting both
+  Linux `systemd` and macOS `launchd` (`com.avion.devspace`).
 - `scripts/release.sh rN` cuts a release from a clean `main` equal to
   `origin/main`: bumps the revision in `src/fork-revision.ts` (and any
   `<version>-<revision>` string in `README.md` and this file), runs `npm ci`,
