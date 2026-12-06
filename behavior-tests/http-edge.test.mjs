@@ -213,7 +213,7 @@ async function startServer(t) {
     storage: { stateDir: join(root, "state") },
     workspaces: { allowedRoots: [workspace], worktreeRoot: join(root, "worktrees") },
     ui: { enabled: false },
-    logging: { level: "debug", format: "json", requests: true },
+    logging: { level: "info", format: "json", requests: true },
   }));
 
   const child = spawn(process.execPath, [join(REPO, "dist/cli.js"), "serve"], {
