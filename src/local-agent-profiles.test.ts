@@ -40,6 +40,18 @@ test("profiles may target a named provider instance", async (t) => {
   assert.equal(profilesWithNamedInstance[0]?.provider, "codex-work");
 });
 
+test("workspace agent profiles larger than 1 MiB are rejected before parsing", async (t) => {
+  const { workspaceRoot, enabledConfig } = await fixture(t);
+  const filePath = join(workspaceRoot, ".devspace", "agents", "oversized.md");
+  await writeFile(filePath, `${"x".repeat(1024 * 1024 + 1)}`);
+
+  await assert.rejects(
+    loadLocalAgentProfiles(enabledConfig, workspaceRoot),
+    (error: unknown) => error instanceof Error
+      && error.message === `Subagent profile exceeds 1 MiB: ${filePath}`,
+  );
+});
+
 test("no profiles load while subagents are disabled", async (t) => {
   const { configDir, workspaceRoot } = await fixture(t);
 

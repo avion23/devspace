@@ -79,6 +79,16 @@ test("workspace pages reject hosts outside the allowed hosts", async (t) => {
   assert.equal(response.statusCode, 403);
 });
 
+test("a malformed encoded session cookie is treated as absent", async (t) => {
+  const { baseUrl } = await startServer(t);
+  const response = await fetch(`${baseUrl}/web/login`, {
+    headers: { Cookie: "devspace_web_session=%ZZ" },
+  });
+
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /DevSpace/);
+});
+
 async function startServer(t: TestContext): Promise<{ baseUrl: string; root: string }> {
   const root = await mkdtemp(join(tmpdir(), "devspace-web-test-"));
   const stateDir = join(root, "state");

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants, type Stats } from "node:fs";
-import { access, lstat, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
-import { dirname, isAbsolute, relative, resolve } from "node:path";
+import { access, lstat, mkdir, open, realpath, rename, rm } from "node:fs/promises";
+import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 import { createTwoFilesPatch, FILE_HEADERS_ONLY } from "diff";
 
@@ -46,6 +46,8 @@ type StagedTextFile = TextFile | null;
 type FileIdentity = Pick<Stats, "dev" | "ino">;
 
 type FileIdentityReader = (path: string) => Promise<FileIdentity>;
+const PATCH_NO_FOLLOW = (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0);
+const PATCH_DIRECTORY_FLAGS = constants.O_RDONLY | (constants.O_DIRECTORY ?? 0) | (constants.O_NOFOLLOW ?? 0);
 
 function patchError(message: string): Error {
   return new Error(`Invalid patch: ${message}`);
@@ -217,7 +219,7 @@ async function resolveConfinedPath(root: string, input: string): Promise<string>
     throw patchError(`path must be relative to the workspace: ${input}`);
   }
 
-  const rootPath = await realpath(root);
+  const rootPath = root;
   const target = resolve(rootPath, input);
 
   if (!isInside(rootPath, target)) {
@@ -386,6 +388,7 @@ export async function isSamePatchFile(
 }
 
 export async function applyPatch(root: string, patch: string): Promise<ApplyPatchResult> {
+  const rootPath = await realpath(root);
   const actions = parsePatch(patch);
   const results: AppliedPatchFile[] = [];
   const patches: string[] = [];
@@ -393,7 +396,7 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
 
   const readStagedOptional = async (absolute: string, displayPath: string): Promise<StagedTextFile> => {
     if (staged.has(absolute)) return staged.get(absolute) ?? null;
-    const file = await readOptionalTextFile(absolute, displayPath);
+    const file = await readOptionalTextFile(rootPath, absolute, displayPath);
     staged.set(absolute, file);
 
     return file;
@@ -409,7 +412,7 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
 
   for (const action of actions) {
     if (action.kind === "add") {
-      const absolute = await resolveConfinedPath(root, action.path);
+      const absolute = await resolveConfinedPath(rootPath, action.path);
       const original = await readStagedOptional(absolute, action.path);
       staged.set(absolute, { content: action.content, mode: original?.mode });
       patches.push(unifiedFilePatch(action.path, action.path, original?.content ?? null, action.content));
@@ -417,7 +420,7 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
       continue;
     }
 
-    const absolute = await resolveConfinedPath(root, action.path);
+    const absolute = await resolveConfinedPath(rootPath, action.path);
     const file = await readStagedRequired(absolute, action.path);
 
     if (action.kind === "delete") {
@@ -430,7 +433,7 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
     const updated = applyHunks(action.path, file.content, action.hunks);
 
     if (action.moveTo) {
-      const destination = await resolveConfinedPath(root, action.moveTo);
+      const destination = await resolveConfinedPath(rootPath, action.moveTo);
       const samePatchFile = await isSamePatchFile(absolute, destination);
 
       if (!samePatchFile) await readStagedOptional(destination, action.moveTo);
@@ -449,11 +452,14 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
   }
 
   for (const [absolute, file] of staged) {
-    if (file) await writeTextFile(absolute, file.content, file.mode);
+    if (file) await writeTextFile(rootPath, absolute, file.content, file.mode);
   }
 
   for (const [absolute, file] of staged) {
-    if (!file) await rm(absolute, { force: true });
+    if (!file) {
+      await assertSafePatchParents(rootPath, absolute);
+      await rm(absolute, { force: true });
+    }
   }
 
   const unifiedPatch = patches.filter(Boolean).join("\n");
@@ -462,17 +468,31 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
   return { files: results, patch: unifiedPatch, ...stats };
 }
 
-async function readOptionalTextFile(absolute: string, displayPath: string): Promise<TextFile | null> {
+async function readOptionalTextFile(root: string, absolute: string, displayPath: string): Promise<TextFile | null> {
+  await assertSafePatchParents(root, absolute);
+
   if (!(await fileExists(absolute))) return null;
-  const metadata = await stat(absolute);
+  const checked = await lstat(absolute);
 
-  if (!metadata.isFile()) throw patchError(`path is not a regular file: ${displayPath}`);
+  if (!checked.isFile()) throw patchError(`path is not a regular file: ${displayPath}`);
 
-  return { content: await readUtf8Text(absolute, displayPath), mode: metadata.mode };
+  const fileHandle = await open(absolute, constants.O_RDONLY | PATCH_NO_FOLLOW);
+
+  try {
+    const metadata = await fileHandle.stat();
+
+    if (!metadata.isFile() || checked.dev !== metadata.dev || checked.ino !== metadata.ino) {
+      throw patchError(`path changed while it was being opened: ${displayPath}`);
+    }
+
+    return { content: await readUtf8Text(fileHandle, displayPath), mode: metadata.mode };
+  } finally {
+    await fileHandle.close();
+  }
 }
 
-async function readUtf8Text(absolute: string, displayPath: string): Promise<string> {
-  const bytes = await readFile(absolute);
+async function readUtf8Text(fileHandle: Awaited<ReturnType<typeof open>>, displayPath: string): Promise<string> {
+  const bytes = await fileHandle.readFile();
   let content: string;
 
   try {
@@ -486,16 +506,96 @@ async function readUtf8Text(absolute: string, displayPath: string): Promise<stri
   return content;
 }
 
-async function writeTextFile(destination: string, content: string, mode?: number): Promise<void> {
-  await mkdir(dirname(destination), { recursive: true });
+async function writeTextFile(root: string, destination: string, content: string, mode?: number): Promise<void> {
+  await ensurePatchDirectories(root, dirname(destination));
   const temporary = `${destination}.devspace-patch-${process.pid}-${randomUUID()}`;
 
   try {
-    await writeFile(temporary, content, mode === undefined ? undefined : { mode });
+    await assertSafePatchParents(root, temporary);
+    const fileHandle = await open(
+      temporary,
+      constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0),
+      mode,
+    );
+
+    try {
+      await fileHandle.writeFile(content);
+    } finally {
+      await fileHandle.close();
+    }
+
+    await assertSafePatchParents(root, destination);
     await replaceFile(temporary, destination, await fileExists(destination));
   } catch (error) {
     await rm(temporary, { force: true });
     throw error;
+  }
+}
+
+async function ensurePatchDirectories(root: string, directory: string): Promise<void> {
+  const relationship = relative(root, directory);
+  const parts = relationship ? relationship.split(/[\\/]/) : [];
+  let current = root;
+
+  for (const part of parts) {
+    await assertSafePatchDirectories(root, current);
+    current = resolve(current, part);
+
+    try {
+      await mkdir(current);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+
+    const checked = await lstat(current);
+
+    if (!checked.isDirectory()) throw patchError(`path parent is not a real directory: ${current}`);
+
+    const handle = await open(current, PATCH_DIRECTORY_FLAGS);
+
+    try {
+      const opened = await handle.stat();
+
+      if (!opened.isDirectory() || checked.dev !== opened.dev || checked.ino !== opened.ino) {
+        throw patchError(`path parent changed while it was being opened: ${current}`);
+      }
+    } finally {
+      await handle.close();
+    }
+  }
+}
+
+async function assertSafePatchParents(root: string, path: string): Promise<void> {
+  await assertSafePatchDirectories(root, dirname(path));
+}
+
+async function assertSafePatchDirectories(root: string, directory: string): Promise<void> {
+  const relationship = relative(root, directory);
+
+  if (relationship === ".." || relationship.startsWith(`..${sep}`) || isAbsolute(relationship)) {
+    throw patchError(`path escapes the workspace: ${directory}`);
+  }
+
+  const parts = relationship ? relationship.split(/[\\/]/) : [];
+  let current = root;
+  const directories = [root];
+
+  for (const part of parts) {
+    current = resolve(current, part);
+    directories.push(current);
+  }
+
+  for (const directory of directories) {
+    let metadata: Awaited<ReturnType<typeof lstat>>;
+
+    try {
+      metadata = await lstat(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+
+    if (!metadata.isDirectory()) throw patchError(`path parent is not a real directory: ${directory}`);
   }
 }
 

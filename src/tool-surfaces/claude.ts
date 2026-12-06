@@ -10,6 +10,7 @@ import {
   processToolResponse,
   registerProcessTools,
 } from "./codex.js";
+import { LOCAL_CALLER_ID } from "../process-sessions.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
@@ -221,7 +222,7 @@ function registerShellTool(context: ToolRegistrationContext): void {
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, working_directory, command, timeout }) => {
+    async ({ workspace_id, working_directory, command, timeout }, { authInfo }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const workingDirectory = working_directory;
@@ -242,6 +243,7 @@ function registerShellTool(context: ToolRegistrationContext): void {
 
           return processSessions.start({
             workspaceId,
+            callerId: authInfo?.clientId ?? LOCAL_CALLER_ID,
             command,
             cwd,
             workspaceRoot: workspace.root,

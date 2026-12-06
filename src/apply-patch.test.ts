@@ -15,6 +15,26 @@ test("replacing a file on Windows overwrites the existing destination", async (t
   assert.equal(await readFile(replacement, "utf8"), "new\n");
 });
 
+test("publishing an apply-patch replacement replaces a swapped symlink, not its outside target", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const root = await fixture(t);
+  const outside = await fixture(t, "devspace-apply-patch-race-outside-");
+  const destination = join(root, "target.txt");
+  const temporary = join(root, "replacement.tmp");
+  const outsideTarget = join(outside, "outside.txt");
+  await writeFile(destination, "checked file\n");
+  await writeFile(temporary, "replacement\n");
+  await writeFile(outsideTarget, "outside secret\n");
+
+  await rm(destination);
+  await symlink(outsideTarget, destination);
+  await replaceFile(temporary, destination, true);
+
+  assert.equal(await readFile(destination, "utf8"), "replacement\n");
+  assert.equal(await readFile(outsideTarget, "utf8"), "outside secret\n");
+});
+
 test("patch files are the same only when their paths share a file identity", async () => {
   const sameIdentity = async (): Promise<{ dev: number; ino: number }> => ({ dev: 1, ino: 2 });
 

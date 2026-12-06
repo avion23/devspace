@@ -4,6 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { loadConfig } from "./config.js";
 import { HeadTailBuffer, ProcessOwner, ProcessSessionManager } from "./process-sessions.js";
 
 const node = process.platform === "win32"
@@ -76,6 +77,36 @@ test("commands run with a non-interactive environment and workspace identity", a
   assert.match(environment.output, /1,dumb,cat,cat,cat,1,workspace-a,\/tmp\/devspace-workspace-a/);
 });
 
+test("a process started after environment-based server configuration does not inherit the owner token", async (t) => {
+  const manager = createManager(t);
+  const configDir = mkdtempSync(join(tmpdir(), "devspace-owner-env-test-"));
+  t.after(() => rmSync(configDir, { recursive: true, force: true }));
+  const previousToken = process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
+  const ownerToken = "owner-token-not-for-children";
+  process.env.DEVSPACE_OAUTH_OWNER_TOKEN = ownerToken;
+
+  try {
+    const config = loadConfig({
+      ...process.env,
+      DEVSPACE_CONFIG_DIR: configDir,
+      DEVSPACE_OAUTH_OWNER_TOKEN: ownerToken,
+    });
+    assert.equal(config.oauth.ownerToken, ownerToken);
+
+    const child = await manager.start({
+      workspaceId: "workspace-a",
+      cwd: process.cwd(),
+      command: `${node} -e "console.log(process.env.DEVSPACE_OAUTH_OWNER_TOKEN === undefined ? 'absent' : 'present')"`,
+      yieldTimeMs: 2_000,
+    });
+
+    assert.match(child.output, /absent/);
+  } finally {
+    if (previousToken === undefined) delete process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
+    else process.env.DEVSPACE_OAUTH_OWNER_TOKEN = previousToken;
+  }
+});
+
 test("a background session is only readable from its own workspace and reports completion", async (t) => {
   const manager = createManager(t);
 
@@ -107,6 +138,32 @@ test("a background session is only readable from its own workspace and reports c
 
   assert.equal(completed.running, false);
   assert.equal(completed.exitCode, 0);
+  assert.match(completed.output, /finished/);
+});
+
+test("process sessions are bound to the caller identity", async (t) => {
+  const manager = createManager(t);
+  const background = await manager.start({
+    workspaceId: "workspace-a",
+    callerId: "client-a",
+    cwd: process.cwd(),
+    command: `${node} -e "setTimeout(() => console.log('finished'), 100)"`,
+    yieldTimeMs: 5,
+  });
+
+  assert.ok(background.sessionId);
+  await assert.rejects(
+    manager.write({ workspaceId: "workspace-a", callerId: "client-b", sessionId: background.sessionId }),
+    /does not exist for this caller/,
+  );
+
+  const completed = await manager.write({
+    workspaceId: "workspace-a",
+    callerId: "client-a",
+    sessionId: background.sessionId,
+    yieldTimeMs: 2_000,
+  });
+  assert.equal(completed.running, false);
   assert.match(completed.output, /finished/);
 });
 

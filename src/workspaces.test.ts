@@ -97,6 +97,22 @@ test("workspace instruction symlinks cannot escape the workspace", {
   );
 });
 
+test("describing a workspace rejects a root symlink outside allowed roots", {
+  skip: platform() === "win32",
+}, async (t) => {
+  const context = await fixture(t);
+  const outsideRootLink = join(context.root, "outside-workspace");
+  await symlink(context.outsideRoot, outsideRootLink, "dir");
+
+  const description = await context.registry.describeWorkspace({
+    root: outsideRootLink,
+    mode: "checkout",
+  });
+
+  assert.equal(description.available, false);
+  if (!description.available) assert.match(description.reason, /outside allowed roots/);
+});
+
 test("opening a missing checkout creates its workspace root", async (t) => {
   const context = await fixture(t);
   const missingRoot = join(context.root, "missing", "workspace");

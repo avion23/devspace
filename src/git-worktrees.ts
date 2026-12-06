@@ -114,6 +114,7 @@ export async function createManagedWorktree(input: {
   const sourceRoot = await resolveGitRoot(sourcePath, input.config.allowedRoots);
   const baseRef = input.baseRef ?? "HEAD";
   const baseSha = await resolveBaseCommit(sourceRoot, baseRef);
+  if (input.branch) await validateBranch(sourceRoot, input.branch);
   const dirtySource = (await git(["status", "--porcelain=v1"], sourceRoot)).trim().length > 0;
 
   const worktreePath = managedWorktreePath({
@@ -542,8 +543,12 @@ async function assertGitRootAllowed(gitRoot: string, allowedRoots: string[]): Pr
 }
 
 async function resolveBaseCommit(sourceRoot: string, baseRef: string): Promise<string> {
+  if (!baseRef || baseRef.length > 256 || /[\0\r\n]/.test(baseRef)) {
+    throw new GitWorktreeError("GIT_INVALID_BASE_REF", "Git base refs must be at most 256 characters and contain no NUL or newline.");
+  }
+
   try {
-    return (await git(["rev-parse", "--verify", `${baseRef}^{commit}`], sourceRoot)).trim();
+    return (await git(["rev-parse", "--verify", "--end-of-options", `${baseRef}^{commit}`], sourceRoot)).trim();
   } catch  {
     if (baseRef === "HEAD") {
       throw new GitWorktreeError(
@@ -556,6 +561,18 @@ async function resolveBaseCommit(sourceRoot: string, baseRef: string): Promise<s
       "GIT_INVALID_BASE_REF",
       `Cannot open workspace in worktree mode because baseRef ${JSON.stringify(baseRef)} does not resolve to a commit.`,
     );
+  }
+}
+
+async function validateBranch(sourceRoot: string, branch: string): Promise<void> {
+  if (!branch || branch.length > 256 || branch.startsWith("-") || /[\0\r\n]/.test(branch)) {
+    throw new GitWorktreeError("GIT_WORKTREE_CREATE_FAILED", "Git branch names must be at most 256 characters, cannot start with '-', and cannot contain NUL or newline.");
+  }
+
+  try {
+    await git(["check-ref-format", "--branch", branch], sourceRoot);
+  } catch {
+    throw new GitWorktreeError("GIT_WORKTREE_CREATE_FAILED", `Invalid Git branch name: ${JSON.stringify(branch)}.`);
   }
 }
 

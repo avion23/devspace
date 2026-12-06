@@ -8,6 +8,7 @@ import { createConnection } from "node:net";
 import { fileURLToPath } from "node:url";
 import { matchError, Result, type Result as BetterResult } from "better-result";
 import type { AgentConfig } from "./config.js";
+import { childProcessEnvironment } from "./child-environment.js";
 import {
   AgentDaemonConfigChangedError,
   AgentDaemonInvalidResponseError,
@@ -724,7 +725,7 @@ export function localAgentDaemonEnvironment(
   configDir: string,
   env: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
-  return { ...env, DEVSPACE_CONFIG_DIR: configDir };
+  return childProcessEnvironment({ ...env, DEVSPACE_CONFIG_DIR: configDir });
 }
 
 export function daemonExecArgv(execArgv: readonly string[]): string[] {
