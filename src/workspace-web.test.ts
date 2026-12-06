@@ -19,10 +19,18 @@ test("workspace pages require an owner session", async (t) => {
 
   const api = await fetch(`${baseUrl}/web/api/workspaces`);
   assert.equal(api.status, 401);
+  assert.equal(api.headers.get("referrer-policy"), "no-referrer");
   assert.equal(api.headers.get("access-control-allow-origin"), null);
   const page = await fetch(`${baseUrl}/web/w/ws_web`, { redirect: "manual" });
   assert.equal(page.status, 303);
   assert.equal(page.headers.get("location"), "/web/login?next=%2Fweb%2Fw%2Fws_web");
+
+  const loginPage = await fetch(`${baseUrl}/web/login`);
+  assert.equal(loginPage.status, 200);
+  assert.equal(loginPage.headers.get("referrer-policy"), "no-referrer");
+  assert.match(loginPage.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+  assert.match(loginPage.headers.get("content-security-policy") ?? "", /base-uri 'none'/);
+  assert.match(loginPage.headers.get("content-security-policy") ?? "", /form-action 'self'/);
 
   const wrong = await login(baseUrl, "not-the-owner-token", sameOrigin);
   assert.equal(wrong.status, 401);
@@ -48,6 +56,22 @@ test("workspace pages require an owner session", async (t) => {
   const listed = await fetch(`${baseUrl}/web/api/workspaces`, { headers: { Cookie: session } });
   assert.equal(listed.status, 200);
   assert.equal(listed.headers.get("cache-control"), "no-store");
+  assert.equal(listed.headers.get("referrer-policy"), "no-referrer");
+
+  const webPage = await fetch(`${baseUrl}/web/`, { headers: { Cookie: session } });
+  assert.equal(webPage.status, 200);
+  assert.equal(webPage.headers.get("referrer-policy"), "no-referrer");
+  const scriptPath = (await webPage.text()).match(/src="([^"]+\.js)"/)?.[1];
+  assert.ok(scriptPath);
+  const webAsset = await fetch(`${baseUrl}${scriptPath}`);
+  assert.equal(webAsset.status, 200);
+  assert.equal(webAsset.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(webAsset.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(webAsset.headers.get("x-frame-options"), "DENY");
+  assert.match(webAsset.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+  assert.match(webAsset.headers.get("content-security-policy") ?? "", /base-uri 'none'/);
+  assert.match(webAsset.headers.get("content-security-policy") ?? "", /form-action 'self'/);
+
   // SAFETY: The surrounding checks or construction already match this type.
   const body = await listed.json() as { workspaces: Array<{ workspaceId: string; root: string }> };
   assert.deepEqual(body.workspaces.map((workspace) => workspace.workspaceId), ["ws_web"]);
@@ -96,6 +120,7 @@ async function startServer(t: TestContext): Promise<{ baseUrl: string; root: str
   const config = loadConfig(writeTestDevspaceConfig(join(root, "config"), {
     storage: { stateDir },
     workspaces: { allowedRoots: [root] },
+    ui: { enabled: true },
     logging: { level: "silent" },
   }));
 

@@ -276,9 +276,19 @@ function requestLogFields(req: Request, config: ServerConfig): JsonObject {
     host: req.header("host"),
     userAgent: req.header("user-agent"),
     origin: req.header("origin"),
-    referer: req.header("referer"),
+    referer: refererOrigin(req.header("referer")),
     contentLength: req.header("content-length"),
   };
+}
+
+function refererOrigin(referer: string | undefined): string | undefined {
+  if (!referer) return undefined;
+
+  try {
+    return new URL(referer).origin;
+  } catch {
+    return undefined;
+  }
 }
 
 function rpcRequestLogFields(body: WireInput): JsonObject {
@@ -287,9 +297,21 @@ function rpcRequestLogFields(body: WireInput): JsonObject {
   const request = body as { id?: unknown; method?: unknown };
 
   return {
-    rpcId: request.id,
-    rpcMethod: request.method,
+    rpcId: isJsonString(request.id) ? request.id.slice(0, 128) : isJsonNumber(request.id) ? request.id : undefined,
+    rpcMethod: isJsonString(request.method) ? request.method.slice(0, 128) : undefined,
   };
+}
+
+function bodyParserErrorStatus(error: Error): 400 | 413 | undefined {
+  const parserError = z.object({ type: z.string() }).passthrough().safeParse(error);
+
+  if (!parserError.success) return undefined;
+
+  if (parserError.data.type === "entity.too.large") return 413;
+
+  if (/^(entity|request|encoding|charset)\./.test(parserError.data.type)) return 400;
+
+  return undefined;
 }
 
 function nodeMcpResponse(response: globalThis.Response): globalThis.Response {
@@ -1077,14 +1099,32 @@ export interface CreateServerOptions {
   incomingArtifactAdapters?: readonly IncomingArtifactAdapter[];
 }
 
-// The SDK's createMcpExpressApp mounts express.json() with body-parser's
-// 100 KB default, which answers large tool calls (file writes, edits, long
-// stdin) with 413 PayloadTooLargeError. Same Host validation as the SDK,
-// larger body.
+// The MCP SDK's createMcpExpressApp puts its 16 MiB JSON parser before bearer
+// auth. Keep that limit for verified tokens only; public requests get 64 KiB.
 const MCP_JSON_BODY_LIMIT = "16mb"; // a 5 MiB file after JSON escaping
+const UNAUTHENTICATED_JSON_BODY_LIMIT = "64kb";
+const UNAUTHENTICATED_JSON_BODY_LIMIT_BYTES = 64 * 1024;
 
-function createMcpApp(host: string, allowedHosts: string[] | undefined): express.Express {
+function createMcpApp(
+  host: string,
+  allowedHosts: string[] | undefined,
+  oauthProvider: SingleUserOAuthProvider,
+): express.Express {
   const app = express();
+  app.disable("x-powered-by");
+
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Frame-Options", "DENY");
+    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    next();
+  });
+
+  app.use((_req, res, next) => {
+    res.locals.requestId = randomUUID();
+    next();
+  });
 
   if (allowedHosts) {
     app.use(hostHeaderValidation(allowedHosts));
@@ -1092,8 +1132,34 @@ function createMcpApp(host: string, allowedHosts: string[] | undefined): express
     app.use(localhostHostValidation());
   }
 
-  // After the Host check, so a disallowed Host is answered 403 without its body being read.
-  app.use(express.json({ limit: MCP_JSON_BODY_LIMIT }));
+  const unauthenticatedJsonParser = express.json({ limit: UNAUTHENTICATED_JSON_BODY_LIMIT });
+  const authenticatedJsonParser = express.json({ limit: MCP_JSON_BODY_LIMIT });
+
+  const parseUnauthenticatedJson = (req: Request, res: Response, next: NextFunction) => {
+    const contentLength = Number(req.header("content-length"));
+
+    if (req.is("application/json") && Number.isFinite(contentLength) && contentLength > UNAUTHENTICATED_JSON_BODY_LIMIT_BYTES) {
+      res.status(413).json({ error: "Payload too large" });
+
+      return;
+    }
+
+    unauthenticatedJsonParser(req, res, next);
+  };
+
+  // After Host validation, so a disallowed Host is answered 403 without its body being read.
+  app.use((req, res, next) => {
+    if (req.path !== "/mcp") return parseUnauthenticatedJson(req, res, next);
+
+    const token = req.header("authorization")?.match(/^Bearer\s+(\S+)/i)?.[1];
+
+    if (!token) return parseUnauthenticatedJson(req, res, next);
+
+    void oauthProvider.verifyAccessToken(token).then(
+      () => authenticatedJsonParser(req, res, next),
+      () => parseUnauthenticatedJson(req, res, next),
+    );
+  });
 
   return app;
 }
@@ -1108,8 +1174,6 @@ export function createServer(
   const allowedHosts = config.allowedHosts.includes("*")
     ? undefined
     : Array.from(new Set([config.host, ...config.allowedHosts]));
-
-  const app = createMcpApp(config.host, allowedHosts);
 
   const issuerUrl = new URL(config.publicBaseUrl);
   const mcpUrl = new URL("/mcp", config.publicBaseUrl);
@@ -1134,6 +1198,8 @@ export function createServer(
     requiredScopes: [config.oauth.scopes[0] ?? "devspace"],
     resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
   });
+
+  const app = createMcpApp(config.host, allowedHosts, oauthProvider);
 
   const workspaceStore = createWorkspaceStore(config.stateDir);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
@@ -1236,7 +1302,8 @@ export function createServer(
   }
 
   app.use((req, res, next) => {
-    const requestId = randomUUID();
+    // SAFETY: createMcpApp assigns the request ID before installing the parser and routes.
+    const requestId = res.locals.requestId as string;
     const startedAt = performance.now();
     const path = requestPath(req);
 
@@ -1244,7 +1311,6 @@ export function createServer(
       && (config.logging.assets || !path.startsWith("/mcp-app-assets"));
 
     let finished = false;
-    res.locals.requestId = requestId;
 
     if (shouldLogRequest) {
       logEvent(config.logging, "debug", "http_request_start", {
@@ -1318,6 +1384,7 @@ export function createServer(
     // SAFETY: Express overloads redirect(url) and redirect(status, url); both pass through.
     res.redirect = ((...args: [string] | [number, string]) => {
       const status = args.length === 2 ? args[0] : undefined;
+      // SAFETY: Express's redirect overloads end with the URL in either supported argument tuple.
       let url = args[args.length - 1] as string;
 
       try {
@@ -1363,11 +1430,13 @@ export function createServer(
     }),
   );
 
-  app.use(WORKSPACE_WEB_PATH, createWorkspaceWebRouter({
-    config,
-    activity: workspaceActivity,
-    workspaces,
-  }));
+  if (config.uiEnabled) {
+    app.use(WORKSPACE_WEB_PATH, createWorkspaceWebRouter({
+      config,
+      activity: workspaceActivity,
+      workspaces,
+    }));
+  }
 
   app.get("/healthz", (_req, res) => {
     res.json({ ok: true, name: "devspace" });
@@ -1441,6 +1510,28 @@ export function createServer(
     }
   });
 
+  app.use((_req, res) => {
+    res.status(404).json({ error: "Not found" });
+  });
+
+  app.use((error: Error, _req: Request, res: Response, next: NextFunction) => {
+    // SAFETY: createMcpApp assigns the request ID before installing the parser and routes.
+    const requestId = res.locals.requestId as string | undefined;
+    const parserStatus = bodyParserErrorStatus(error);
+    const status = parserStatus ?? 500;
+
+    logEvent(config.logging, "error", "http_request_error", {
+      requestId,
+      error: error instanceof Error ? error.stack ?? error.message : String(error),
+    });
+
+    if (res.headersSent) return next(error);
+
+    res.status(status).json({
+      error: status === 413 ? "Payload too large" : status === 400 ? "Bad request" : "Internal server error",
+    });
+  });
+
   let closePromise: Promise<void> | undefined;
 
   return {
@@ -1488,7 +1579,11 @@ if (await isMainModule()) {
     );
     console.log(`allowed roots: ${config.allowedRoots.join(", ")}`);
     console.log("auth: oauth owner-token flow required");
-    console.log(`workspace pages: ${workspaceWebUrl(config)} (sign in with the owner password)`);
+
+    if (config.uiEnabled) {
+      console.log(`workspace pages: ${workspaceWebUrl(config)} (sign in with the owner password)`);
+    }
+
     console.log(`logging: ${config.logging.level} ${config.logging.format}`);
     console.log(`request logging: ${config.logging.requests ? "enabled" : "disabled"}`);
     console.log(`asset logging: ${config.logging.assets ? "enabled" : "disabled"}`);
