@@ -9,14 +9,17 @@ import type {
   OAuthTokenRevocationRequest,
   OAuthTokens,
 } from "@modelcontextprotocol/sdk/shared/auth.js";
+import * as z from "zod/v4";
 import { checkResourceAllowed, resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
-import { SqliteOAuthClientsStore, SqliteOAuthStore } from "./oauth-store.js";
+import { SqliteOAuthClientsStore, SqliteOAuthStore, hashClientSecret, redirectUriAllowed } from "./oauth-store.js";
 
 export interface OAuthConfig {
   ownerToken: string;
   accessTokenTtlSeconds: number;
   refreshTokenTtlSeconds: number;
+  refreshTokenAbsoluteTtlSeconds?: number | null;
   refreshTokenGraceSeconds?: number;
+  maxRegisteredClients?: number;
   scopes: string[];
   allowedResourceUrls: string[];
   allowedRedirectHosts: string[];
@@ -29,6 +32,15 @@ interface AuthorizationCodeRecord {
 }
 
 const CODE_TTL_MS = 5 * 60 * 1000;
+const CONSENT_NONCE_TTL_MS = 10 * 60 * 1000;
+const FAILED_CONSENT_WINDOW_MS = 15 * 60 * 1000;
+const FAILED_CONSENT_LIMIT = 10;
+const FAILED_PASSWORD_DELAY_MS = 100;
+
+const authorizationConsentBodySchema = z.object({
+  consent_nonce: z.string().optional(),
+  owner_token: z.string().optional(),
+}).passthrough();
 
 function randomToken(): string {
   return randomBytes(32).toString("base64url");
@@ -55,12 +67,18 @@ function htmlEscape(value: string): string {
 function formHtml(params: {
   error?: string;
   clientName: string;
+  clientId: string;
+  redirectUris: string[];
   scopes: string[];
   resource?: URL;
   fields: Record<string, string | undefined>;
 }): string {
-  const scopeText = params.scopes.length > 0 ? params.scopes.join(" ") : "devspace";
+  const scopeText = params.scopes.length > 0 ? params.scopes.join(" ") : "None requested";
   const resourceText = params.resource?.href ?? "DevSpace MCP endpoint";
+
+  const redirectUris = params.redirectUris
+    .map((uri) => `<li>${htmlEscape(uri)}</li>`)
+    .join("");
 
   const error = params.error
     ? `<p class="error">${htmlEscape(params.error)}</p>`
@@ -99,7 +117,9 @@ function formHtml(params: {
       ${error}
       <dl>
         <dt>Client</dt><dd>${htmlEscape(params.clientName)}</dd>
-        <dt>Scope</dt><dd>${htmlEscape(scopeText)}</dd>
+        <dt>Client ID</dt><dd>${htmlEscape(params.clientId)}</dd>
+        <dt>Authorization code callback(s)</dt><dd><ul>${redirectUris}</ul></dd>
+        <dt>Scopes</dt><dd>${htmlEscape(scopeText)}</dd>
         <dt>Resource</dt><dd>${htmlEscape(resourceText)}</dd>
       </dl>
       <form method="post">
@@ -120,20 +140,31 @@ function requestedScopesAllowed(requested: string[], supported: string[]): boole
 export class SingleUserOAuthProvider implements OAuthServerProvider {
   readonly clientsStore: OAuthRegisteredClientsStore;
   private readonly codes = new Map<string, AuthorizationCodeRecord>();
+  private readonly authorizationNonces = new Map<string, AuthorizationCodeRecord>();
+  private readonly failedConsentAttempts = new Map<string, { startedAtMs: number; count: number }>();
   private readonly oauthStore: SqliteOAuthStore;
   private readonly resourceServerUrl: URL;
   private readonly allowedResourceUrls: Set<string>;
+  private readonly maxRegisteredClients: number;
+  private pendingClientRegistrations = 0;
 
   constructor(
     private readonly config: OAuthConfig,
     resourceServerUrl: URL,
     stateDir: string,
   ) {
+    this.maxRegisteredClients = config.maxRegisteredClients ?? 100;
     this.resourceServerUrl = resourceUrlFromServerUrl(resourceServerUrl);
     this.allowedResourceUrls = new Set(
       config.allowedResourceUrls.map((url) => resourceUrlFromServerUrl(url).href),
     );
-    this.oauthStore = new SqliteOAuthStore(stateDir, config.refreshTokenGraceSeconds ?? 0);
+    this.oauthStore = new SqliteOAuthStore(
+      stateDir,
+      config.refreshTokenGraceSeconds ?? 0,
+      this.maxRegisteredClients,
+    );
+    this.oauthStore.initializeRefreshTokenIssueTimes(config.refreshTokenTtlSeconds);
+    this.oauthStore.bindOwnerCredential(hashToken(config.ownerToken));
     this.clientsStore = new SqliteOAuthClientsStore(this.oauthStore, config.allowedRedirectHosts);
   }
 
@@ -142,6 +173,12 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     params: AuthorizationParams,
     res: Response,
   ): Promise<void> {
+    if (!redirectUriAllowed(params.redirectUri, this.config.allowedRedirectHosts)) {
+      res.status(400).send("Invalid redirect URI");
+
+      return;
+    }
+
     if (!params.resource || !this.isResourceAllowed(params.resource)) {
       throw new InvalidRequestError("Invalid or missing OAuth resource");
     }
@@ -151,35 +188,90 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     }
 
     if (res.req.method !== "POST") {
+      this.removeExpiredAuthorizationNonces(Date.now());
+      const nonce = randomToken();
+      this.authorizationNonces.set(nonce, {
+        clientId: client.client_id,
+        params,
+        expiresAtMs: Date.now() + CONSENT_NONCE_TTL_MS,
+      });
+
       res.status(200).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
           clientName: client.client_name ?? client.client_id,
-          scopes: params.scopes ?? this.config.scopes,
+          clientId: client.client_id,
+          redirectUris: client.redirect_uris,
+          scopes: params.scopes ?? [],
           resource: params.resource,
-          fields: authorizationFormFields(client, params),
+          fields: authorizationFormFields(client, params, nonce),
         }),
       );
 
       return;
     }
 
-    const providedToken = String(res.req.body?.owner_token ?? "");
+    if (!sameOriginConsentPost(res)) {
+      res.status(403).send("Cross-site authorization requests are not allowed");
+
+      return;
+    }
+
+    const consentBody = authorizationConsentBodySchema.safeParse(res.req.body);
+
+    if (!consentBody.success) {
+      res.status(400).send("Invalid authorization form");
+
+      return;
+    }
+
+    const nonce = consentBody.data.consent_nonce ?? "";
+    const nonceRecord = this.authorizationNonces.get(nonce);
+    const now = Date.now();
+
+    if (!nonceRecord || nonceRecord.expiresAtMs < now || !sameAuthorizationRequest(nonceRecord, client, params)) {
+      res.status(400).send("Authorization request expired or invalid; start authorization again");
+
+      return;
+    }
+
+    const ip = res.req.ip ?? res.req.socket.remoteAddress ?? "unknown";
+
+    if (this.isConsentIpBlocked(ip, now)) {
+      res.status(429).send("Too many failed authorization attempts; try again later");
+
+      return;
+    }
+
+    this.authorizationNonces.delete(nonce);
+    const providedToken = consentBody.data.owner_token ?? "";
 
     if (!safeEquals(providedToken, this.config.ownerToken)) {
+      this.recordFailedConsentAttempt(ip, now);
+      await new Promise<void>((resolve) => setTimeout(resolve, FAILED_PASSWORD_DELAY_MS));
+      const nextNonce = randomToken();
+      this.authorizationNonces.set(nextNonce, {
+        clientId: client.client_id,
+        params,
+        expiresAtMs: Date.now() + CONSENT_NONCE_TTL_MS,
+      });
       res.status(401).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
           error: "The Owner password was not accepted.",
           clientName: client.client_name ?? client.client_id,
-          scopes: params.scopes ?? this.config.scopes,
+          clientId: client.client_id,
+          redirectUris: client.redirect_uris,
+          scopes: params.scopes ?? [],
           resource: params.resource,
-          fields: authorizationFormFields(client, params),
+          fields: authorizationFormFields(client, params, nextNonce),
         }),
       );
 
       return;
     }
+
+    this.failedConsentAttempts.delete(ip);
 
     const code = `code-${randomUUID()}`;
     this.codes.set(code, {
@@ -235,7 +327,20 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     const refreshTokenHash = hashToken(refreshToken);
     const record = this.oauthStore.getRefreshToken(refreshTokenHash);
 
-    if (!record || record.clientId !== client.client_id || record.expiresAt < Math.floor(Date.now() / 1000)) {
+    const now = Math.floor(Date.now() / 1000);
+
+    if (!record || record.clientId !== client.client_id) {
+      throw new InvalidGrantError("Invalid refresh token");
+    }
+
+    const firstIssuedAt = record.firstIssuedAt ?? record.issuedAt ?? now;
+
+    if (
+      record.expiresAt < now
+      || (this.config.refreshTokenAbsoluteTtlSeconds != null
+        && firstIssuedAt + this.config.refreshTokenAbsoluteTtlSeconds < now)
+    ) {
+      this.oauthStore.deleteRefreshToken(refreshTokenHash);
       throw new InvalidGrantError("Invalid refresh token");
     }
 
@@ -260,6 +365,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       requestedScopes,
       resource ?? recordedResource,
       refreshTokenHash,
+      firstIssuedAt,
     );
   }
 
@@ -279,10 +385,45 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     };
   }
 
-  async revokeToken(_client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
+  async revokeToken(client: OAuthClientInformationFull, request: OAuthTokenRevocationRequest): Promise<void> {
     const hashed = hashToken(request.token);
-    this.oauthStore.deleteAccessToken(hashed);
-    this.oauthStore.deleteRefreshToken(hashed);
+
+    if (this.oauthStore.getAccessToken(hashed)?.clientId === client.client_id) {
+      this.oauthStore.deleteAccessToken(hashed);
+    }
+
+    if (this.oauthStore.getRefreshToken(hashed)?.clientId === client.client_id) {
+      this.oauthStore.deleteRefreshToken(hashed);
+    }
+  }
+
+  registeredClientCount(): number {
+    return this.oauthStore.getRegisteredClientCount();
+  }
+
+  reserveClientRegistration(): (() => void) | undefined {
+    if (this.registeredClientCount() + this.pendingClientRegistrations >= this.maxRegisteredClients) {
+      return undefined;
+    }
+
+    this.pendingClientRegistrations += 1;
+    let released = false;
+
+    return () => {
+      if (released) return;
+      released = true;
+      this.pendingClientRegistrations -= 1;
+    };
+  }
+
+  normalizeClientSecret(clientId: string, clientSecret: string | undefined): string | null | undefined {
+    const expected = this.oauthStore.getClient(clientId)?.client_secret;
+
+    if (!expected || !clientSecret) return undefined;
+
+    const digest = hashClientSecret(clientSecret);
+
+    return safeEquals(digest, expected) ? expected : null;
   }
 
   close(): void {
@@ -294,6 +435,36 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
       requestedResource: resource,
       configuredResource: this.resourceServerUrl,
     }) || this.allowedResourceUrls.has(resourceUrlFromServerUrl(resource).href);
+  }
+
+  private removeExpiredAuthorizationNonces(now: number): void {
+    for (const [nonce, record] of this.authorizationNonces) {
+      if (record.expiresAtMs < now) this.authorizationNonces.delete(nonce);
+    }
+  }
+
+  private isConsentIpBlocked(ip: string, now: number): boolean {
+    const attempt = this.failedConsentAttempts.get(ip);
+
+    if (!attempt || attempt.startedAtMs + FAILED_CONSENT_WINDOW_MS <= now) {
+      this.failedConsentAttempts.delete(ip);
+
+      return false;
+    }
+
+    return attempt.count >= FAILED_CONSENT_LIMIT;
+  }
+
+  private recordFailedConsentAttempt(ip: string, now: number): void {
+    const current = this.failedConsentAttempts.get(ip);
+
+    if (!current || current.startedAtMs + FAILED_CONSENT_WINDOW_MS <= now) {
+      this.failedConsentAttempts.set(ip, { startedAtMs: now, count: 1 });
+
+      return;
+    }
+
+    current.count += 1;
   }
 
   private validCodeRecord(
@@ -314,6 +485,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
     scopes: string[],
     resource?: URL,
     consumedRefreshTokenHash?: string,
+    firstIssuedAt?: number,
   ): OAuthTokens {
     const now = Math.floor(Date.now() / 1000);
     const accessToken = randomToken();
@@ -336,6 +508,8 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
           scopes,
           expiresAt: refreshExpiresAt,
           resource: resource?.href,
+          issuedAt: now,
+          firstIssuedAt: firstIssuedAt ?? now,
         },
       },
       consumedRefreshTokenHash,
@@ -358,6 +532,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
 function authorizationFormFields(
   client: OAuthClientInformationFull,
   params: AuthorizationParams,
+  nonce: string,
 ) {
   return {
     response_type: "code",
@@ -365,10 +540,46 @@ function authorizationFormFields(
     redirect_uri: params.redirectUri,
     code_challenge: params.codeChallenge,
     code_challenge_method: "S256",
-    scope: params.scopes?.join(" "),
+    scope: params.scopes?.length ? params.scopes.join(" ") : undefined,
     state: params.state,
     resource: params.resource?.href,
+    consent_nonce: nonce,
   };
+}
+
+function sameAuthorizationRequest(
+  record: AuthorizationCodeRecord,
+  client: OAuthClientInformationFull,
+  params: AuthorizationParams,
+): boolean {
+  return record.clientId === client.client_id
+    && record.params.redirectUri === params.redirectUri
+    && record.params.state === params.state
+    && record.params.codeChallenge === params.codeChallenge
+    && record.params.resource?.href === params.resource?.href
+    && sameStrings(record.params.scopes ?? [], params.scopes ?? []);
+}
+
+function sameStrings(left: string[], right: string[]): boolean {
+  return left.length === right.length && left.every((value, index) => value === right[index]);
+}
+
+function sameOriginConsentPost(res: Response): boolean {
+  const fetchSite = res.req.get("sec-fetch-site");
+  const origin = res.req.get("origin");
+
+  if (fetchSite && fetchSite !== "same-origin") return false;
+
+  if (!origin) return fetchSite === undefined;
+
+  try {
+    const requestOrigin = new URL(`${res.req.protocol}://${res.req.get("host")}`).origin;
+    const parsedOrigin = new URL(origin);
+
+    return parsedOrigin.origin === origin && parsedOrigin.origin === requestOrigin;
+  } catch {
+    return false;
+  }
 }
 
 function hashToken(token: string): string {

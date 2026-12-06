@@ -107,6 +107,11 @@ export const oauthClients = sqliteTable(
   },
 );
 
+export const oauthSettings = sqliteTable("oauth_settings", {
+  key: text("key").primaryKey(),
+  value: text("value").notNull(),
+});
+
 export const oauthAccessTokens = sqliteTable(
   "oauth_access_tokens",
   {
@@ -130,6 +135,8 @@ export const oauthRefreshTokens = sqliteTable(
     scopesJson: text("scopes_json").notNull(),
     expiresAt: integer("expires_at").notNull(),
     resource: text("resource"),
+    issuedAt: integer("issued_at"),
+    firstIssuedAt: integer("first_issued_at"),
   },
 );
 

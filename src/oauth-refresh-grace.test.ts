@@ -4,7 +4,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { AccessDeniedError, InvalidGrantError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { AccessDeniedError, InvalidGrantError, InvalidTokenError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import { SingleUserOAuthProvider } from "./oauth-provider.js";
 import type { OAuthConfig } from "./oauth-provider.js";
 import { SqliteOAuthStore } from "./oauth-store.js";
@@ -38,6 +38,14 @@ test("grace expiry is fixed at first rotation and never outlives the original TT
 
 test("grace reuse keeps the client, scope, and resource checks", async (t) => {
   await testGraceDoesNotRelaxRefreshPolicy(await fixture(t));
+});
+
+test("refresh-token absolute lifetime survives rotation and consumes an expired token", async (t) => {
+  await testAbsoluteLifetime(await fixture(t));
+});
+
+test("owner credential changes revoke grants while an unchanged credential preserves them", async (t) => {
+  await testOwnerCredentialBinding(await fixture(t));
 });
 
 async function fixture(t: TestContext): Promise<string> {
@@ -204,6 +212,72 @@ async function testGraceDoesNotRelaxRefreshPolicy(root: string): Promise<void> {
   }
 }
 
+async function testAbsoluteLifetime(root: string): Promise<void> {
+  const stateDir = join(root, "absolute-lifetime");
+  const config = { ...baseConfig, refreshTokenAbsoluteTtlSeconds: 10 };
+  const baseSeconds = 2_000_000_000;
+  setNowSeconds(baseSeconds);
+  const provider = new SingleUserOAuthProvider(config, serverUrl, stateDir);
+
+  try {
+    const { client, tokens } = await issueInitialTokens(provider);
+    const initialRefreshToken = tokens.refresh_token;
+    assert.equal(readRefreshFirstIssue(stateDir, initialRefreshToken), baseSeconds);
+
+    setNowSeconds(baseSeconds + 10);
+    const atBoundary = await provider.exchangeRefreshToken(client, initialRefreshToken);
+    const currentRefreshToken = atBoundary.refresh_token;
+    assert.ok(currentRefreshToken);
+    assert.equal(readRefreshFirstIssue(stateDir, currentRefreshToken), baseSeconds);
+
+    setNowSeconds(baseSeconds + 11);
+    await assert.rejects(provider.exchangeRefreshToken(client, currentRefreshToken), InvalidGrantError);
+    assert.equal(readRefreshExpiry(stateDir, currentRefreshToken), undefined, "an absolute-expired token is consumed");
+  } finally {
+    provider.close();
+    Date.now = realDateNow;
+  }
+}
+
+async function testOwnerCredentialBinding(root: string): Promise<void> {
+  const stateDir = join(root, "owner-binding");
+  const originalConfig = baseConfig;
+  const first = new SingleUserOAuthProvider(originalConfig, serverUrl, stateDir);
+  const { client, tokens } = await issueInitialTokens(first);
+  const originalRefreshToken = tokens.refresh_token;
+  first.close();
+
+  const sameCredential = new SingleUserOAuthProvider(originalConfig, serverUrl, stateDir);
+
+  let rotatedRefreshToken: string | undefined;
+
+  try {
+    assert.equal((await sameCredential.verifyAccessToken(tokens.access_token)).clientId, client.client_id);
+    const refreshed = await sameCredential.exchangeRefreshToken(client, originalRefreshToken);
+    assert.ok(refreshed.refresh_token);
+    rotatedRefreshToken = refreshed.refresh_token;
+  } finally {
+    sameCredential.close();
+  }
+
+  assert.ok(rotatedRefreshToken);
+
+  const changedCredential = new SingleUserOAuthProvider({
+    ...originalConfig,
+    ownerToken: "a-different-owner-credential-long-enough",
+  }, serverUrl, stateDir);
+
+  try {
+    await assert.rejects(changedCredential.verifyAccessToken(tokens.access_token), InvalidTokenError);
+    await assert.rejects(
+      changedCredential.exchangeRefreshToken(client, rotatedRefreshToken),
+      InvalidGrantError,
+    );
+  } finally {
+    changedCredential.close();
+  }
+}
+
 async function issueInitialTokens(provider: SingleUserOAuthProvider) {
   const client = await provider.clientsStore.registerClient?.({
     redirect_uris: [redirectUri],
@@ -233,6 +307,16 @@ function readRefreshExpiry(stateDir: string, token: string): number | undefined 
 
   try {
     return store.getRefreshToken(hashToken(token))?.expiresAt;
+  } finally {
+    store.close();
+  }
+}
+
+function readRefreshFirstIssue(stateDir: string, token: string): number | undefined {
+  const store = new SqliteOAuthStore(stateDir);
+
+  try {
+    return store.getRefreshToken(hashToken(token))?.firstIssuedAt;
   } finally {
     store.close();
   }

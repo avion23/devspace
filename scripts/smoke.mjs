@@ -82,11 +82,36 @@ async function authorize(server, issuer) {
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const resource = `${server.url}/mcp`;
+  const authorization = new URLSearchParams({
+    client_id: reg.client_id,
+    redirect_uri: redirect,
+    response_type: "code",
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    resource,
+    state: "s",
+    scope: "devspace",
+  });
+
+  const consent = await fetch(`${server.url}/authorize?${authorization}`);
+  const consentHtml = await consent.text();
+
+  ok(consent.status === 200, "GET /authorize renders consent");
+  const nonce = consentHtml.match(/name="consent_nonce" value="([^"]+)"/)?.[1];
+
+  if (!nonce) throw new Error("OAuth consent page did not include its nonce");
+
   const az = await fetch(`${server.url}/authorize`, {
     method: "POST",
     redirect: "manual",
-    body: new URLSearchParams({ client_id: reg.client_id, redirect_uri: redirect, response_type: "code", code_challenge: challenge, code_challenge_method: "S256", resource, state: "s", scope: "devspace", owner_token: server.owner }),
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      origin: server.url,
+      "sec-fetch-site": "same-origin",
+    },
+    body: new URLSearchParams({ ...Object.fromEntries(authorization), consent_nonce: nonce, owner_token: server.owner }),
   });
+
   const location = new URL(az.headers.get("location"));
   ok(location.searchParams.get("iss") === issuer, `authorization response carries iss=${location.searchParams.get("iss")}`);
   const token = await (await fetch(`${server.url}/token`, {

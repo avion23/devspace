@@ -184,7 +184,7 @@ test("a fork r22 database (sandbox migrations recorded as 7 and 8) opens and kee
   const history = new DatabaseSync(join(legacyDir, "devspace.sqlite"), { readOnly: true });
   const versions = history.prepare("select version from devspace_schema_migrations order by version").all().map((row) => row.version);
   history.close();
-  assert.deepEqual(versions, Array.from({ length: 17 }, (_, index) => index + 1));
+  assert.deepEqual(versions, Array.from({ length: 18 }, (_, index) => index + 1));
 });
 
 test("daemon ownership is a crash-released SQLite lock; DAEMON_BUSY round-trips", async (t) => {
