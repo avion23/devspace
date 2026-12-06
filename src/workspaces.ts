@@ -485,11 +485,16 @@ export class WorkspaceRegistry {
         "CLAUDE.md",
       );
 
-      if (await realpath(globalClaudeInstructions) !== canonicalGlobalClaudeInstructions) {
+      const resolvedGlobalClaudeInstructions = await realpath(globalClaudeInstructions);
+
+      if (resolvedGlobalClaudeInstructions !== canonicalGlobalClaudeInstructions) {
         throw new AccessDeniedError(`Path resolves outside allowed roots: ${inputPath}`);
       }
 
-      return { absolutePath: globalClaudeInstructions, ancestorRoot: dirname(globalClaudeInstructions) };
+      return {
+        absolutePath: resolvedGlobalClaudeInstructions,
+        ancestorRoot: dirname(resolvedGlobalClaudeInstructions),
+      };
     }
 
     try {
