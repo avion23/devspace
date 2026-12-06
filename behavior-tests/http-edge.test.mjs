@@ -103,10 +103,17 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
 
   const internalError = await fetch(`${server.url}/mcp-app-assets/%E0%A4%A`);
   const internalErrorBody = await internalError.text();
-  assert.equal(internalError.status, 500);
+  // Express reports an undecodable path as its own 400, without the error text.
+  assert.equal(internalError.status, 400);
+  assert.equal(internalErrorBody, '{"error":"Bad request"}');
   assert.match(internalError.headers.get("content-type") ?? "", /application\/json/);
-  assert.doesNotMatch(internalErrorBody, /URIError|node_modules|\/Users\//);
+
   assertSecurityHeaders(internalError);
+
+  const missingAsset = await fetch(`${server.url}/mcp-app-assets/missing-asset.js`);
+
+  assert.equal(missingAsset.status, 404);
+  assert.equal((await missingAsset.json()).error, "Not found");
 
   for (const path of ["/web", "/web/login", "/web/logout", "/web/anything"]) {
     const response = await fetch(`${server.url}${path}`);
@@ -124,7 +131,29 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   const webLogoutPost = await fetch(`${server.url}/web/logout`, { method: "POST" });
   assert.equal(webLogoutPost.status, 404);
 
-  const token = await getAccessToken(server);
+  const { token, clientId } = await getAccessToken(server);
+
+  // The SDK's own parameter errors used to redirect to any callback host.
+  for (const [callback, expected] of [["https://unlisted.example/cb", 400], ["http://127.0.0.1:9/cb", 302]]) {
+    const sdkError = await fetch(`${server.url}/authorize?${new URLSearchParams({
+      client_id: clientId,
+      redirect_uri: callback,
+      response_type: "token",
+      resource: `${server.url}/mcp`,
+    })}`, { redirect: "manual" });
+
+    assert.equal(sdkError.status, expected, await sdkError.clone().text());
+
+    if (expected === 302) {
+      const location = new URL(sdkError.headers.get("location"));
+
+      assert.equal(location.origin + location.pathname, callback);
+      assert.ok(location.searchParams.get("error"));
+      assert.equal(location.searchParams.get("iss"), `${server.url}/`);
+    } else {
+      assert.equal(sdkError.headers.get("location"), null);
+    }
+  }
 
   const authenticatedGet = await fetch(`${server.url}/mcp`, {
     headers: { Authorization: `Bearer ${token}` },
@@ -157,6 +186,30 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   } finally {
     await client.close();
   }
+
+  // Express routes "/mcp/" to the same handler, so it must get the verified
+  // body limit as well.
+  const trailingSlash = await fetch(`${server.url}/mcp/`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+      Accept: "application/json, text/event-stream",
+    },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "initialize",
+      params: {
+        protocolVersion: "2025-03-26",
+        capabilities: {},
+        clientInfo: { name: "http-edge-test", version: "1" },
+        _padding: "x".repeat(1024 * 1024),
+      },
+    }),
+  });
+
+  assert.equal(trailingSlash.status, 200, await trailingSlash.clone().text());
 
   const longId = "i".repeat(200);
   const longMethod = "unknown.".repeat(30);
@@ -295,8 +348,15 @@ async function getAccessToken(server) {
   });
   const authorizationPage = await fetch(authorizationPageUrl);
   assert.equal(authorizationPage.status, 200);
-  assertSecurityHeaders(authorizationPage);
-  const nonce = (await authorizationPage.text()).match(/name="consent_nonce" value="([^"]+)"/)?.[1];
+  // Browsers drop the Origin header under `no-referrer`, and they apply
+  // `form-action` to the redirect after the POST, so the consent page carries
+  // its own two headers; the other security headers are the same everywhere.
+  assert.equal(authorizationPage.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(authorizationPage.headers.get("referrer-policy"), "same-origin");
+  assert.equal(
+    authorizationPage.headers.get("content-security-policy"),
+    `frame-ancestors 'none'; base-uri 'none'; form-action 'self' ${new URL(redirect).origin}`,
+  );  const nonce = (await authorizationPage.text()).match(/name="consent_nonce" value="([^"]+)"/)?.[1];
 
   assert.match(authorizationPage.headers.get("content-type") ?? "", /text\/html/);
   assert.ok(nonce);
@@ -336,7 +396,9 @@ async function getAccessToken(server) {
 
   assert.equal(tokenResponse.status, 200);
 
-  return (await tokenResponse.json()).access_token;
+  const body = await tokenResponse.json();
+
+  return { token: body.access_token, clientId: client.client_id };
 }
 
 async function freePort() {

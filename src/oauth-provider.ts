@@ -37,6 +37,22 @@ const FAILED_CONSENT_WINDOW_MS = 15 * 60 * 1000;
 const FAILED_CONSENT_LIMIT = 10;
 const FAILED_PASSWORD_DELAY_MS = 100;
 
+// Every HTML page: no framing and no <base> hijack. Forms may only post back
+// to this origin; the consent page adds the one validated callback origin.
+export const PAGE_SECURITY_POLICY = "frame-ancestors 'none'; base-uri 'none'";
+
+function setConsentPageHeaders(res: Response, redirectUri: string): void {
+  // A browser applies form-action to the redirect that follows the POST, so the
+  // callback origin must be listed; `redirectUri` is allow-listed by the caller.
+  // Browsers omit the Origin header when the referrer policy is no-referrer,
+  // which would fail the same-origin check below.
+  res.setHeader("Referrer-Policy", "same-origin");
+  res.setHeader(
+    "Content-Security-Policy",
+    `${PAGE_SECURITY_POLICY}; form-action 'self' ${new URL(redirectUri).origin}`,
+  );
+}
+
 const authorizationConsentBodySchema = z.object({
   consent_nonce: z.string().optional(),
   owner_token: z.string().optional(),
@@ -196,6 +212,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         expiresAtMs: Date.now() + CONSENT_NONCE_TTL_MS,
       });
 
+      setConsentPageHeaders(res, params.redirectUri);
       res.status(200).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
@@ -255,6 +272,7 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
         params,
         expiresAtMs: Date.now() + CONSENT_NONCE_TTL_MS,
       });
+      setConsentPageHeaders(res, params.redirectUri);
       res.status(401).setHeader("Content-Type", "text/html; charset=utf-8");
       res.send(
         formHtml({
@@ -440,6 +458,10 @@ export class SingleUserOAuthProvider implements OAuthServerProvider {
   private removeExpiredAuthorizationNonces(now: number): void {
     for (const [nonce, record] of this.authorizationNonces) {
       if (record.expiresAtMs < now) this.authorizationNonces.delete(nonce);
+    }
+
+    for (const [ip, attempt] of this.failedConsentAttempts) {
+      if (attempt.startedAtMs + FAILED_CONSENT_WINDOW_MS <= now) this.failedConsentAttempts.delete(ip);
     }
   }
 

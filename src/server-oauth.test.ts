@@ -265,6 +265,39 @@ test("consent shows the exact client and callbacks and binds approval to a singl
   }
 });
 
+test("migration 18 recreates missing OAuth tables before hardening them", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-oauth-missing-tables-"));
+  const config = oauthConfig(root);
+
+  await (await startOAuthServer(t, root, config)).close();
+
+  const legacy = openDatabase(config.stateDir);
+
+  legacy.sqlite.prepare("delete from devspace_schema_migrations where version = 18").run();
+  legacy.sqlite.exec("drop table oauth_refresh_tokens; drop table oauth_clients;");
+  legacy.close();
+
+  const upgraded = await startOAuthServer(t, root, config);
+  const migrated = openDatabase(config.stateDir);
+
+  try {
+    const tables = migrated.sqlite
+      .prepare("select name from sqlite_master where type = 'table' and name like 'oauth_%' order by name")
+      .all();
+
+    assert.deepEqual(tables.map((row) => String(row.name)), [
+      "oauth_access_tokens",
+      "oauth_clients",
+      "oauth_refresh_tokens",
+      "oauth_settings",
+    ]);
+  } finally {
+    migrated.close();
+  }
+
+  assert.equal((await registerClient(upgraded.url, { redirect_uris: [callbackUrl] })).status, 201);
+});
+
 test("failed consent passwords are throttled per IP and client registration has a quota", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "devspace-oauth-throttle-"));
   const config = oauthConfig(root, { maxRegisteredClients: 1 });

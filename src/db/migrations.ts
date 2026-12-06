@@ -290,11 +290,9 @@ function migrateOAuthState(sqlite: SqliteDatabase): void {
 }
 
 function migrateOAuthHardening(sqlite: SqliteDatabase): void {
-  const refreshTokensTable = sqlite
-    .prepare("select 1 from sqlite_master where type = 'table' and name = 'oauth_refresh_tokens'")
-    .get();
-
-  if (!refreshTokensTable) return;
+  // A database can record the OAuth migration without its tables (an older or
+  // interrupted setup); create anything missing before altering them.
+  migrateOAuthState(sqlite);
 
   addColumnIfMissing(sqlite, "oauth_refresh_tokens", "issued_at", "integer");
   addColumnIfMissing(sqlite, "oauth_refresh_tokens", "first_issued_at", "integer");

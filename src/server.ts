@@ -39,7 +39,8 @@ import {
   requestPath,
 } from "./logger.js";
 import { readFileTool } from "./pi-tools.js";
-import { SingleUserOAuthProvider } from "./oauth-provider.js";
+import { PAGE_SECURITY_POLICY, SingleUserOAuthProvider } from "./oauth-provider.js";
+import { redirectUriAllowed } from "./oauth-store.js";
 import {
   compileMcpRegistrationSurface,
   createModernMcpServerAdapter,
@@ -317,6 +318,29 @@ function bodyParserErrorStatus(error: Error): 400 | 413 | undefined {
   if (/^(entity|request|encoding|charset)\./.test(parserError.data.type)) return 400;
 
   return undefined;
+}
+
+// Middleware errors such as a missing static file carry their own 4xx status.
+function clientErrorStatus(error: Error): number | undefined {
+  const clientError = z.object({ status: z.number().int() }).safeParse(error);
+
+  if (!clientError.success) return undefined;
+
+  const { status } = clientError.data;
+
+  return status >= 400 && status < 500 ? status : undefined;
+}
+
+function httpErrorLabel(status: number): string {
+  if (status === 413) return "Payload too large";
+
+  if (status === 400) return "Bad request";
+
+  if (status === 404) return "Not found";
+
+  if (status === 405) return "Method not allowed";
+
+  return status < 500 ? "Request failed" : "Internal server error";
 }
 
 function nodeMcpResponse(response: globalThis.Response): globalThis.Response {
@@ -1123,7 +1147,7 @@ function createMcpApp(
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
     res.setHeader("X-Frame-Options", "DENY");
-    res.setHeader("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    res.setHeader("Content-Security-Policy", `${PAGE_SECURITY_POLICY}; form-action 'self'`);
     next();
   });
 
@@ -1155,7 +1179,8 @@ function createMcpApp(
 
   // After Host validation, so a disallowed Host is answered 403 without its body being read.
   app.use((req, res, next) => {
-    if (req.path !== "/mcp") return parseUnauthenticatedJson(req, res, next);
+    // Express matches "/mcp" and "/mcp/" to app.all("/mcp", …) below.
+    if (req.path !== "/mcp" && req.path !== "/mcp/") return parseUnauthenticatedJson(req, res, next);
 
     const token = req.header("authorization")?.match(/^Bearer\s+(\S+)/i)?.[1];
 
@@ -1396,6 +1421,14 @@ export function createServer(
       try {
         const target = new URL(url, issuerUrl);
 
+        // The SDK's own parameter errors redirect before the provider has
+        // allow-listed the callback; never send a browser to an unlisted one.
+        if (target.origin !== issuerUrl.origin && !redirectUriAllowed(target.href, config.oauth.allowedRedirectHosts)) {
+          res.status(400).send("Invalid redirect URI");
+
+          return res;
+        }
+
         if (!target.searchParams.has("iss")) {
           target.searchParams.set("iss", issuerUrl.href);
           url = target.href;
@@ -1473,15 +1506,19 @@ export function createServer(
     res.sendStatus(204);
   });
 
-  app.use(
-    "/mcp-app-assets",
-    express.static(uiBuildDirectory(), {
-      immutable: true,
-      maxAge: "1y",
-      fallthrough: false,
-      setHeaders: setAssetHeaders,
-    }),
-  );
+  const serveAsset = express.static(uiBuildDirectory(), {
+    immutable: true,
+    maxAge: "1y",
+    fallthrough: false,
+    setHeaders: setAssetHeaders,
+  });
+
+  // send reports a missing asset as a bare ENOENT; answer it as the 404 it is.
+  app.use("/mcp-app-assets", (req, res, next) => {
+    serveAsset(req, res, (error) => next(
+      z.object({ code: z.literal("ENOENT") }).safeParse(error).success ? { status: 404 } : error,
+    ));
+  });
 
   if (config.uiEnabled) {
     app.use(WORKSPACE_WEB_PATH, createWorkspaceWebRouter({
@@ -1570,8 +1607,7 @@ export function createServer(
   app.use((error: Error, _req: Request, res: Response, next: NextFunction) => {
     // SAFETY: createMcpApp assigns the request ID before installing the parser and routes.
     const requestId = res.locals.requestId as string | undefined;
-    const parserStatus = bodyParserErrorStatus(error);
-    const status = parserStatus ?? 500;
+    const status = bodyParserErrorStatus(error) ?? clientErrorStatus(error) ?? 500;
 
     logEvent(config.logging, "error", "http_request_error", {
       requestId,
@@ -1580,9 +1616,7 @@ export function createServer(
 
     if (res.headersSent) return next(error);
 
-    res.status(status).json({
-      error: status === 413 ? "Payload too large" : status === 400 ? "Bad request" : "Internal server error",
-    });
+    res.status(status).json({ error: httpErrorLabel(status) });
   });
 
   let closePromise: Promise<void> | undefined;

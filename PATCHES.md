@@ -54,7 +54,9 @@ from a git tag) and is not committed.
   early Content-Length rejection; parser failures are returned as small JSON
   errors and never expose Express stacks or paths. Responses disable
   `x-powered-by` and carry the common content-type, referrer, framing, and
-  CSP headers.
+  CSP headers. `/mcp/` gets the same verified parser as `/mcp`. Errors
+  keep a middleware's own 4xx status (a missing static asset is 404, an
+  undecodable path 400) behind the same generic JSON labels.
 - Request logs retain only the Referer origin; client-controlled RPC IDs and
   methods are logged only as bounded strings or finite numbers. Workspace
   pages are not mounted unless `ui.enabled` is true.
@@ -111,10 +113,15 @@ from a git tag) and is not committed.
   `Sec-Fetch-Site`, when present, must be `same-origin`. A missing `Origin` is
   accepted only when `Sec-Fetch-Site` is also absent (treated as a
   non-browser client) and the POST presents a valid nonce; the owner password
-  alone never authorizes a request.
+  alone never authorizes a request. The consent page (and its password retry)
+  sets `Referrer-Policy: same-origin`, because browsers omit `Origin` under
+  `no-referrer`, and extends `form-action` with the validated callback
+  origin, because browsers apply it to the redirect that follows the POST.
+  The SDK's own parameter errors never redirect to a callback that is not
+  allow-listed; that case is a local 400.
 - Wrong consent passwords incur a fixed 100 ms delay and ten failures per IP
   block further approvals from that IP for the remainder of a 15-minute
-  window. Client registrations are capped by `oauth.maxRegisteredClients`
+  window; expired failure records are dropped together with expired nonces. Client registrations are capped by `oauth.maxRegisteredClients`
   (default 100); a full table returns 429 and logs a warning.
 - Confidential client secrets are returned only during registration and
   persisted as SHA-256 digests; token and revocation requests hash submitted
@@ -123,7 +130,9 @@ from a git tag) and is not committed.
   `oauth.refreshTokenAbsoluteTtlSeconds` is set (default `null`, retaining
   rolling lifetimes). Revocation only affects tokens owned by the requesting
   client.
-- Migration 18 (`oauth-hardening`) converts existing cleartext client secrets
+- Migration 18 (`oauth-hardening`) first recreates any missing OAuth table
+  (a database can record the original OAuth migration without its tables),
+  converts existing cleartext client secrets
   in place, adds refresh-token issuance timestamps and the owner-fingerprint
   setting. The first start initializes the fingerprint without revoking
   existing grants; a later start with a different owner credential deletes
