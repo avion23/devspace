@@ -9,7 +9,7 @@ scripts/deploy.sh <tag>
 ```
 
 `deploy.sh` clones the tag, builds it (`dist/` is not committed), installs the
-packed tarball globally, and restarts `devspace.service`. Without the service,
+packed tarball globally, and restarts the service (`devspace.service` on Linux via `systemd`, or `com.avion.devspace` on macOS via `launchd`). Without the service,
 do the same by hand: clone the tag, `npm ci --ignore-scripts`, `npm pack`,
 `npm i -g <tarball>`.
 

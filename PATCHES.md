@@ -15,7 +15,7 @@ from a git tag) and is not committed.
   pnpm lock resolved, and ships in the package. `overrides.effect` pins
   `4.0.0-rc.112` (the version pnpm resolved), without which npm's root
   install fails with ERESOLVE (drizzle-orm's optional peer `effect>=4.0.0`).
-- `src/fork-revision.ts` holds the fork revision (`r22` until the next
+- `src/fork-revision.ts` holds the fork revision (`r23` until the next
   release); `devspace agents daemon status` reports
   `<package version>-<FORK_REVISION>`.
 - `scripts/release.sh rN` cuts a release from a clean `main` equal to
