@@ -28,7 +28,13 @@ test("an empty config dir loads secure-by-default server config", (t) => {
   assert.equal(defaults.host, "127.0.0.1");
   assert.deepEqual(defaults.allowedRoots, [process.cwd()]);
   assert.deepEqual(defaults.allowedHosts, ["localhost", "127.0.0.1", "::1"]);
-  assert.equal(defaults.experimentalCodeMode, false);
+  assert.equal(defaults.experimentalCodeMode, true);
+  assert.deepEqual(defaults.processes, {
+    defaultExecYieldMs: 25_000,
+    defaultPollYieldMs: 25_000,
+    maxYieldMs: 55_000,
+    completedSessionTtlMs: 3_600_000,
+  });
   assert.equal(defaults.artifactsEnabled, false);
   assert.equal(defaults.subagents.enabled, false);
   assert.deepEqual(defaults.oauth.allowedResourceUrls, []);
@@ -40,10 +46,35 @@ test("an empty config dir loads secure-by-default server config", (t) => {
   assert.equal(defaults.logging.trustProxy, "loopback");
 });
 
-test("DEVSPACE_EXPERIMENTAL_CODE_MODE toggles experimental code mode", (t) => {
+test("tools.codeMode configures Code Mode and DEVSPACE_EXPERIMENTAL_CODE_MODE overrides it", (t) => {
   const { env } = serverConfigDir(t);
+  writeDevspaceConfig({ configVersion: 1, tools: { codeMode: false } }, env);
+  assert.equal(loadConfig(env).experimentalCodeMode, false);
   assert.equal(loadConfig({ ...env, DEVSPACE_EXPERIMENTAL_CODE_MODE: "1" }).experimentalCodeMode, true);
   assert.equal(loadConfig({ ...env, DEVSPACE_EXPERIMENTAL_CODE_MODE: "0" }).experimentalCodeMode, false);
+
+  writeDevspaceConfig({ configVersion: 1, tools: { codeMode: true } }, env);
+  assert.equal(loadConfig(env).experimentalCodeMode, true);
+  assert.equal(loadConfig({ ...env, DEVSPACE_EXPERIMENTAL_CODE_MODE: "0" }).experimentalCodeMode, false);
+});
+
+test("processes config overrides yield bounds and session TTL", (t) => {
+  const { env } = serverConfigDir(t);
+  writeDevspaceConfig({
+    configVersion: 1,
+    processes: {
+      defaultExecYieldMs: 30_000,
+      defaultPollYieldMs: 40_000,
+      maxYieldMs: 90_000,
+      completedSessionTtlMs: 120_000,
+    },
+  }, env);
+  assert.deepEqual(loadConfig(env).processes, {
+    defaultExecYieldMs: 30_000,
+    defaultPollYieldMs: 40_000,
+    maxYieldMs: 90_000,
+    completedSessionTtlMs: 120_000,
+  });
 });
 
 test("the config file and persisted auth configure the server, and the env owner token wins", (t) => {

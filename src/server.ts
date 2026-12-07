@@ -151,9 +151,24 @@ export function createServer(
   const workspaceStore = createWorkspaceStore(config.stateDir);
   const workspaces = new WorkspaceRegistry(config, workspaceStore);
   const reviewCheckpoints = createReviewCheckpointManager();
-  const processSessions = new ProcessSessionManager({ logDir: join(config.stateDir, "process-logs") });
-  const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
-  const codeModeExecutions = codeModeRegistry ? new CodeModeExecutions(codeModeRegistry, processSessions) : undefined;
+
+  const processSessions = new ProcessSessionManager({
+    logDir: join(config.stateDir, "process-logs"),
+    defaultExecYieldMs: config.processes.defaultExecYieldMs,
+    defaultPollYieldMs: config.processes.defaultPollYieldMs,
+    maxYieldMs: config.processes.maxYieldMs,
+    completedSessionTtlMs: config.processes.completedSessionTtlMs,
+  });
+
+  const codeModeExecutions = config.experimentalCodeMode
+    ? new CodeModeExecutions(processSessions, {
+        defaultExecYieldMs: config.processes.defaultExecYieldMs,
+        defaultPollYieldMs: config.processes.defaultPollYieldMs,
+        maxYieldMs: config.processes.maxYieldMs,
+        completedTtlMs: config.processes.completedSessionTtlMs,
+      })
+    : undefined;
+
   const toolActivities = new ToolActivityTracker();
 
   const workspaceActivity = config.uiEnabled || config.activity.enabled
@@ -179,7 +194,8 @@ export function createServer(
   );
 
   const compileModernSurface = (name: ToolSurfaceName) => {
-    const toolSurface = getToolSurface(config.experimentalCodeMode ? "codex" : name);
+    const toolSurface = getToolSurface(name);
+    const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
 
     const bind = compileMcpRegistrationSurface((target) => {
       registerMcpSurface(
@@ -549,8 +565,8 @@ export function createServer(
           });
         }
 
-        await codeModeExecutions?.shutdown();
         await toolActivities.waitForIdle();
+        await codeModeExecutions?.shutdown();
         await processSessions.shutdown();
         workspaceActivity?.close();
         oauthProvider.close();
@@ -585,6 +601,8 @@ export function formatStartupBanner(
       wildcardHostAllowed: config.allowedHosts.includes("*"),
       refreshTokenGraceSeconds: config.oauth.refreshTokenGraceSeconds ?? 0,
       uiEnabled: config.uiEnabled,
+      codeMode: config.experimentalCodeMode,
+      processes: config.processes,
       trustProxy: config.logging.trustProxy,
     });
   }
@@ -602,6 +620,8 @@ export function formatStartupBanner(
   }
 
   lines.push(`logging: ${config.logging.level} ${config.logging.format}`);
+  lines.push(`code mode: ${config.experimentalCodeMode ? "enabled" : "disabled"}`);
+  lines.push(`yield window: exec ${Math.round(config.processes.defaultExecYieldMs / 1_000)}s, poll ${Math.round(config.processes.defaultPollYieldMs / 1_000)}s, max ${Math.round(config.processes.maxYieldMs / 1_000)}s`);
   lines.push(`subagent providers: ${formatLocalAgentProviderStatusSummary(localAgentProviders)}`);
 
   if (extra?.bashDefaultTimeoutSeconds && extra?.bashMaxTimeoutSeconds) {

@@ -82,6 +82,8 @@ export interface ToolRegistrationContext {
   config: ServerConfig;
   workspaces: WorkspaceRegistry;
   processSessions: ProcessSessionManager;
+  /** True when tools are registered inside Code Mode rather than as top-level MCP tools. */
+  inCodeMode?: boolean;
 }
 
 export interface ToolInstructionContext {

@@ -53,6 +53,26 @@ test("oauth.allowedResourceUrls accepts HTTPS and loopback HTTP URLs only", () =
   }
 });
 
+test("processes config validates bounds and rejects defaults above maxYieldMs", () => {
+  const defaults = devspaceConfigSchema.parse({ configVersion: 1 }).processes;
+  assert.deepEqual(defaults, {
+    defaultExecYieldMs: 25_000,
+    defaultPollYieldMs: 25_000,
+    maxYieldMs: 55_000,
+    completedSessionTtlMs: 3_600_000,
+  });
+
+  assert.equal(devspaceConfigSchema.safeParse({
+    configVersion: 1,
+    processes: { defaultExecYieldMs: 60_000, maxYieldMs: 55_000 },
+  }).success, false);
+
+  assert.equal(devspaceConfigSchema.safeParse({
+    configVersion: 1,
+    processes: { defaultPollYieldMs: 60_000, maxYieldMs: 55_000 },
+  }).success, false);
+});
+
 test("the committed JSON schema matches the generated config schema", () => {
   const generatedSchema = `${JSON.stringify(devspaceConfigJsonSchema(), null, 2)}\n`;
 

@@ -10,7 +10,10 @@ import {
   processToolResponse,
   registerProcessTools,
 } from "./codex.js";
-import { LOCAL_CALLER_ID } from "../process-sessions.js";
+import {
+  CODE_MODE_MAX_PROCESS_YIELD_MS,
+  LOCAL_CALLER_ID,
+} from "../process-sessions.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
@@ -49,8 +52,6 @@ export function registerClaudeTools(context: ToolRegistrationContext): void {
   registerShellTool(context);
   registerProcessTools(context);
 }
-
-const CLAUDE_SHELL_DESCRIPTION = "Run a bash command in a workspace with the user's local permissions. Returns within 10 seconds with the output and exit status, or running=true and a session_id: poll it with write_stdin (send \\u0003 to cancel) instead of rerunning the command. The timeout is the execution deadline across all polls, not an HTTP wait.";
 
 function registerClaudeMutationTools(context: ToolRegistrationContext): void {
   const { server, config, workspaces } = context;
@@ -194,13 +195,20 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
 }
 
 function registerShellTool(context: ToolRegistrationContext): void {
-  const { server, config, workspaces, processSessions } = context;
+  const { server, config, workspaces, processSessions, inCodeMode = false } = context;
+  const maxYieldMs = inCodeMode ? CODE_MODE_MAX_PROCESS_YIELD_MS : config.processes.maxYieldMs;
+  const defaultExecSeconds = Math.round(config.processes.defaultExecYieldMs / 1_000);
+  const maxYieldSeconds = Math.round(maxYieldMs / 1_000);
+
+  const description = inCodeMode
+    ? "Run a bash command in a workspace with the user's local permissions. Inside execute(), runs synchronously until exit (up to timeout) unless yield_time_ms is set. Pass yield_time_ms (e.g. 0) only for background/interactive processes, then poll with write_stdin."
+    : `Run a bash command in a workspace with the user's local permissions. Returns within ${defaultExecSeconds} seconds by default (max ${maxYieldSeconds} seconds via yield_time_ms) with the output and exit status, or running=true and a session_id: poll it with write_stdin (send \\u0003 to cancel) instead of rerunning the command. The timeout is the execution deadline across all polls, not an HTTP wait.`;
 
   server.registerTool(
     toolNames.shell,
     {
       title: "Bash",
-      description: CLAUDE_SHELL_DESCRIPTION,
+      description,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         command: z
@@ -218,14 +226,26 @@ function registerShellTool(context: ToolRegistrationContext): void {
           .max(BASH_TOOL_MAX_TIMEOUT_SECONDS)
           .optional()
           .describe(`Execution deadline in seconds, kept across write_stdin polls. Defaults to ${BASH_TOOL_DEFAULT_TIMEOUT_SECONDS}, max ${BASH_TOOL_MAX_TIMEOUT_SECONDS}.`),
+        yield_time_ms: z
+          .number()
+          .int()
+          .min(0)
+          .max(maxYieldMs)
+          .optional()
+          .describe(
+            inCodeMode
+              ? `Optional milliseconds to wait before returning a running session. Omit to wait synchronously until completion (max ${maxYieldMs}).`
+              : `Milliseconds to wait before returning a running session. Defaults to ${config.processes.defaultExecYieldMs}, maximum ${maxYieldMs}.`,
+          ),
       },
       outputSchema: processOutputSchema(),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, working_directory, command, timeout }, { authInfo }) => {
+    async ({ workspace_id, working_directory, command, timeout, yield_time_ms }, { authInfo }) => {
       const startedAt = performance.now();
       const workspaceId = workspace_id;
       const workingDirectory = working_directory;
+      const yieldTimeMs = yield_time_ms;
 
       const snapshot = await runLoggedToolOperation(
         config,
@@ -247,6 +267,7 @@ function registerShellTool(context: ToolRegistrationContext): void {
             command,
             cwd,
             workspaceRoot: workspace.root,
+            yieldTimeMs,
             timeoutSeconds: timeout ?? BASH_TOOL_DEFAULT_TIMEOUT_SECONDS,
             errorOnFailure: true,
             // The tool is named bash: run bash, not the user's login $SHELL.

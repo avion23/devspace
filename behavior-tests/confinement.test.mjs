@@ -235,6 +235,7 @@ async function startServer(t, { codeMode = false } = {}) {
     server: { ...defaults.server, host: "127.0.0.1", port: 1 },
     workspaces: { ...defaults.workspaces, allowedRoots: [project], worktreeRoot: join(root, "worktrees") },
     storage: { ...defaults.storage, stateDir: join(root, "state") },
+    tools: { ...defaults.tools, codeMode },
     logging: { ...defaults.logging, level: "silent" },
   }, { DEVSPACE_CONFIG_DIR: configDir });
   const config = loadConfig();

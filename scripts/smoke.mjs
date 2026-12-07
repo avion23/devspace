@@ -131,20 +131,19 @@ function checkResultText(result, label) {
   ok(body.length > 0 && result.structuredContent?.result === body, `${label}: structuredContent.result carries the text (${body.length}B)`);
 }
 
-async function pollToExit(client, workspaceId, first) {
+async function pollExecutionToExit(client, workspaceId, first) {
   let state = first.structuredContent;
-  let output = text(first);
-  let maxResponseChars = output.length;
   let polls = 0;
   while (state?.running) {
-    const poll = await client.callTool({ name: "write_stdin", arguments: { workspace_id: workspaceId, session_id: state.session_id } }, undefined, { timeout: 120_000 });
-    const polled = text(poll);
-    output += polled;
-    maxResponseChars = Math.max(maxResponseChars, polled.length);
+    const poll = await client.callTool(
+      { name: "poll_execution", arguments: { workspace_id: workspaceId, execution_id: state.execution_id, yield_time_ms: 10_000 } },
+      undefined,
+      { timeout: 120_000 },
+    );
     state = poll.structuredContent;
     polls++;
   }
-  return { state, output, maxResponseChars, polls };
+  return { state, polls };
 }
 
 async function checkTools(server, repo, issuer) {
@@ -165,43 +164,87 @@ async function checkTools(server, repo, issuer) {
   const second = await connect();
   try {
     const tools = (await first.listTools()).tools.map((tool) => tool.name);
-    ok(["read", "write", "edit", "bash", "exec_command", "write_stdin"].every((name) => tools.includes(name)), `tools: ${tools.join(",")}`);
+    ok(["open_workspace", "execute", "poll_execution", "cancel_execution", "show_changes"].every((name) => tools.includes(name)), `tools: ${tools.join(",")}`);
     const opened = await first.callTool({ name: "open_workspace", arguments: { path: repo } });
     const workspaceId = opened.structuredContent?.workspace_id;
-    ok(Boolean(workspaceId), `open_workspace returns ${workspaceId}`);
+    const toolSignatures = opened.structuredContent?.code_mode?.tool_signatures ?? "";
+    ok(Boolean(workspaceId) && toolSignatures.includes("bash(") && toolSignatures.includes("read("), `open_workspace returns ${workspaceId} with Code Mode signatures`);
+
     // 1 MB of JSON-escaped content: over body-parser's 100 KB default.
     const content = "hello \"world\"\n".repeat(75_000);
-    const written = await second.callTool({ name: "write", arguments: { workspace_id: workspaceId, path: "a.txt", content } });
-    ok(!written.isError && readFileSync(join(repo, "a.txt"), "utf8") === content, `second client writes ${content.length} chars (stateless transport, 16 MB body limit)`);
-    checkResultText(await first.callTool({ name: "read", arguments: { workspace_id: workspaceId, path: "a.txt", limit: 3 } }), "read");
+    const written = await second.callTool({
+      name: "execute",
+      arguments: {
+        workspace_id: workspaceId,
+        code: `await tools.write({ path: "a.txt", content: ${JSON.stringify(content)} }); return (await tools.read({ path: "a.txt", limit: 3 })).result;`,
+      },
+    });
+    ok(
+      written.structuredContent?.status === "completed"
+      && readFileSync(join(repo, "a.txt"), "utf8") === content
+      && String(written.structuredContent?.value ?? "").includes('hello "world"'),
+      `second client writes ${content.length} chars and reads back via execute (stateless transport, 16 MB body limit)`,
+    );
+
+    const syncBash = await first.callTool({
+      name: "execute",
+      arguments: {
+        workspace_id: workspaceId,
+        code: `return await tools.bash({ command: "echo sync-ok && sleep 0.2" });`,
+      },
+    }, undefined, { timeout: 120_000 });
+    ok(
+      syncBash.structuredContent?.status === "completed"
+      && String(syncBash.structuredContent?.value?.result ?? "").includes("sync-ok")
+      && syncBash.structuredContent?.calls?.length === 1,
+      "Code Mode bash runs synchronously in 1 call",
+    );
 
     let started = Date.now();
-    const long = await first.callTool({ name: "exec_command", arguments: { workspace_id: workspaceId, cmd: "echo start; sleep 15; echo done" } }, undefined, { timeout: 120_000 });
-    let seconds = (Date.now() - started) / 1000;
-    ok(seconds <= 13 && long.structuredContent?.running === true, `exec_command yields in ${seconds.toFixed(1)}s with running=true`);
-    checkResultText(long, "exec_command");
-    let polled = await pollToExit(first, workspaceId, long);
-    // A process that prints its last line just before exit hands it to an
-    // earlier poll; judge the whole poll sequence, not the exit poll.
-    ok(polled.output.includes("done") && polled.state.exit_code === 0, `write_stdin polls to exit 0 (${polled.polls} polls)`);
+    const long = await first.callTool({
+      name: "execute",
+      arguments: {
+        workspace_id: workspaceId,
+        yield_time_ms: 1500,
+        code: `return await tools.exec_command({ cmd: "echo start; sleep 3; echo done" });`,
+      },
+    }, undefined, { timeout: 120_000 });
+    const seconds = (Date.now() - started) / 1000;
+    ok(seconds <= 5 && long.structuredContent?.running === true, `execute yields in ${seconds.toFixed(1)}s with running=true`);
+    const polled = await pollExecutionToExit(first, workspaceId, long);
+    ok(
+      polled.state?.status === "completed"
+      && String(polled.state?.value?.result ?? "").includes("done")
+      && polled.state?.value?.exit_code === 0
+      && polled.state?.calls?.map((c) => c.tool).join(",") === "exec_command",
+      `poll_execution waits for synchronous inner command (${polled.polls} poll(s), 0 write_stdin polls)`,
+    );
 
-    started = Date.now();
-    const bash = await first.callTool({ name: "bash", arguments: { workspace_id: workspaceId, command: "sleep 12; echo bash-done" } }, undefined, { timeout: 120_000 });
-    seconds = (Date.now() - started) / 1000;
-    ok(seconds <= 13 && bash.structuredContent?.running === true, `bash yields in ${seconds.toFixed(1)}s with running=true`);
-    polled = await pollToExit(first, workspaceId, bash);
-    ok(polled.output.includes("bash-done") && polled.state.exit_code === 0, "bash session polls to exit 0");
+    const timedOut = await first.callTool({
+      name: "execute",
+      arguments: {
+        workspace_id: workspaceId,
+        code: `try { await tools.bash({ command: "sleep 60", timeout: 2 }); return "unexpected-ok"; } catch (e) { return String(e); }`,
+      },
+    }, undefined, { timeout: 120_000 });
+    ok(
+      timedOut.structuredContent?.status === "completed"
+      && /timed out after 2 seconds/i.test(String(timedOut.structuredContent?.value ?? "")),
+      "bash timeout is enforced inside Code Mode",
+    );
 
-    const timedOut = await first.callTool({ name: "bash", arguments: { workspace_id: workspaceId, command: "sleep 60", timeout: 2 } }, undefined, { timeout: 120_000 });
-    polled = await pollToExit(first, workspaceId, timedOut);
-    ok(polled.state.timed_out === true, "bash timeout is enforced across polls");
-
-    const big = await first.callTool({ name: "exec_command", arguments: { workspace_id: workspaceId, cmd: "seq -f '%.0f' 1 1000000" } }, undefined, { timeout: 120_000 });
-    polled = await pollToExit(first, workspaceId, big);
-    const logPath = polled.output.match(/logged at (\S+?);/)?.[1];
-    ok(polled.maxResponseChars < 20_000, `large output bounded to ${polled.maxResponseChars} chars per response`);
+    const big = await first.callTool({
+      name: "execute",
+      arguments: {
+        workspace_id: workspaceId,
+        code: `return await tools.exec_command({ cmd: "seq -f '%.0f' 1 1000000" });`,
+      },
+    }, undefined, { timeout: 120_000 });
+    const bigResult = String(big.structuredContent?.value?.result ?? "");
+    const logPath = bigResult.match(/logged at (\S+?);/)?.[1];
+    ok(bigResult.length < 20_000, `large output bounded to ${bigResult.length} chars`);
     ok(Boolean(logPath) && existsSync(logPath) && readFileSync(logPath, "utf8").trim().split("\n").length === 1_000_000, `full output kept in ${logPath}`);
-    ok(polled.output.includes("1000000"), "tail of large output present");
+    ok(bigResult.includes("1000000"), "tail of large output present");
     return { token, workspaceId };
   } finally {
     await first.close();
@@ -222,7 +265,11 @@ async function checkShutdown(server, token, workspaceId) {
     request.on("error", (error) => resolveCall({ status: error.code }));
     request.end(body);
   });
-  const inFlight = rpc(1, "exec_command", { workspace_id: workspaceId, cmd: "sleep 20" });
+  const inFlight = rpc(1, "execute", {
+    workspace_id: workspaceId,
+    yield_time_ms: 5000,
+    code: 'return await tools.exec_command({ cmd: "sleep 20" });',
+  });
   await sleep(1500);
   const signalled = Date.now();
   server.child.kill("SIGTERM");

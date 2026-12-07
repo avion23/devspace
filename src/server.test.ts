@@ -288,12 +288,12 @@ test("model-facing tool schemas use snake_case recursively", async (t) => {
   }
 });
 
-test("Codex process tools bound model-facing yield windows to 12 seconds", async (t) => {
-  const context = await fixture(t, { surface: "codex", uiEnabled: false });
-  const tools = await context.client.listTools();
+test("process tools bound model-facing yield windows to configured maxYieldMs (default 55 seconds)", async (t) => {
+  const defaultContext = await fixture(t, { surface: "codex", uiEnabled: false });
+  const defaultTools = await defaultContext.client.listTools();
 
   for (const toolName of ["exec_command", "write_stdin"] as const) {
-    const tool = tools.tools.find(({ name }) => name === toolName);
+    const tool = defaultTools.tools.find(({ name }) => name === toolName);
 
     // SAFETY: The surrounding checks or construction already match this type.
     const yieldSchema = tool?.inputSchema?.properties?.yield_time_ms as {
@@ -301,9 +301,74 @@ test("Codex process tools bound model-facing yield windows to 12 seconds", async
       description?: string;
     } | undefined;
 
-    assert.equal(yieldSchema?.maximum, 12_000);
-    assert.match(yieldSchema?.description ?? "", /maximum 12000/i);
+    assert.equal(yieldSchema?.maximum, 55_000);
+    assert.match(yieldSchema?.description ?? "", /maximum 55000/i);
   }
+
+  const customContext = await fixture(t, {
+    surface: "claude",
+    uiEnabled: false,
+    processes: { defaultExecYieldMs: 15_000, defaultPollYieldMs: 20_000, maxYieldMs: 40_000 },
+  });
+
+  const customTools = await customContext.client.listTools();
+  const bashTool = customTools.tools.find(({ name }) => name === "bash");
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const bashYieldSchema = bashTool?.inputSchema?.properties?.yield_time_ms as {
+    maximum?: number;
+    description?: string;
+  } | undefined;
+
+  assert.equal(bashYieldSchema?.maximum, 40_000);
+  assert.match(bashYieldSchema?.description ?? "", /Defaults to 15000, maximum 40000/);
+});
+
+test("Code Mode preserves the Claude tool surface and runs bash synchronously inside execute", async (t) => {
+  const context = await fixture(t, {
+    surface: "claude",
+    experimentalCodeMode: true,
+    uiEnabled: false,
+    processes: { defaultExecYieldMs: 80, defaultPollYieldMs: 80, maxYieldMs: 2_000 },
+  });
+
+  const opened = await callOpen(context.client, context.project, "claude-codemode");
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(opened).workspace_id as string;
+  // SAFETY: The surrounding checks or construction already match this type.
+  const codeMode = structuredContent(opened).code_mode as { tool_signatures: string };
+  assert.match(codeMode.tool_signatures, /bash\(/);
+  assert.match(codeMode.tool_signatures, /edit\(/);
+  assert.match(codeMode.tool_signatures, /write\(/);
+  assert.doesNotMatch(codeMode.tool_signatures, /apply_patch\(/);
+
+  // Outer execute yields at 80ms, then completes cleanly on poll_execution while inner tools.bash waited synchronously past 80ms.
+  const started = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: {
+      workspace_id: workspaceId,
+      code: `const res = await tools.bash({ command: "node -e \\"setTimeout(() => console.log('claude-sync-ok'), 180)\\"" });
+        return res.result;`,
+    },
+  }));
+
+  assert.equal(started.running, true);
+  assert.equal(isJsonString(started.execution_id), true);
+
+  const finished = structuredContent(await context.client.callTool({
+    name: "poll_execution",
+    arguments: {
+      workspace_id: workspaceId,
+      execution_id: started.execution_id,
+      yield_time_ms: 2_000,
+    },
+  }));
+
+  assert.equal(finished.status, "completed");
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.match(finished.value as string, /claude-sync-ok/);
+  // SAFETY: The surrounding checks or construction already match this type.
+  assert.deepEqual((finished.calls as { tool: string }[]).map((call) => call.tool), ["bash"]);
 });
 
 test("Claude edit and bash tools accept snake_case runtime inputs", async (t) => {
@@ -1383,6 +1448,7 @@ async function fixture(
     uiEnabled?: boolean;
     experimentalCodeMode?: boolean;
     captureActivity?: boolean;
+    processes?: Partial<ServerConfig["processes"]>;
   } = {},
 ): Promise<ServerFixture> {
   const root = await mkdtemp(join(tmpdir(), "devspace-server-test-"));
@@ -1420,6 +1486,7 @@ async function fixture(
     server: { port: 1 },
     workspaces: { allowedRoots: [root], worktreeRoot: join(root, ".worktrees") },
     skills: { agentDir },
+    processes: options.processes,
     subagents: {
       enabled: options.localAgentProviders !== undefined,
       instructions: "on-demand",
@@ -1430,7 +1497,7 @@ async function fixture(
   const modeConfig: ServerConfig = {
     ...loadedConfig,
     uiEnabled: options.uiEnabled ?? loadedConfig.uiEnabled,
-    experimentalCodeMode: options.experimentalCodeMode ?? loadedConfig.experimentalCodeMode,
+    experimentalCodeMode: options.experimentalCodeMode ?? false,
   };
 
   const config: ServerConfig = options.localAgentProviders
@@ -1474,7 +1541,12 @@ async function fixture(
     options.surface ?? "codex",
     workspaces,
     createReviewCheckpointManager(),
-    new ProcessSessionManager(),
+    new ProcessSessionManager({
+      defaultExecYieldMs: config.processes.defaultExecYieldMs,
+      defaultPollYieldMs: config.processes.defaultPollYieldMs,
+      maxYieldMs: config.processes.maxYieldMs,
+      completedSessionTtlMs: config.processes.completedSessionTtlMs,
+    }),
     resolveLocalAgentProviders,
     [],
     undefined,

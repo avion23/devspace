@@ -87,14 +87,26 @@ from a git tag) and is not committed.
 - Edit stats count only unified-patch hunk lines, so changed content lines
   that start with `++`/`--` are not mistaken for file headers.
 
-## Processes and bash (`src/process-sessions.ts`, `src/tool-surfaces/`)
+## Processes, Code Mode, and bash (`src/process-sessions.ts`, `src/code-mode-executions.ts`, `src/tool-surfaces/`, `src/mcp-surface.ts`)
 
-- The claude surface's `bash` runs through the process-session manager: it
-  returns after the 10 s initial yield with `session_id` when still running,
-  and its `timeout` is an execution deadline kept across polls (default
-  300 s, max 900 s). It runs bash (`getShellConfig()`), and a failed exit is
-  `isError`. `exec_command` and `write_stdin` are registered on the claude
-  surface as well as the codex surface.
+- Code Mode (`tools.codeMode`, default `true`; `DEVSPACE_EXPERIMENTAL_CODE_MODE=0|1`
+  overrides config) is enabled by default and preserves each host's detected
+  tool surface (`claude` vs `codex`) instead of forcing Codex tools onto all
+  clients.
+- Inside Code Mode (`ProcessOwner` scope), omitted `yield_time_ms` runs
+  `tools.bash`, `tools.exec_command`, and poll-mode `tools.write_stdin`
+  synchronously until exit (up to the command's `timeout` / 15-minute script
+  cap) while the outer `execute`/`poll_execution` boundary enforces the HTTP
+  yield window cleanly.
+- `write_stdin` polls (`!interactionRequested`) always honor their wait window
+  while the session is active, fixing the `!session.buffer.hasOutput()` bug
+  that returned in `<1 ms` whenever background output was buffered.
+- Direct-surface `bash` now accepts optional `yield_time_ms` alongside
+  `exec_command` and `write_stdin`. Configurable `processes` settings default to
+  `defaultExecYieldMs: 25000`, `defaultPollYieldMs: 25000`, `maxYieldMs: 55000`,
+  and `completedSessionTtlMs: 3600000` (60 min, FIFO-bounded to 128 completed
+  process sessions and 64 completed Code Mode executions), with monotonic
+  `performance.now()` timing for `wallTimeMs` and execution deadlines.
 - Each session's complete output is logged under
   `<storage.stateDir>/process-logs` (kept 15 minutes after exit; stale logs
   are reaped on start). Truncated output names that log and its size.

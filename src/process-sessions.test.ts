@@ -513,6 +513,113 @@ test("ProcessSessionManager propagates errorOnFailure across foreground and back
   assert.equal(completedWithFlag.errorOnFailure, true);
 });
 
+test("write() polls wait for yieldTimeMs even when output is buffered, and yieldTimeMs=0 returns immediately", async (t) => {
+  const manager = new ProcessSessionManager({
+    defaultExecYieldMs: 1_000,
+    defaultPollYieldMs: 1_000,
+    maxYieldMs: 5_000,
+    completedSessionTtlMs: 60_000,
+  });
+
+  t.after(() => manager.shutdown());
+
+  const started = await manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "let n=0; const id=setInterval(() => { console.log('tick:' + (++n)); if (n >= 12) clearInterval(id); }, 25)"`,
+    yieldTimeMs: 40,
+  });
+
+  assert.equal(started.running, true);
+  assert.ok(started.sessionId);
+
+  // Ensure output arrives before write() is called so buffer.hasOutput() is true.
+  await new Promise((resolve) => setTimeout(resolve, 60));
+
+  const immediate = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: started.sessionId,
+    yieldTimeMs: 0,
+  });
+
+  assert.equal(immediate.running, true);
+  assert.ok(immediate.wallTimeMs < 200);
+
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  const waited = await manager.write({
+    workspaceId: "workspace-a",
+    sessionId: started.sessionId,
+    yieldTimeMs: 600,
+  });
+
+  assert.equal(waited.running, false);
+  assert.equal(waited.exitCode, 0);
+  assert.match(waited.output, /tick:12/);
+});
+
+test("ProcessOwner runs commands synchronously past direct yield limits when yieldTimeMs is omitted", async (t) => {
+  const manager = new ProcessSessionManager({
+    defaultExecYieldMs: 40,
+    defaultPollYieldMs: 40,
+    maxYieldMs: 80,
+  });
+
+  t.after(() => manager.shutdown());
+
+  const owner = new ProcessOwner("client-sync");
+
+  const result = await manager.runOwned(owner, () => manager.start({
+    workspaceId: "workspace-a",
+    cwd: process.cwd(),
+    command: `${node} -e "setTimeout(() => console.log('sync-finished'), 180)"`,
+  }));
+
+  assert.equal(result.running, false);
+  assert.equal(result.exitCode, 0);
+  assert.match(result.output, /sync-finished/);
+  assert.ok(result.wallTimeMs >= 140);
+});
+
+test("ProcessSessionManager evicts oldest completed sessions beyond maxCompletedSessions", async (t) => {
+  const manager = new ProcessSessionManager({
+    completedSessionTtlMs: 60_000,
+    maxCompletedSessions: 2,
+  });
+
+  t.after(() => manager.shutdown());
+
+  const startInBackgroundAndWaitExit = async () => {
+    const first = await manager.start({
+      workspaceId: "workspace-a",
+      cwd: process.cwd(),
+      command: `${node} -e "setTimeout(() => console.log('bg'), 20)"`,
+      yieldTimeMs: 5,
+    });
+
+    assert.ok(first.sessionId);
+
+    return first.sessionId;
+  };
+
+  const b1 = await startInBackgroundAndWaitExit();
+  const b2 = await startInBackgroundAndWaitExit();
+  const b3 = await startInBackgroundAndWaitExit();
+
+  await new Promise((resolve) => setTimeout(resolve, 120));
+
+  await assert.rejects(
+    manager.write({ workspaceId: "workspace-a", sessionId: b1 }),
+    /Unknown process session/,
+  );
+
+  for (const id of [b2, b3]) {
+    const snap = await manager.write({ workspaceId: "workspace-a", sessionId: id });
+    assert.equal(snap.running, false);
+    assert.equal(snap.exitCode, 0);
+  }
+});
+
 function createManager(t: TestContext): ProcessSessionManager {
   const manager = new ProcessSessionManager({
     maxBufferCharacters: 1_024,

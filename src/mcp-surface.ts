@@ -13,7 +13,7 @@ import {
 } from "@modelcontextprotocol/ext-apps/server";
 import * as z from "zod/v4";
 import { CodeModeRegistry } from "./code-mode-registry.js";
-import { CodeModeExecutions, MAX_CODE_MODE_YIELD_MS, type ExecutionSnapshot } from "./code-mode-executions.js";
+import { CodeModeExecutions, type ExecutionSnapshot } from "./code-mode-executions.js";
 import {
   isArtifactDownloadSupportedPlatform,
   registerArtifactTools,
@@ -98,14 +98,17 @@ export function serverInstructions(
   config: ServerConfig,
   toolSurface: ToolSurface,
 ): string {
-  if (config.experimentalCodeMode) {
-    return "Call open_workspace once per project or worktree, then use the returned Code Mode tool signatures to call workspace primitives through execute. Await relevant operations; use poll_execution for long-running scripts and cancel_execution when no longer needed. Call show_changes after file modifications.";
-  }
-
   const artifactInstruction =
     config.artifactsEnabled && isArtifactDownloadSupportedPlatform()
       ? " When the user provides an attached or generated file that needs to be added to the workspace, pass the provided file directly to download_artifact with the existing workspace_id and a suitable relative destination path. Do not reconstruct attached files manually."
       : "";
+
+  if (config.experimentalCodeMode) {
+    const yieldSec = Math.round(config.processes.defaultExecYieldMs / 1_000);
+    const maxSec = Math.round(config.processes.maxYieldMs / 1_000);
+
+    return `Call open_workspace once per project or worktree, then batch related reads, edits, and shell commands inside one execute script to minimize MCP calls. Inside execute, shell commands run synchronously until exit when yield_time_ms is omitted. Outer execute and poll_execution wait up to ${yieldSec}s by default (max ${maxSec}s); poll longer scripts with poll_execution or cancel with cancel_execution. Call show_changes once after final file modifications.${artifactInstruction}`;
+  }
 
   const showChangesInstruction =
     " If files are modified, call show_changes once after the final related change and before the final response.";
@@ -276,7 +279,7 @@ export function createMcpServer(
   trackToolActivity?: TrackToolActivity,
   workspaceActivityJournal?: WorkspaceActivityJournal,
 ): McpServer {
-  const toolSurface = getToolSurface(config.experimentalCodeMode ? "codex" : surface);
+  const toolSurface = getToolSurface(surface);
 
   const server = new McpServer(
     mcpServerInfo(),
@@ -286,7 +289,15 @@ export function createMcpServer(
   );
 
   const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
-  const codeModeExecutions = codeModeRegistry ? new CodeModeExecutions(codeModeRegistry, processSessions) : undefined;
+
+  const codeModeExecutions = codeModeRegistry
+    ? new CodeModeExecutions(processSessions, {
+        defaultExecYieldMs: config.processes.defaultExecYieldMs,
+        defaultPollYieldMs: config.processes.defaultPollYieldMs,
+        maxYieldMs: config.processes.maxYieldMs,
+        completedTtlMs: config.processes.completedSessionTtlMs,
+      })
+    : undefined;
 
   registerMcpSurface(
     server,
@@ -566,8 +577,9 @@ export function registerMcpSurface(
             codeMode ? [
               "Code Mode: tools below are available inside execute({code}) as tools.name(args), with workspace_id automatically bound.",
               "Scripts are JavaScript async function bodies: top-level await and return work. No Node APIs, filesystem, imports, or network.",
-              "Use Promise.allSettled for independent calls; await operations whose completion matters. Check running process results and poll them using tools.write_stdin.",
-              "Scripts longer than the initial yield return execution_id; use poll_execution. Native show_changes remains a separate MCP tool.",
+              "Batch independent reads/checks with Promise.allSettled to save MCP turns; await operations whose completion matters.",
+              "Inside execute, bash/exec_command run synchronously until completion when yield_time_ms is omitted (no write_stdin poll loop needed for normal commands); pass yield_time_ms only for background/interactive processes.",
+              `Scripts longer than ${Math.round(config.processes.defaultExecYieldMs / 1_000)}s (max ${Math.round(config.processes.maxYieldMs / 1_000)}s via yield_time_ms) return execution_id; continue with poll_execution. Native show_changes remains a separate MCP tool.`,
               codeMode.tool_signatures,
             ].join("\n") : undefined,
           ].filter(Boolean).join("\n"),
@@ -727,10 +739,11 @@ export function registerMcpSurface(
     config,
     workspaces,
     processSessions,
+    inCodeMode: Boolean(codeModeRegistry),
   });
 
-  if (codeModeExecutions) {
-    registerCodeModeTools(registrationTarget, workspaces, codeModeExecutions);
+  if (codeModeRegistry && codeModeExecutions) {
+    registerCodeModeTools(registrationTarget, config, workspaces, codeModeRegistry, codeModeExecutions);
   }
 
   registerAppTool(
@@ -832,10 +845,18 @@ function executionResponse(snapshot: ExecutionSnapshot) {
 
 function registerCodeModeTools(
   target: McpRegistrationTarget,
+  config: ServerConfig,
   workspaces: WorkspaceRegistry,
+  registry: CodeModeRegistry,
   executions: CodeModeExecutions,
 ): void {
-  const yieldSchema = z.number().int().min(0).max(MAX_CODE_MODE_YIELD_MS).optional();
+  const { defaultExecYieldMs, defaultPollYieldMs, maxYieldMs } = config.processes;
+
+  const execYieldSchema = z.number().int().min(0).max(maxYieldMs).optional()
+    .describe(`Milliseconds to wait before returning a running execution. Defaults to ${defaultExecYieldMs}, maximum ${maxYieldMs}.`);
+
+  const pollYieldSchema = z.number().int().min(0).max(maxYieldMs).optional()
+    .describe(`Milliseconds to wait before returning a running execution. Defaults to ${defaultPollYieldMs}, maximum ${maxYieldMs}.`);
 
   const outputSchema = resultOutputSchema({
     execution_id: z.string(),
@@ -857,13 +878,14 @@ function registerCodeModeTools(
     inputSchema: {
       workspace_id: z.string(),
       code: z.string().min(1),
-      yield_time_ms: yieldSchema,
+      yield_time_ms: execYieldSchema,
     },
     outputSchema,
   }, async ({ workspace_id, code, yield_time_ms }, { authInfo }) => {
     await workspaces.getWorkspace(workspace_id);
 
     return executionResponse(await executions.start(
+      registry,
       workspace_id,
       code,
       yield_time_ms,
@@ -876,7 +898,7 @@ function registerCodeModeTools(
     inputSchema: {
       workspace_id: z.string(),
       execution_id: z.string(),
-      yield_time_ms: yieldSchema,
+      yield_time_ms: pollYieldSchema,
     },
     outputSchema,
     annotations: { readOnlyHint: true },

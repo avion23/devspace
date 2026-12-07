@@ -345,6 +345,7 @@ async function startServer(t, { uiEnabled = false } = {}) {
     server: { host: "127.0.0.1", port, publicBaseUrl: url },
     storage: { stateDir: join(root, "state") },
     workspaces: { allowedRoots: [workspace], worktreeRoot: join(root, "worktrees") },
+    tools: { codeMode: false },
     ui: { enabled: uiEnabled },
     logging: { level: "info", format: "json", requests: true },
   }));

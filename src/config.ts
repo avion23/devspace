@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { expandHomePath } from "./roots.js";
+import type { DevspaceConfig } from "./config-schema.js";
 import type { LoggingConfig } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
 import { devspaceAgentsDir, devspaceSkillsDir, loadDevspaceFiles, type DevspaceFiles } from "./user-config.js";
@@ -21,6 +22,8 @@ export interface AgentConfig {
   agentDir: string;
 }
 
+export type ProcessesConfig = DevspaceConfig["processes"];
+
 export interface ServerConfig extends AgentConfig {
   host: string;
   port: number;
@@ -30,6 +33,7 @@ export interface ServerConfig extends AgentConfig {
   /** Explicit `tools.mode`; when set it wins over host detection. */
   toolSurfaceOverride: "claude" | "codex" | undefined;
   experimentalCodeMode: boolean;
+  processes: ProcessesConfig;
   uiEnabled: boolean;
   activity: { enabled: boolean; maxTurns: number };
   artifactsEnabled: boolean;
@@ -91,6 +95,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     ...stored.server.allowedHosts,
   ];
 
+  const codeModeEnv = env.DEVSPACE_EXPERIMENTAL_CODE_MODE;
+
+  const experimentalCodeMode = codeModeEnv === "1"
+    ? true
+    : codeModeEnv === "0"
+      ? false
+      : stored.tools.codeMode;
+
   return {
     ...agentConfig(files, env, resolveSubagentsConfig(stored.subagents ?? disabledSubagentsConfig())),
     host,
@@ -110,7 +122,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     allowedHosts: normalizeAllowedHosts(derivedAllowedHosts),
     publicBaseUrl,
     toolSurfaceOverride: stored.tools.mode,
-    experimentalCodeMode: env.DEVSPACE_EXPERIMENTAL_CODE_MODE === "1",
+    experimentalCodeMode,
+    processes: stored.processes,
     uiEnabled: stored.ui.enabled,
     activity: stored.activity,
     artifactsEnabled: stored.artifacts.enabled,

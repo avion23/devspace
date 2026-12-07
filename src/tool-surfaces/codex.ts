@@ -2,9 +2,9 @@ import { optionalFields } from "../json-value.js";
 import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
 import {
+  CODE_MODE_MAX_PROCESS_YIELD_MS,
   DEFAULT_MAX_OUTPUT_TOKENS,
   LOCAL_CALLER_ID,
-  MAX_PROCESS_YIELD_MS,
   type ProcessSnapshot,
 } from "../process-sessions.js";
 import {
@@ -154,14 +154,18 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
 
 /** exec_command and write_stdin; every tool surface registers them for long-running work. */
 export function registerProcessTools(context: ToolRegistrationContext): void {
-  const { server, config, workspaces, processSessions } = context;
+  const { server, config, workspaces, processSessions, inCodeMode = false } = context;
+  const maxYieldMs = inCodeMode ? CODE_MODE_MAX_PROCESS_YIELD_MS : config.processes.maxYieldMs;
+  const defaultExecYieldMs = config.processes.defaultExecYieldMs;
+  const defaultPollYieldMs = config.processes.defaultPollYieldMs;
 
   server.registerTool(
     "exec_command",
     {
       title: "Execute command",
-      description:
-        "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin.",
+      description: inCodeMode
+        ? "Run a shell command in a workspace with the user's local permissions. Inside execute(), waits synchronously until exit when yield_time_ms is omitted; pass yield_time_ms (e.g. 0) only for background/interactive processes."
+        : "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         cmd: z.string().min(1).describe("Shell command to execute."),
@@ -195,10 +199,12 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
           .number()
           .int()
           .min(0)
-          .max(MAX_PROCESS_YIELD_MS)
+          .max(maxYieldMs)
           .optional()
           .describe(
-            "Milliseconds to wait before returning a running session. Defaults to 10000, maximum 12000. Use write_stdin for work that runs longer.",
+            inCodeMode
+              ? `Milliseconds to wait before returning a running session. Omit to wait synchronously until completion (max ${maxYieldMs}).`
+              : `Milliseconds to wait before returning a running session. Defaults to ${defaultExecYieldMs}, maximum ${maxYieldMs}. Use write_stdin for work that runs longer.`,
           ),
         max_output_tokens: z
           .number()
@@ -302,10 +308,12 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
           .number()
           .int()
           .min(0)
-          .max(MAX_PROCESS_YIELD_MS)
+          .max(maxYieldMs)
           .optional()
           .describe(
-            "Milliseconds to wait for process output or completion. Maximum 12000; polling defaults to 5000 and interactive writes to 250.",
+            inCodeMode
+              ? `Milliseconds to wait for process output or completion. Omit to wait synchronously until exit when polling, or 250 for interactive writes (max ${maxYieldMs}).`
+              : `Milliseconds to wait for process output or completion. Maximum ${maxYieldMs}; polling defaults to ${defaultPollYieldMs} and interactive writes to 250.`,
           ),
         max_output_tokens: z
           .number()

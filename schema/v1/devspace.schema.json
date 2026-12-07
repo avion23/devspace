@@ -107,6 +107,46 @@
             "claude",
             "codex"
           ]
+        },
+        "codeMode": {
+          "default": true,
+          "description": "Expose execute/poll_execution/cancel_execution Code Mode tools instead of individual file/shell MCP tools.",
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "processes": {
+      "default": {},
+      "type": "object",
+      "properties": {
+        "defaultExecYieldMs": {
+          "default": 25000,
+          "description": "Default milliseconds to wait before returning a running session/script on start.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000
+        },
+        "defaultPollYieldMs": {
+          "default": 25000,
+          "description": "Default milliseconds to wait before returning while polling a running session/script.",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000
+        },
+        "maxYieldMs": {
+          "default": 55000,
+          "description": "Maximum model-facing yield window in milliseconds for direct shell/poll and Code Mode calls.",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 120000
+        },
+        "completedSessionTtlMs": {
+          "default": 3600000,
+          "description": "Milliseconds to retain completed process sessions and Code Mode execution results.",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 86400000
         }
       },
       "additionalProperties": false

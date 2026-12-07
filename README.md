@@ -30,12 +30,20 @@ do the same by hand: clone the tag, `npm ci --ignore-scripts`, `npm pack`,
 
 ## Command and read behavior
 
-`exec_command` and `bash` return within 10 seconds by default. If `running` is
-true, poll `write_stdin` with the same `workspace_id` and the returned
-`session_id`; do not rerun the command. Bash's `timeout` (default 300 s, max
-900 s) is the execution deadline across polls. Send `chars="\u0003"` to cancel
-the owned process group. Truncated output names a log file that holds all of
-it.
+Code Mode (`tools.codeMode: true`) is enabled by default so remote MCP hosts can
+batch reads, edits, and shell commands inside `execute` (with `poll_execution`
+and `cancel_execution`). Inside `execute`, `tools.bash` and
+`tools.exec_command` wait synchronously until completion unless `yield_time_ms`
+is passed.
+
+On direct MCP calls (`tools.codeMode: false`) or outer `execute`/`poll_execution`,
+defaults are configurable under `processes` (`defaultExecYieldMs`: 25 s,
+`defaultPollYieldMs`: 25 s, `maxYieldMs`: 55 s, `completedSessionTtlMs`: 60 min).
+If `running` is true on a process session, poll `write_stdin` with the same
+`workspace_id` and `session_id`; do not rerun the command. Bash's `timeout`
+(default 300 s, max 900 s) is the execution deadline across polls. Send
+`chars="\u0003"` to cancel the owned process group. Truncated output names a
+log file that holds all of it.
 
 Text reads stream only the requested range, with bounded output; the 5 MiB
 guard applies only to images. `read` also accepts the exact

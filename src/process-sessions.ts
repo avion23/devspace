@@ -37,17 +37,19 @@ function isSessionActive(state: ProcessSessionState): boolean {
   return state !== "completed" && state !== "failed";
 }
 
-const DEFAULT_EXEC_YIELD_MS = 10_000;
+export const DEFAULT_EXEC_YIELD_MS = 25_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
-const DEFAULT_POLL_YIELD_MS = 5_000;
-export const MAX_PROCESS_YIELD_MS = 12_000;
+export const DEFAULT_POLL_YIELD_MS = 25_000;
+export const MAX_PROCESS_YIELD_MS = 55_000;
+export const CODE_MODE_MAX_PROCESS_YIELD_MS = 15 * 60_000;
 
 export const DEFAULT_MAX_OUTPUT_TOKENS = 3_000;
 const DEFAULT_BUFFER_CHARACTERS = 1_000_000;
 const DEFAULT_MAX_CONCURRENT_SESSIONS = 32;
 const DEFAULT_MAX_LOG_BYTES = 16 * 1024 * 1024;
-const COMPLETED_SESSION_TTL_MS = 5 * 60 * 1_000;
-const DEFAULT_LOG_RETENTION_MS = 15 * 60 * 1_000;
+export const DEFAULT_COMPLETED_SESSION_TTL_MS = 60 * 60_000;
+export const DEFAULT_MAX_COMPLETED_SESSIONS = 128;
+const DEFAULT_LOG_RETENTION_MS = 15 * 60_000;
 
 const STOP_ESCALATION_MS = 1_000;
 const DEFAULT_COLUMNS = 80;
@@ -130,6 +132,7 @@ interface ProcessSession {
   callerId: string;
   process?: ManagedProcess;
   startedAt: number;
+  startedAtMonotonic: number;
   columns: number;
   rows: number;
   buffer: HeadTailBuffer;
@@ -159,7 +162,11 @@ interface ProcessSessionManagerOptions {
   maxBufferCharacters?: number;
   maxConcurrentSessions?: number;
   maxLogBytes?: number;
+  defaultExecYieldMs?: number;
+  defaultPollYieldMs?: number;
+  maxYieldMs?: number;
   completedSessionTtlMs?: number;
+  maxCompletedSessions?: number;
   /** Directory for each session's complete output. Without it, output is only kept in memory. */
   logDir?: string;
   logRetentionMs?: number;
@@ -479,11 +486,16 @@ export class ProcessOwner {
 
 export class ProcessSessionManager {
   private readonly sessions = new Map<number, ProcessSession>();
+  private readonly completedSessionIds = new Set<number>();
   private readonly owners = new AsyncLocalStorage<ProcessOwner>();
   private readonly maxBufferCharacters: number;
   private readonly maxConcurrentSessions: number;
   private readonly maxLogBytes: number;
+  private readonly defaultExecYieldMs: number;
+  private readonly defaultPollYieldMs: number;
+  private readonly maxYieldMs: number;
   private readonly completedSessionTtlMs: number;
+  private readonly maxCompletedSessions: number;
   private readonly logDir?: string;
   private readonly logRetentionMs: number;
   private logDirReady = false;
@@ -493,7 +505,20 @@ export class ProcessSessionManager {
     this.maxBufferCharacters = options.maxBufferCharacters ?? DEFAULT_BUFFER_CHARACTERS;
     this.maxConcurrentSessions = options.maxConcurrentSessions ?? DEFAULT_MAX_CONCURRENT_SESSIONS;
     this.maxLogBytes = options.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
-    this.completedSessionTtlMs = options.completedSessionTtlMs ?? COMPLETED_SESSION_TTL_MS;
+    this.maxYieldMs = options.maxYieldMs ?? MAX_PROCESS_YIELD_MS;
+    this.defaultExecYieldMs = options.defaultExecYieldMs ?? Math.min(DEFAULT_EXEC_YIELD_MS, this.maxYieldMs);
+    this.defaultPollYieldMs = options.defaultPollYieldMs ?? Math.min(DEFAULT_POLL_YIELD_MS, this.maxYieldMs);
+
+    if (
+      !Number.isFinite(this.maxYieldMs) || this.maxYieldMs < 1
+      || !Number.isFinite(this.defaultExecYieldMs) || this.defaultExecYieldMs < 0 || this.defaultExecYieldMs > this.maxYieldMs
+      || !Number.isFinite(this.defaultPollYieldMs) || this.defaultPollYieldMs < 0 || this.defaultPollYieldMs > this.maxYieldMs
+    ) {
+      throw new Error("Process yield bounds must satisfy 0 <= defaultExecYieldMs, defaultPollYieldMs <= maxYieldMs.");
+    }
+
+    this.completedSessionTtlMs = options.completedSessionTtlMs ?? DEFAULT_COMPLETED_SESSION_TTL_MS;
+    this.maxCompletedSessions = options.maxCompletedSessions ?? DEFAULT_MAX_COMPLETED_SESSIONS;
     this.logDir = options.logDir;
     this.logRetentionMs = options.logRetentionMs ?? DEFAULT_LOG_RETENTION_MS;
     // Timers that delete a finished session's log do not survive a restart.
@@ -510,7 +535,14 @@ export class ProcessSessionManager {
 
     if (owner?.isTerminated) throw new Error("The caller that owns this command was stopped.");
     // Validate before spawning: rejected limits must not leave a child behind.
-    const yieldTimeMs = boundedInteger(input.yieldTimeMs, DEFAULT_EXEC_YIELD_MS, MAX_PROCESS_YIELD_MS);
+    // Inside Code Mode (owner !== undefined), omitted yieldTimeMs waits synchronously for completion.
+
+    const yieldTimeMs = owner !== undefined
+      ? (input.yieldTimeMs === undefined
+        ? undefined
+        : boundedInteger(input.yieldTimeMs, 0, CODE_MODE_MAX_PROCESS_YIELD_MS))
+      : boundedInteger(input.yieldTimeMs, this.defaultExecYieldMs, this.maxYieldMs);
+
     boundedInteger(input.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
 
     if (input.timeoutSeconds !== undefined && (!Number.isFinite(input.timeoutSeconds) || input.timeoutSeconds <= 0)) {
@@ -553,7 +585,7 @@ export class ProcessSessionManager {
           if (session.state !== "running") return;
           session.timedOut = true;
           this.stop(session, "SIGTERM");
-        }, Math.max(0, input.timeoutSeconds * 1_000 - (Date.now() - session.startedAt)));
+        }, Math.max(0, input.timeoutSeconds * 1_000 - (performance.now() - session.startedAtMonotonic)));
       }
     }
 
@@ -568,10 +600,12 @@ export class ProcessSessionManager {
   }
 
   async write(input: WriteStdinInput): Promise<ProcessSnapshot> {
+    const owner = this.owners.getStore();
+
     const session = this.getOwnedSession(
       input.workspaceId,
       input.sessionId,
-      this.owners.getStore()?.callerId ?? input.callerId ?? LOCAL_CALLER_ID,
+      owner?.callerId ?? input.callerId ?? LOCAL_CALLER_ID,
     );
 
     const chars = input.chars ?? "";
@@ -606,9 +640,19 @@ export class ProcessSessionManager {
       }
     }
 
-    if ((session.failure || interactionRequested || !session.buffer.hasOutput()) && isSessionActive(session.state)) {
-      const fallback = interactionRequested ? DEFAULT_INTERACTIVE_YIELD_MS : DEFAULT_POLL_YIELD_MS;
-      const yieldTimeMs = boundedInteger(input.yieldTimeMs, fallback, MAX_PROCESS_YIELD_MS);
+    if (!session.failure && isSessionActive(session.state)) {
+      const yieldTimeMs = owner !== undefined
+        ? (interactionRequested
+          ? boundedInteger(input.yieldTimeMs, DEFAULT_INTERACTIVE_YIELD_MS, CODE_MODE_MAX_PROCESS_YIELD_MS)
+          : input.yieldTimeMs === undefined
+            ? undefined
+            : boundedInteger(input.yieldTimeMs, 0, CODE_MODE_MAX_PROCESS_YIELD_MS))
+        : boundedInteger(
+          input.yieldTimeMs,
+          interactionRequested ? DEFAULT_INTERACTIVE_YIELD_MS : this.defaultPollYieldMs,
+          this.maxYieldMs,
+        );
+
       await this.waitForExit(session, yieldTimeMs);
     }
 
@@ -645,6 +689,7 @@ export class ProcessSessionManager {
       if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
     }));
 
+    this.completedSessionIds.clear();
     this.sessions.clear();
   }
 
@@ -750,8 +795,17 @@ export class ProcessSessionManager {
     }
   }
 
-  private async waitForExit(session: ProcessSession, yieldTimeMs: number): Promise<void> {
+  private async waitForExit(session: ProcessSession, yieldTimeMs?: number): Promise<void> {
     if (session.failure) return;
+
+    if (yieldTimeMs === 0) return;
+
+    if (yieldTimeMs === undefined) {
+      await session.exitPromise;
+
+      return;
+    }
+
     let timer: NodeJS.Timeout | undefined;
 
     try {
@@ -778,6 +832,7 @@ export class ProcessSessionManager {
       workspaceId: input.workspaceId,
       callerId: ownerCallerId ?? input.callerId ?? LOCAL_CALLER_ID,
       startedAt: Date.now(),
+      startedAtMonotonic: performance.now(),
       columns: terminalSize(input.columns, DEFAULT_COLUMNS),
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
@@ -968,11 +1023,20 @@ export class ProcessSessionManager {
       }, this.logRetentionMs).unref();
     }
 
-    session.cleanupTimer = setTimeout(
-      () => this.sessions.delete(session.id),
-      this.completedSessionTtlMs,
-    );
+    this.completedSessionIds.add(session.id);
+
+    session.cleanupTimer = setTimeout(() => {
+      this.completedSessionIds.delete(session.id);
+      this.sessions.delete(session.id);
+    }, this.completedSessionTtlMs);
     session.cleanupTimer.unref();
+
+    while (this.completedSessionIds.size > this.maxCompletedSessions) {
+      const oldestId = this.completedSessionIds.values().next().value;
+
+      if (oldestId === undefined) break;
+      this.removeSession(oldestId);
+    }
   }
 
   private fail(session: ProcessSession, error: WireInput): void {
@@ -1051,7 +1115,7 @@ export class ProcessSessionManager {
       timedOut: session.timedOut,
       ...optionalFields(session.timeoutSeconds === undefined ? undefined : { timeoutSeconds: session.timeoutSeconds }),
       ...optionalFields(session.errorOnFailure ? { errorOnFailure: true } : undefined),
-      wallTimeMs: Date.now() - session.startedAt,
+      wallTimeMs: Math.max(0, Math.round(performance.now() - session.startedAtMonotonic)),
     };
   }
 
@@ -1074,10 +1138,12 @@ export class ProcessSessionManager {
   private removeSession(sessionId: number): void {
     const session = this.sessions.get(sessionId);
 
+    this.completedSessionIds.delete(sessionId);
+
     if (session?.cleanupTimer) clearTimeout(session.cleanupTimer);
 
     // Keep the session visible to shutdown until its kill escalation ends.
-    if (session?.terminationPromise) {
+    if (session?.terminationPromise && isSessionActive(session.state)) {
       void session.terminationPromise.then(() => this.sessions.delete(sessionId));
     } else {
       this.sessions.delete(sessionId);

@@ -6,16 +6,25 @@ import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "./pro
 import type { CodeModeRegistry } from "./code-mode-registry.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
-export const MAX_CODE_MODE_YIELD_MS = 12_000;
-const DEFAULT_YIELD_MS = 10_000;
-const DEFAULT_POLL_MS = 5_000;
-const MAX_SCRIPT_MS = 5 * 60_000;
-const MAX_CALLS = 32;
-const MAX_CONCURRENT_CALLS = 4;
+export const DEFAULT_CODE_MODE_YIELD_MS = 25_000;
+export const DEFAULT_CODE_MODE_POLL_MS = 25_000;
+export const MAX_CODE_MODE_YIELD_MS = 55_000;
+export const MAX_SCRIPT_MS = 15 * 60_000;
+export const MAX_CALLS = 128;
+export const MAX_CONCURRENT_CALLS = 8;
 
 // Each running script holds a worker with its own 256 MiB heap allowance.
 export const MAX_RUNNING_EXECUTIONS = 4;
-const COMPLETED_TTL_MS = 5 * 60_000;
+export const DEFAULT_COMPLETED_EXECUTION_TTL_MS = 60 * 60_000;
+export const DEFAULT_MAX_COMPLETED_EXECUTIONS = 64;
+
+export interface CodeModeExecutionsOptions {
+  defaultExecYieldMs?: number;
+  defaultPollYieldMs?: number;
+  maxYieldMs?: number;
+  completedTtlMs?: number;
+  maxCompletedExecutions?: number;
+}
 
 type Status = "running" | "completed" | "failed" | "cancelled";
 
@@ -86,26 +95,56 @@ export function concurrencyLimiter(max: number): <T>(task: () => Promise<T>) => 
   };
 }
 
-function yieldWindow(ms: number | undefined, fallback: number): number {
-  return ms === undefined ? fallback : Math.min(ms, MAX_CODE_MODE_YIELD_MS);
+function yieldWindow(ms: number | undefined, fallback: number, maximum: number): number {
+  if (ms === undefined) return fallback;
+
+  if (!Number.isFinite(ms) || ms < 0) {
+    throw new Error("Duration limits must be non-negative.");
+  }
+
+  return Math.min(Math.floor(ms), maximum);
 }
 
 export class CodeModeExecutions {
   private readonly executions = new Map<string, Execution>();
+  private readonly completedIds = new Set<string>();
   private state: CodeModeManagerState = "open";
+  private readonly defaultExecYieldMs: number;
+  private readonly defaultPollYieldMs: number;
+  private readonly maxYieldMs: number;
+  private readonly completedTtlMs: number;
+  private readonly maxCompletedExecutions: number;
 
   constructor(
-    private readonly registry: CodeModeRegistry,
     private readonly processes: ProcessSessionManager,
-  ) {}
+    options: CodeModeExecutionsOptions = {},
+  ) {
+    this.maxYieldMs = options.maxYieldMs ?? MAX_CODE_MODE_YIELD_MS;
+    this.defaultExecYieldMs = options.defaultExecYieldMs ?? Math.min(DEFAULT_CODE_MODE_YIELD_MS, this.maxYieldMs);
+    this.defaultPollYieldMs = options.defaultPollYieldMs ?? Math.min(DEFAULT_CODE_MODE_POLL_MS, this.maxYieldMs);
+
+    if (
+      !Number.isFinite(this.maxYieldMs) || this.maxYieldMs < 1
+      || !Number.isFinite(this.defaultExecYieldMs) || this.defaultExecYieldMs < 0 || this.defaultExecYieldMs > this.maxYieldMs
+      || !Number.isFinite(this.defaultPollYieldMs) || this.defaultPollYieldMs < 0 || this.defaultPollYieldMs > this.maxYieldMs
+    ) {
+      throw new Error("Code Mode yield bounds must satisfy 0 <= defaultExecYieldMs, defaultPollYieldMs <= maxYieldMs.");
+    }
+
+    this.completedTtlMs = options.completedTtlMs ?? DEFAULT_COMPLETED_EXECUTION_TTL_MS;
+    this.maxCompletedExecutions = options.maxCompletedExecutions ?? DEFAULT_MAX_COMPLETED_EXECUTIONS;
+  }
 
   async start(
+    registry: CodeModeRegistry,
     workspaceId: string,
     code: string,
     yieldTimeMs?: number,
     callerId = LOCAL_CALLER_ID,
   ): Promise<ExecutionSnapshot> {
     if (this.state !== "open") throw new Error("DevSpace is shutting down; Code Mode scripts can no longer start.");
+
+    const yieldMs = yieldWindow(yieldTimeMs, this.defaultExecYieldMs, this.maxYieldMs);
 
     const running = [...this.executions.values()].filter(
       (execution) => execution.state === "running" || execution.state === "cancelling",
@@ -129,8 +168,8 @@ export class CodeModeExecutions {
     };
 
     this.executions.set(id, execution);
-    execution.done = this.run(execution, code);
-    await this.wait(execution, yieldWindow(yieldTimeMs, DEFAULT_YIELD_MS));
+    execution.done = this.run(execution, registry, code);
+    await this.wait(execution, yieldMs);
 
     return this.snapshot(execution);
   }
@@ -142,7 +181,8 @@ export class CodeModeExecutions {
     callerId = LOCAL_CALLER_ID,
   ): Promise<ExecutionSnapshot> {
     const execution = this.get(workspaceId, id, callerId);
-    await this.wait(execution, yieldWindow(yieldTimeMs, DEFAULT_POLL_MS));
+    const yieldMs = yieldWindow(yieldTimeMs, this.defaultPollYieldMs, this.maxYieldMs);
+    await this.wait(execution, yieldMs);
 
     return this.snapshot(execution);
   }
@@ -174,6 +214,7 @@ export class CodeModeExecutions {
         ? [this.stop(execution, "DevSpace shutting down.")]
         : []
     )));
+    this.completedIds.clear();
     this.executions.clear();
   }
 
@@ -223,6 +264,8 @@ export class CodeModeExecutions {
   }
 
   private async wait(execution: Execution, ms: number): Promise<void> {
+    if (ms === 0) return;
+
     let timer: NodeJS.Timeout | undefined;
 
     try {
@@ -235,14 +278,14 @@ export class CodeModeExecutions {
     }
   }
 
-  private async run(execution: Execution, code: string): Promise<void> {
+  private async run(execution: Execution, registry: CodeModeRegistry, code: string): Promise<void> {
     try {
       // The worker and WASM runtime are loaded only when the experimental mode runs a script.
       const { CodemodeSandbox } = await import("@earendil-works/pi-codemode");
       let calls = 0;
       const limit = concurrencyLimiter(MAX_CONCURRENT_CALLS);
 
-      const tools = this.registry.tools(execution.workspaceId)
+      const tools = registry.tools(execution.workspaceId)
         .map((tool) => ({
           ...tool,
           execute: async (args: WireInput, context: Parameters<typeof tool.execute>[1]) => {
@@ -291,8 +334,24 @@ export class CodeModeExecutions {
       execution.finishedAt = performance.now();
 
       if (this.state === "open") {
-        execution.cleanupTimer = setTimeout(() => this.executions.delete(execution.id), COMPLETED_TTL_MS);
+        this.completedIds.add(execution.id);
+
+        execution.cleanupTimer = setTimeout(() => {
+          this.completedIds.delete(execution.id);
+          this.executions.delete(execution.id);
+        }, this.completedTtlMs);
         execution.cleanupTimer.unref();
+
+        while (this.completedIds.size > this.maxCompletedExecutions) {
+          const oldestId = this.completedIds.values().next().value;
+
+          if (oldestId === undefined) break;
+          this.completedIds.delete(oldestId);
+          const evicted = this.executions.get(oldestId);
+
+          if (evicted?.cleanupTimer) clearTimeout(evicted.cleanupTimer);
+          this.executions.delete(oldestId);
+        }
       }
     }
   }

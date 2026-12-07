@@ -30,7 +30,27 @@ const toolsConfigSchema = z.object({
     description:
       "Optional override. When unset, DevSpace picks the tool surface from the connecting MCP host.",
   }),
+  codeMode: z.boolean().default(true).describe(
+    "Expose execute/poll_execution/cancel_execution Code Mode tools instead of individual file/shell MCP tools.",
+  ),
 }).strict().prefault({});
+
+const processesConfigSchema = z.object({
+  defaultExecYieldMs: z.number().int().min(0).max(120_000).default(25_000)
+    .describe("Default milliseconds to wait before returning a running session/script on start."),
+  defaultPollYieldMs: z.number().int().min(0).max(120_000).default(25_000)
+    .describe("Default milliseconds to wait before returning while polling a running session/script."),
+  maxYieldMs: z.number().int().min(1_000).max(120_000).default(55_000)
+    .describe("Maximum model-facing yield window in milliseconds for direct shell/poll and Code Mode calls."),
+  completedSessionTtlMs: z.number().int().min(1_000).max(24 * 60 * 60_000).default(60 * 60_000)
+    .describe("Milliseconds to retain completed process sessions and Code Mode execution results."),
+}).strict().refine(
+  (processes) => processes.defaultExecYieldMs <= processes.maxYieldMs
+    && processes.defaultPollYieldMs <= processes.maxYieldMs,
+  {
+    message: "processes.defaultExecYieldMs and processes.defaultPollYieldMs must not exceed processes.maxYieldMs.",
+  },
+).prefault({});
 
 const uiConfigSchema = z.object({
   // Host-rendered widgets are opt-in on this fork.
@@ -98,6 +118,7 @@ export const devspaceConfigSchema = z.object({
   workspaces: workspacesConfigSchema,
   storage: storageConfigSchema,
   tools: toolsConfigSchema,
+  processes: processesConfigSchema,
   ui: uiConfigSchema,
   activity: activityConfigSchema,
   artifacts: artifactsConfigSchema,
