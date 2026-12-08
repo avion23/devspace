@@ -239,6 +239,8 @@ test("law: Code Mode guidance names only tools that exist, in the plane it assig
 
       // "tools.name(args)" is the calling convention, not a tool.
       referenced.delete("name");
+      // job_id is a field of a shell tool's result, not a tool.
+      referenced.delete("job_id");
       assert.ok(referenced.has("read") && referenced.has("search"), "guidance shows concrete read-only calls");
 
       for (const name of referenced) {
@@ -254,6 +256,8 @@ test("law: Code Mode guidance names only tools that exist, in the plane it assig
       }
 
       if (subagentsEnabled) assert.ok(referenced.has("agent_run"), "guidance teaches batched agent_run dispatch");
+
+      assert.match(guidance, /Never poll[^.]*write_stdin[^.]*sleep[^.]*inside execute[^.]*job_id \(proc_<session_id>\)[^.]*wait/);
 
       // Read-only follow-up on a background command is steered to wait and job_log, never to another execute.
       for (const shellTool of ["bash", "exec_command", "write_stdin"].filter((name) => executeOnlyNames.has(name))) {
@@ -329,6 +333,83 @@ test("experimental Code Mode waits for a long-running script via wait without re
   assert.deepEqual(endTools(finished), [
     "exec_command", "write_stdin",
   ]);
+});
+
+test("a yielding shell tool names its job_id in Code Mode and keeps the plain session text elsewhere", async (t) => {
+  interface YieldedProcess { session_id: number; job_id: string; running: boolean; result: string }
+
+  for (const surface of ["codex", "claude"] as const) {
+    const context = await fixture(t, { surface, experimentalCodeMode: true, uiEnabled: false });
+    // SAFETY: The surrounding checks or construction already match this type.
+    const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
+
+    const start = surface === "claude"
+      ? `tools.bash({ command: "sleep 30", yield_time_ms: 0 })`
+      : `tools.exec_command({ cmd: "sleep 30", yield_time_ms: 0 })`;
+
+    const executed = structuredContent(await context.client.callTool({
+      name: "execute",
+      arguments: {
+        workspace_id: workspaceId,
+        code: `const started = await ${start};
+          const polled = await tools.write_stdin({ session_id: started.session_id, yield_time_ms: 0 });
+          return { started, polled };`,
+      },
+    }));
+
+    assert.equal(executed.status, "completed", String(executed.error));
+    // SAFETY: The script returns the two process tool results.
+    const { started, polled } = unsafeNarrow<{ started: YieldedProcess; polled: YieldedProcess }>(executed.value);
+    const jobId = `proc_${started.session_id}`;
+
+    for (const yielded of [started, polled]) {
+      assert.equal(yielded.running, true);
+      assert.equal(yielded.job_id, jobId, `${surface} returns the job handle in structured content`);
+      assert.match(yielded.result, new RegExp(`job_id: ${jobId}\\b`));
+      assert.match(yielded.result, /read-only wait tool[^.]*tools\.job_log[^.]*query[^.]*instead of looping write_stdin or sleep inside execute/);
+      assert.doesNotMatch(yielded.result, /Process running with session ID/);
+    }
+
+    const cancelled = structuredContent(await context.client.callTool({
+      name: "cancel",
+      arguments: { workspace_id: workspaceId, ids: [jobId] },
+    }));
+
+    // SAFETY: cancel returns snapshots for the cancelled handles.
+    const job = (cancelled.jobs as Array<{ id: string; status: string; running: boolean }>)[0]!;
+
+    assert.deepEqual([job.id, job.status, job.running], [jobId, "cancelled", false]);
+  }
+
+  // Outside Code Mode there is no wait tool to steer to: the text is the unchanged session line.
+  const plain = await fixture(t, { surface: "codex", uiEnabled: false });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const plainWorkspaceId = structuredContent(await callOpen(plain.client, plain.project)).workspace_id as string;
+
+  const running = structuredContent(await plain.client.callTool({
+    name: "exec_command",
+    arguments: { workspace_id: plainWorkspaceId, cmd: "sleep 30", yield_time_ms: 0 },
+  }));
+
+  assert.equal(running.result, `Process running with session ID ${String(running.session_id)}.`);
+  assert.equal("job_id" in running, false, "a surface without wait and cancel is given no job handle");
+
+  const plainTools = (await plain.client.listTools()).tools;
+
+  for (const tool of plainTools.filter((entry) => entry.name === "exec_command" || entry.name === "write_stdin")) {
+    assert.equal("job_id" in (tool.outputSchema?.properties ?? {}), false, `${tool.name} declares no job_id outside Code Mode`);
+  }
+
+  assert.equal(plainTools.some((entry) => entry.name === "wait" || entry.name === "cancel"), false);
+
+  const interrupted = structuredContent(await plain.client.callTool({
+    name: "write_stdin",
+    arguments: { workspace_id: plainWorkspaceId, session_id: running.session_id, chars: "\u0003", yield_time_ms: 5_000 },
+  }));
+
+  assert.equal(interrupted.running, false);
+  assert.equal(interrupted.job_id, undefined, "a finished process has no session and so no job handle");
+  assert.doesNotMatch(String(interrupted.result), /job_id/);
 });
 
 function endTools(snapshot: { calls: Array<{ tool: string }> }): string[] {
@@ -766,6 +847,56 @@ test("Code Mode honors configured command timeouts and emits tool_call logs for 
   }
 
   assert.equal(toolCalls.filter((entry) => entry.tool === "open_workspace").length, 2);
+});
+
+test("an inner tool error that fails its script reaches no tool_call event with the argument it echoes", async (t) => {
+  const loggedLines: string[] = [];
+  const original = { log: console.log, warn: console.warn };
+  const capture = (...args: unknown[]): void => { loggedLines.push(args.map(String).join(" ")); };
+
+  console.log = capture;
+  console.warn = capture;
+
+  t.after(() => {
+    console.log = original.log;
+    console.warn = original.warn;
+  });
+
+  const context = await fixture(t, {
+    surface: "codex",
+    experimentalCodeMode: true,
+    uiEnabled: false,
+    logging: { level: "info", format: "json", toolCalls: true },
+  });
+
+  const secret = "SECRET_TOKEN_9f3a7c";
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
+  const code = `return await tools.search({ pattern: "(${secret}[" });`;
+
+  for (const name of ["query", "execute"]) {
+    const failed = structuredContent(await context.client.callTool({ name, arguments: { workspace_id: workspaceId, code } }));
+
+    assert.equal(failed.status, "failed");
+    assert.match(String(failed.error), new RegExp(secret), `${name} still returns the real error to its caller`);
+  }
+
+  const toolCalls = loggedLines
+    .flatMap((line) => {
+      try {
+        // SAFETY: JSON log lines are objects.
+        return [JSON.parse(line) as JsonObject];
+      } catch {
+        return [];
+      }
+    })
+    .filter((entry) => entry.event === "tool_call" && entry.success === false);
+
+  assert.deepEqual(toolCalls.map((entry) => entry.tool), ["search", "query", "search", "execute"]);
+
+  for (const entry of toolCalls) assert.match(String(entry.error), /\[redacted\]/, `${String(entry.tool)} logs the redacted error`);
+
+  assert.equal(loggedLines.some((line) => line.includes(secret)), false, "no log line carries the pattern");
 });
 
 test("Claude edit and bash tools accept snake_case runtime inputs", async (t) => {

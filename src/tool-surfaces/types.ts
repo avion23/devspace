@@ -46,6 +46,12 @@ export interface ToolLogFields {
   tool: string;
   workspaceId?: string;
   path?: string;
+  /** Operation selector of a multi-operation tool, such as git_read's `op`. */
+  op?: string;
+  /** Job or subagent handle the call names. */
+  id?: string;
+  /** Profile or provider a subagent call names. */
+  target?: string;
   workingDirectory?: string;
   command?: string;
   commandLength?: number;

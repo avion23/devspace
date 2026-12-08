@@ -314,6 +314,13 @@ async function cleanupManagedWorktree(input: {
   const { session } = input;
 
   const prepared = await captureManagedWorktreeResult(session.id, "prune", async () => {
+    // A row left behind by an earlier worktree root points outside the current one. When nothing
+    // is left at its path there is nothing to protect, so only the row goes. Anything that still
+    // exists there, or cannot be inspected, is rejected below and never touched.
+    if (!isPathInsideRoot(session.root, input.worktreeRoot) && await isGoneFromDisk(session.root)) {
+      return { kind: "missing" } as const;
+    }
+
     const worktreePath = assertAllowedPath(session.root, [input.worktreeRoot]);
 
     if (!(await isDirectory(worktreePath))) {
@@ -599,16 +606,32 @@ function sanitizePathSegment(value: string): string {
     .slice(0, 80);
 }
 
+function isNoEntryError(error: WireInput): boolean {
+  // SAFETY: Node fs errors are Error objects with an optional string code.
+  return isErrorValue(error) && (error as NodeJS.ErrnoException).code === "ENOENT";
+}
+
 async function isDirectory(path: string): Promise<boolean> {
   try {
     return (await stat(path)).isDirectory();
   } catch (error) {
-    // SAFETY: Node fs errors are Error objects with an optional string code.
-    if (isErrorValue(error) && (error as NodeJS.ErrnoException).code === "ENOENT") {
-      return false;
-    }
+    if (isNoEntryError(error)) return false;
 
     throw error;
+  }
+}
+
+/**
+ * True only when the path itself is provably absent. A dangling symlink still exists, and an
+ * entry that cannot be inspected (EACCES, ENOTDIR, ...) is not known to be gone.
+ */
+async function isGoneFromDisk(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+
+    return false;
+  } catch (error) {
+    return isNoEntryError(error);
   }
 }
 

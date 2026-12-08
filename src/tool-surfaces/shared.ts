@@ -3,7 +3,8 @@ import { parsePatch } from "diff";
 import * as z from "zod/v4";
 import { logEvent, commandPreview } from "../logger.js";
 import type { ServerConfig } from "../config.js";
-import type { JsonObject } from "../json-value.js";
+import { isJsonString, isObjectValue } from "../json-value.js";
+import type { JsonObject, WireInput } from "../json-value.js";
 import {
   WORKSPACE_APP_URI,
   type DiffStats,
@@ -38,8 +39,14 @@ export function workspaceAppDescriptorMeta(config: ServerConfig): ToolWidgetDesc
   };
 }
 
-/** One host tool call in flight; `logged` records whether its `tool_call` event has been emitted. */
-const hostToolCalls = new AsyncLocalStorage<{ logged: boolean }>();
+type ErrorRedactor = (message: string) => string;
+
+/**
+ * One host tool call in flight. `logged` records whether its `tool_call` event has been emitted.
+ * `redactors` holds the redaction of every inner call that failed inside it: a script that does not
+ * catch such a failure fails with the same text, and the host call's own event must not carry it either.
+ */
+const hostToolCalls = new AsyncLocalStorage<{ logged: boolean; redactors: ErrorRedactor[] }>();
 
 const MAX_LOGGED_ERROR_CHARS = 240;
 
@@ -58,9 +65,11 @@ export function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
 
   if (!config.logging.toolCalls) return;
 
-  const { command, ...safeFields } = fields;
+  const { command, error, ...safeFields } = fields;
+
   logEvent(config.logging, fields.success ? "info" : "warn", "tool_call", {
     ...safeFields,
+    error: error === undefined ? undefined : (hostCall?.redactors ?? []).reduce((text, redact) => redact(text), error),
     commandPreview:
       config.logging.shellCommands && command
         ? commandPreview(command)
@@ -74,6 +83,7 @@ export async function runLoggedToolOperation<T>(
   startedAt: number,
   operation: () => Promise<T>,
   resultFields?: (result: T) => Partial<ToolLogFields>,
+  loggedError: ErrorRedactor = (message) => message,
 ): Promise<T> {
   try {
     const result = await operation();
@@ -91,10 +101,115 @@ export async function runLoggedToolOperation<T>(
       ...fields,
       success: false,
       durationMs: Math.round(performance.now() - startedAt),
-      error: error instanceof Error ? error.message : String(error),
+      error: loggedError(error instanceof Error ? error.message : String(error)),
     });
     throw error;
   }
+}
+
+/** The argument-derived fields a plane tool may log. Everything else a call carries stays out of the log. */
+export type SafeToolLogFields = Pick<ToolLogFields, "path" | "op" | "id" | "target">;
+
+/** For a tool none of whose arguments is logged. */
+export const noSafeFields = (): SafeToolLogFields => ({});
+
+const REDACTED_ARGUMENT = "[redacted]";
+
+/**
+ * An argument string at least this long is cut wherever it occurs. A shorter one is cut only where
+ * it stands as a whole token: cutting `e` out of every word would destroy the message and still
+ * spell the argument out.
+ */
+const MIN_SUBSTRING_REDACTION_CHARS = 8;
+
+const WORD_CHARACTER = "[\\p{L}\\p{N}_]";
+const STARTS_WITH_WORD_CHARACTER = new RegExp(`^${WORD_CHARACTER}`, "u");
+const ENDS_WITH_WORD_CHARACTER = new RegExp(`${WORD_CHARACTER}$`, "u");
+
+/** Every non-empty string inside an argument value, however deeply nested. */
+function stringLeaves(value: WireInput): string[] {
+  if (isJsonString(value)) return value.length > 0 ? [value] : [];
+
+  if (!isObjectValue(value)) return [];
+
+  return Object.values(value).flatMap(stringLeaves);
+}
+
+/** Regular-expression source matching one argument string literally, where it may be cut. */
+function redactionSource(secret: string): string {
+  const literal = secret.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
+
+  if (secret.length >= MIN_SUBSTRING_REDACTION_CHARS) return literal;
+
+  const before = STARTS_WITH_WORD_CHARACTER.test(secret) ? `(?<!${WORD_CHARACTER})` : "";
+  const after = ENDS_WITH_WORD_CHARACTER.test(secret) ? `(?!${WORD_CHARACTER})` : "";
+
+  return `${before}${literal}${after}`;
+}
+
+/**
+ * Cuts out of an error text every argument string that was not declared safe, verbatim or as JSON
+ * escapes it. Errors echo their input (an invalid search pattern, a rejected prompt), and that echo
+ * must not reach the log. One pass over the text, so no argument can match inside a placeholder.
+ * An echo the error itself shortened or otherwise transformed is not recognized.
+ */
+function argumentRedactor(args: PlaneToolArguments, safeValues: ReadonlySet<string>): ErrorRedactor {
+  const echoes = new Set(
+    stringLeaves(args)
+      .flatMap((value) => [value, JSON.stringify(value).slice(1, -1)])
+      .filter((value) => !safeValues.has(value)),
+  );
+
+  if (echoes.size === 0) return (message) => message;
+
+  // Longest first: at one position the alternation must take the whole argument, not a prefix of it.
+  const pattern = new RegExp([...echoes].sort((left, right) => right.length - left.length).map(redactionSource).join("|"), "gu");
+
+  return (message) => message.replace(pattern, REDACTED_ARGUMENT);
+}
+
+/** Arguments of a plane tool call: every plane tool is workspace-scoped. */
+interface PlaneToolArguments {
+  workspace_id: string;
+}
+
+type PlaneToolHandler<A, X, R> = (args: A, extra: X) => Promise<R>;
+
+/**
+ * Returns the wrapper a plane uses on each of its tool handlers so that every inner Code Mode call
+ * emits one `tool_call` event, on success and on failure. The event carries the tool name, the
+ * workspace and the fields `safeFields` selects; no other argument value is logged, not even
+ * through an error message, in this event or in that of the host call a failure propagates to.
+ * Without a config the handlers run unlogged.
+ */
+export function planeToolLogger(config: ServerConfig | undefined) {
+  return <A extends PlaneToolArguments, X, R>(
+    tool: string,
+    safeFields: (args: A) => SafeToolLogFields,
+    handler: PlaneToolHandler<A, X, R>,
+  ): PlaneToolHandler<A, X, R> => {
+    if (!config) return handler;
+
+    return (args, extra) => {
+      const safe = safeFields(args);
+      const safeValues = new Set([args.workspace_id, ...stringLeaves(safe)]);
+
+      return runLoggedToolOperation(
+        config,
+        { tool, workspaceId: args.workspace_id, ...safe },
+        performance.now(),
+        () => handler(args, extra),
+        undefined,
+        (message) => {
+          const redact = argumentRedactor(args, safeValues);
+
+          hostToolCalls.getStore()?.redactors.push(redact);
+
+          return redact(message);
+        },
+      );
+    };
+  };
 }
 
 /**
@@ -109,7 +224,7 @@ export async function ensureToolCallLogged<T>(
   failed: (result: T) => boolean,
 ): Promise<T> {
   const startedAt = performance.now();
-  const hostCall = { logged: false };
+  const hostCall = { logged: false, redactors: [] };
 
   try {
     const result = await hostToolCalls.run(hostCall, operation);

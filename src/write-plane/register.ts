@@ -1,9 +1,10 @@
 import * as z from "zod/v4";
 import { formatAgentHandle, formatWorkflowHandle } from "../core/handles.js";
+import type { ServerConfig } from "../config.js";
 import type { AgentWritePort } from "../core/ports.js";
 import { jsonValueSchema, optionalFields } from "../json-value.js";
 import type { McpRegistrationTarget } from "../mcp-modern-server.js";
-import { structuredJsonResult } from "../tool-surfaces/shared.js";
+import { planeToolLogger, structuredJsonResult } from "../tool-surfaces/shared.js";
 import { workspaceIdDescription } from "../tool-surfaces/types.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
 
@@ -30,6 +31,8 @@ const workflowOutputSchema = {
 /** Context required to register mutating subagent and workflow Code Mode tools. */
 export interface RegisterWritePlaneOptions {
   target: McpRegistrationTarget;
+  /** Logs one `tool_call` event per inner tool call. Omitted by callers that run the tools unlogged. */
+  config?: ServerConfig;
   workspaces: WorkspaceRegistry;
   agents?: AgentWritePort;
 }
@@ -42,12 +45,15 @@ export interface RegisterWritePlaneOptions {
  */
 export function registerWritePlaneTools({
   target,
+  config,
   workspaces,
   agents,
 }: RegisterWritePlaneOptions): void {
   if (!agents || !agents.isEnabled()) {
     return;
   }
+
+  const logged = planeToolLogger(config);
 
   target.registerTool(
     "agent_run",
@@ -74,7 +80,7 @@ export function registerWritePlaneTools({
       outputSchema: agentOutputSchema,
       annotations: WRITE_AGENT_ANNOTATIONS,
     },
-    async ({ workspace_id, target: agentTarget, prompt, model, effort, write_mode, request_id, worktree }) => {
+    logged("agent_run", ({ target: agentTarget }) => ({ target: agentTarget }), async ({ workspace_id, target: agentTarget, prompt, model, effort, write_mode, request_id, worktree }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const record = await agents.runNormalized(workspace, {
@@ -91,7 +97,7 @@ export function registerWritePlaneTools({
         handle: formatAgentHandle(record.id),
         agent: { ...record },
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -112,7 +118,7 @@ export function registerWritePlaneTools({
       outputSchema: agentOutputSchema,
       annotations: WRITE_AGENT_ANNOTATIONS,
     },
-    async ({ workspace_id, id, prompt, model, effort, write_mode }) => {
+    logged("agent_continue", ({ id }) => ({ id }), async ({ workspace_id, id, prompt, model, effort, write_mode }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const record = await agents.continueNormalized(workspace, {
@@ -127,7 +133,7 @@ export function registerWritePlaneTools({
         handle: formatAgentHandle(record.id),
         agent: { ...record },
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -142,7 +148,7 @@ export function registerWritePlaneTools({
       outputSchema: agentOutputSchema,
       annotations: WRITE_AGENT_ANNOTATIONS,
     },
-    async ({ workspace_id, id }) => {
+    logged("agent_stop", ({ id }) => ({ id }), async ({ workspace_id, id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const record = await agents.stopNormalized(workspace, id);
 
@@ -150,7 +156,7 @@ export function registerWritePlaneTools({
         handle: formatAgentHandle(record.id),
         agent: { ...record },
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -171,7 +177,7 @@ export function registerWritePlaneTools({
       outputSchema: workflowOutputSchema,
       annotations: WRITE_AGENT_ANNOTATIONS,
     },
-    async ({ workspace_id, source, name, args, resume, write_mode }) => {
+    logged("workflow_run", ({ resume }) => ({ id: resume }), async ({ workspace_id, source, name, args, resume, write_mode }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const run = await agents.runWorkflowNormalized(workspace, {
@@ -186,7 +192,7 @@ export function registerWritePlaneTools({
         handle: formatWorkflowHandle(run.id),
         workflow: { ...run },
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -201,7 +207,7 @@ export function registerWritePlaneTools({
       outputSchema: workflowOutputSchema,
       annotations: WRITE_AGENT_ANNOTATIONS,
     },
-    async ({ workspace_id, id }) => {
+    logged("workflow_cancel", ({ id }) => ({ id }), async ({ workspace_id, id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const run = await agents.cancelWorkflowNormalized(workspace, id);
 
@@ -209,6 +215,6 @@ export function registerWritePlaneTools({
         handle: formatWorkflowHandle(run.id),
         workflow: { ...run },
       });
-    },
+    }),
   );
 }

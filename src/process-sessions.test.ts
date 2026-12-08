@@ -620,6 +620,28 @@ test("ProcessSessionManager evicts oldest completed sessions beyond maxCompleted
   }
 });
 
+test("a terminated session settles as cancelled and stays readable after it exits", { skip: process.platform === "win32" }, async (t) => {
+  const manager = createManager(t);
+
+  const started = await manager.start({ workspaceId: "workspace-a", command: "sleep 30", cwd: process.cwd(), yieldTimeMs: 0 });
+
+  assert.ok(started.sessionId);
+  manager.terminate("workspace-a", started.sessionId);
+  assert.equal(manager.getOwnedSnapshot("workspace-a", started.sessionId).running, true, "terminate only requests the stop");
+
+  // waitOwned resolves, not rejects, for a signal-terminated process, and the session outlives its exit.
+  const waited = await manager.waitOwned("workspace-a", started.sessionId, 5_000);
+
+  assert.deepEqual([waited.status, waited.running, waited.timedOut], ["cancelled", false, false]);
+  assert.deepEqual(manager.getOwnedSnapshot("workspace-a", started.sessionId).status, "cancelled");
+
+  // A second terminate on the exited session is a no-op, and a foreign caller is still refused.
+  manager.terminate("workspace-a", started.sessionId);
+  assert.equal(manager.getOwnedSnapshot("workspace-a", started.sessionId).status, "cancelled");
+  assert.throws(() => manager.terminate("workspace-a", started.sessionId!, "someone-else"), /does not exist for this caller/);
+  await assert.rejects(() => manager.waitOwned("workspace-a", 987_654, 10), /Unknown process session/);
+});
+
 function createManager(t: TestContext): ProcessSessionManager {
   const manager = new ProcessSessionManager({
     maxBufferCharacters: 1_024,

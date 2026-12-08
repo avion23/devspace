@@ -50,7 +50,7 @@ import type {
 } from "./local-agent-manager.js";
 import type { LocalAgentRecord, LocalAgentWorkspaceScope } from "./local-agent-store.js";
 import { WORKFLOWS_ENV } from "./workflow-flag.js";
-import { WorkflowError, type WorkflowCall, type WorkflowEvent, type WorkflowRun, type WorkflowRunInput } from "./workflow-types.js";
+import { WORKFLOWS_UNAVAILABLE, WorkflowError, type WorkflowCall, type WorkflowEvent, type WorkflowRun, type WorkflowRunInput } from "./workflow-types.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
 export type DaemonState = "unstarted" | "starting" | "ready" | "stopping" | "stopped";
@@ -589,7 +589,7 @@ export class LocalAgentDaemon {
 
   private requireWorkflows(): LocalAgentDaemonWorkflowManager {
     if (!this.workflows) throw new WorkflowError(
-      "WORKFLOWS_UNAVAILABLE",
+      WORKFLOWS_UNAVAILABLE,
       `Workflows are experimental and disabled in this daemon. Set ${WORKFLOWS_ENV}=1 and restart it with \`devspace agents daemon stop\`.`,
     );
 

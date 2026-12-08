@@ -7,11 +7,12 @@ import {
   MAX_OUTPUT_MAX_BYTES,
   MAX_OUTPUT_TAIL_LINES,
 } from "../core/output-budget.js";
+import type { ServerConfig } from "../config.js";
 import type { AgentReadPort, JobReadPort } from "../core/ports.js";
 import { jsonValueSchema, optionalFields } from "../json-value.js";
 import type { McpRegistrationTarget } from "../mcp-modern-server.js";
 import { resolveCallerId } from "../process-sessions.js";
-import { structuredJsonResult } from "../tool-surfaces/shared.js";
+import { noSafeFields, planeToolLogger, structuredJsonResult } from "../tool-surfaces/shared.js";
 import { workspaceIdDescription } from "../tool-surfaces/types.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
 import { LIST_DEPTH_BOUNDS, LIST_ENTRY_BOUNDS, listFilesTool } from "./fs-list.js";
@@ -40,6 +41,8 @@ const AGENT_ID_DESCRIPTION = "Subagent handle or id (agt_..., agent:<request_id>
 /** Context required to register internal read-plane Code Mode tools. */
 export interface RegisterReadPlaneOptions {
   target: McpRegistrationTarget;
+  /** Logs one `tool_call` event per inner tool call. Omitted by callers that run the tools unlogged. */
+  config?: ServerConfig;
   workspaces: WorkspaceRegistry;
   jobs: JobReadPort;
   agents?: AgentReadPort;
@@ -59,10 +62,13 @@ function boundedIntSchema(bounds: IntBounds, meaning: string) {
  */
 export function registerReadPlaneTools({
   target,
+  config,
   workspaces,
   jobs,
   agents,
 }: RegisterReadPlaneOptions): void {
+  const logged = planeToolLogger(config);
+
   target.registerTool(
     "list",
     {
@@ -83,7 +89,7 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, path, max_depth, max_entries, include_hidden }, { signal }) => {
+    logged("list", ({ path }) => ({ path }), async ({ workspace_id, path, max_depth, max_entries, include_hidden }, { signal }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const listed = await listFilesTool(workspace, workspaces, {
@@ -98,7 +104,7 @@ export function registerReadPlaneTools({
         entries: listed.entries,
         truncated: listed.truncated,
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -129,7 +135,7 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, pattern, path, glob, literal, case_sensitive, max_matches }, { signal }) => {
+    logged("search", ({ path }) => ({ path }), async ({ workspace_id, pattern, path, glob, literal, case_sensitive, max_matches }, { signal }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const searched = await searchFilesTool(workspace, workspaces, {
@@ -150,7 +156,7 @@ export function registerReadPlaneTools({
         truncated: searched.truncated,
         engine: searched.engine,
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -177,7 +183,7 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, op, ref, path, staged, limit, stat_only }, { signal }) => {
+    logged("git_read", ({ op, path }) => ({ op, path }), async ({ workspace_id, op, ref, path, staged, limit, stat_only }, { signal }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const inspected = await gitReadTool(workspace, workspaces, {
@@ -195,7 +201,7 @@ export function registerReadPlaneTools({
         truncated: inspected.truncated,
         total_bytes: inspected.totalBytes,
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -213,12 +219,12 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, include_agents }, { authInfo }) => {
+    logged("job_list", noSafeFields, async ({ workspace_id, include_agents }, { authInfo }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const listed = await jobs.list(workspace, resolveCallerId(authInfo), { includeAgents: include_agents === true });
 
       return structuredJsonResult({ jobs: listed });
-    },
+    }),
   );
 
   target.registerTool(
@@ -236,12 +242,12 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, id }, { authInfo }) => {
+    logged("job_status", ({ id }) => ({ id }), async ({ workspace_id, id }, { authInfo }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const job = await jobs.getStatus(workspace, id, resolveCallerId(authInfo));
 
       return structuredJsonResult({ job });
-    },
+    }),
   );
 
   target.registerTool(
@@ -267,7 +273,7 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, id, max_bytes, tail_lines }, { authInfo }) => {
+    logged("job_log", ({ id }) => ({ id }), async ({ workspace_id, id, max_bytes, tail_lines }, { authInfo }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const budgeted = await jobs.readLog(workspace, id, resolveCallerId(authInfo), {
@@ -282,7 +288,7 @@ export function registerReadPlaneTools({
         truncated: budgeted.truncated,
         error_lines: budgeted.errorLines,
       });
-    },
+    }),
   );
 
   if (!agents || !agents.isEnabled()) {
@@ -316,7 +322,7 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id }) => {
+    logged("agent_targets", noSafeFields, async ({ workspace_id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const catalog = agents.targets(workspace);
 
@@ -325,7 +331,7 @@ export function registerReadPlaneTools({
         targets: catalog.targets.map((entry) => ({ ...entry })),
         unavailable: catalog.unavailable.map((entry) => ({ ...entry })),
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -341,14 +347,14 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id }) => {
+    logged("agent_list", noSafeFields, async ({ workspace_id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const listed = await agents.listNormalized(workspace);
 
       return structuredJsonResult({
         agents: listed.map((record) => ({ ...record })),
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -366,14 +372,14 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, id }) => {
+    logged("agent_show", ({ id }) => ({ id }), async ({ workspace_id, id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const record = await agents.showNormalized(workspace, id);
 
       return structuredJsonResult({
         agent: { ...record },
       });
-    },
+    }),
   );
 
   target.registerTool(
@@ -396,7 +402,7 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, id, turn_id, after_seq }) => {
+    logged("agent_events", ({ id }) => ({ id }), async ({ workspace_id, id, turn_id, after_seq }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const turned = await agents.events(workspace, id, {
@@ -410,6 +416,6 @@ export function registerReadPlaneTools({
         status: turned.status,
         events: turned.events.map((event) => ({ ...event })),
       });
-    },
+    }),
   );
 }

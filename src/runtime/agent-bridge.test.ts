@@ -614,6 +614,27 @@ test("AgentBridge unwraps client errors preserving message and code", async () =
   );
 });
 
+test("AgentBridge.listWorkflows rejects with the daemon's WORKFLOWS_UNAVAILABLE code when workflows are disabled", async () => {
+  const { client } = createFakeClient({
+    async listWorkflows() {
+      return Result.err(new WorkflowError("WORKFLOWS_UNAVAILABLE", "Workflows are experimental and disabled in this daemon."));
+    },
+  });
+
+  const bridge = new AgentBridge({ config: createTestConfig(true), clientFactory: () => client });
+
+  await assert.rejects(
+    () => bridge.listWorkflows(createTestWorkspace()),
+    (error: Error) => {
+      assert.ok(error instanceof AgentBridgeError);
+      assert.equal(error.code, "WORKFLOWS_UNAVAILABLE");
+      assert.equal(error.message, "Workflows are experimental and disabled in this daemon.");
+
+      return true;
+    },
+  );
+});
+
 test("waitAgents and waitWorkflow honor AbortSignal", async () => {
   const { client } = createFakeClient({
     async wait() {

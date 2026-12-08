@@ -1,6 +1,7 @@
 import { optionalFields } from "../json-value.js";
 import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
+import { formatProcessHandle } from "../core/handles.js";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
   resolveCallerId,
@@ -39,23 +40,48 @@ const CODEX_REGISTRATIONS: readonly CodexRegistration[] = [
   registerProcessTools,
 ];
 
-function processResult(snapshot: ProcessSnapshot): string {
-  const status = snapshot.running
-    ? `Process running with session ID ${snapshot.sessionId}.`
-    : snapshot.timedOut
-      ? `Command timed out after ${snapshot.timeoutSeconds} seconds; its process group was stopped.`
-      : snapshot.signal
-        ? `Process exited after signal ${snapshot.signal}.`
-        : `Process exited with code ${snapshot.exitCode ?? "unknown"}.`;
+/** The surface a process tool is registered on, which decides how a running process is followed. */
+export interface ProcessResponseOptions {
+  /** True for a Code Mode script, which follows a running process through its job handle with wait and cancel. */
+  inCodeMode: boolean;
+}
+
+/**
+ * The job handle of a running process, for Code Mode only: no other surface has a tool that takes
+ * it, and a process that already exited is no longer tracked as a session.
+ */
+function processJobId(snapshot: ProcessSnapshot, { inCodeMode }: ProcessResponseOptions): string | undefined {
+  return inCodeMode && snapshot.sessionId !== undefined ? formatProcessHandle(snapshot.sessionId) : undefined;
+}
+
+function processStatus(snapshot: ProcessSnapshot, jobId: string | undefined): string {
+  if (snapshot.running && jobId !== undefined) {
+    return `Process running with job_id: ${jobId} (session ID ${snapshot.sessionId}). Return "${jobId}" from this script, then block on it with the read-only wait tool or read its output with tools.job_log from query, instead of looping write_stdin or sleep inside execute.`;
+  }
+
+  if (snapshot.running) return `Process running with session ID ${snapshot.sessionId}.`;
+
+  if (snapshot.timedOut) return `Command timed out after ${snapshot.timeoutSeconds} seconds; its process group was stopped.`;
+
+  if (snapshot.signal) return `Process exited after signal ${snapshot.signal}.`;
+
+  return `Process exited with code ${snapshot.exitCode ?? "unknown"}.`;
+}
+
+function processResult(snapshot: ProcessSnapshot, jobId: string | undefined): string {
+  const status = processStatus(snapshot, jobId);
 
   return snapshot.output
     ? `${snapshot.output.replace(/\n$/, "")}\n${status}`
     : status;
 }
 
-export function processOutputSchema(): Parameters<typeof z.object>[0] {
+export function processOutputSchema({ inCodeMode }: ProcessResponseOptions): Parameters<typeof z.object>[0] {
   return resultOutputSchema({
     session_id: z.number().optional(),
+    ...optionalFields(inCodeMode
+      ? { job_id: z.string().optional().describe("Job handle (proc_<session_id>) of a process that is still running; pass it to wait or cancel.") }
+      : undefined),
     running: z.boolean(),
     exit_code: z.number().int().optional(),
     signal: z.string().optional(),
@@ -66,8 +92,9 @@ export function processOutputSchema(): Parameters<typeof z.object>[0] {
   });
 }
 
-export function processToolResponse(snapshot: ProcessSnapshot) {
-  const result = processResult(snapshot);
+export function processToolResponse(snapshot: ProcessSnapshot, options: ProcessResponseOptions) {
+  const jobId = processJobId(snapshot, options);
+  const result = processResult(snapshot, jobId);
   const content = [textBlock(result)];
 
   return {
@@ -75,6 +102,7 @@ export function processToolResponse(snapshot: ProcessSnapshot) {
     structuredContent: {
       result,
       session_id: snapshot.sessionId,
+      ...optionalFields(jobId !== undefined ? { job_id: jobId } : undefined),
       running: snapshot.running,
       exit_code: snapshot.exitCode,
       signal: snapshot.signal,
@@ -213,7 +241,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
           .optional()
           .describe(`Approximate output token budget. Defaults to ${DEFAULT_MAX_OUTPUT_TOKENS}; truncated output names the log file that holds all of it.`),
       },
-      outputSchema: processOutputSchema(),
+      outputSchema: processOutputSchema({ inCodeMode }),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({
@@ -266,7 +294,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
         processLogFields,
       );
 
-      return processToolResponse(snapshot);
+      return processToolResponse(snapshot, { inCodeMode });
     },
   );
 
@@ -323,7 +351,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
           .optional()
           .describe(`Approximate output token budget. Defaults to ${DEFAULT_MAX_OUTPUT_TOKENS}; truncated output names the log file that holds all of it.`),
       },
-      outputSchema: processOutputSchema(),
+      outputSchema: processOutputSchema({ inCodeMode }),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({
@@ -366,9 +394,9 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
         && !snapshot.running
         && (snapshot.timedOut || snapshot.signal !== undefined || snapshot.exitCode !== 0);
 
-      return exitedWithFailure
-        ? { ...processToolResponse(snapshot), isError: true }
-        : processToolResponse(snapshot);
+      const response = processToolResponse(snapshot, { inCodeMode });
+
+      return exitedWithFailure ? { ...response, isError: true } : response;
     },
   );
 }
