@@ -15,9 +15,15 @@ from a git tag) and is not committed.
   pnpm lock resolved, and ships in the package. `overrides.effect` pins
   `4.0.0-rc.112` (the version pnpm resolved), without which npm's root
   install fails with ERESOLVE (drizzle-orm's optional peer `effect>=4.0.0`).
-- `src/fork-revision.ts` holds the fork revision (`r25` until the next
-  release); `devspace agents daemon status` reports
-  `<package version>-<FORK_REVISION>`.
+- `src/fork-revision.ts` holds the fork revision (`1.1.0-r30` currently;
+  `devspace agents daemon status` reports `<package version>-<FORK_REVISION>`):
+  - `r29` introduces the layered CQRS dual-plane Code Mode architecture
+    (`open_workspace`, `query`, `execute`, `wait`, `cancel`, `show_changes`).
+  - `r30` adds `QueryRunner` `AdmissionGate` bounds, `AbortSignal` propagation,
+    introspectable `FsmSnapshot` laws, live log fixes (workflows unavailable in
+    `job_list`, synchronous `cancel` settling on `proc_<session_id>`, Code Mode
+    `job_id` steering, `planeToolLogger` with single-pass argument redaction,
+    and missing out-of-root worktree DB row cleanup).
 - `r25` builds on `r24` with Migration 19 (`oauth-client-secret-prefix`),
   which upgrades legacy `r23` unprefixed 43-char base64url SHA-256
   `client_secret` digests in-place to `sha256:<digest>` without re-hashing.
@@ -39,10 +45,14 @@ from a git tag) and is not committed.
   `/healthz` (200) and an unauthenticated `GET /mcp` (401). Revert: run it
   with the previous tag.
 - `scripts/smoke.mjs [package-dir]` starts `serve` on a free port with a
-  temporary HOME and config dir and checks OAuth discovery and `iss`, a 1 MB
-  write, exec_command and bash yields, the bash deadline, bounded output with
-  the full log kept, the process title, and that SIGTERM finishes an
-  in-flight call, refuses new connections and exits 0.
+  temporary HOME and config dir and checks OAuth discovery and `iss`, CQRS tool
+  registration (`open_workspace`, `query`, `execute`, `wait`, `cancel`,
+  `show_changes`) with `readOnlyHint: true` on `query` and `wait`, disjoint
+  dual-plane signatures from `open_workspace`, failed `open_workspace`
+  logging, batched `query` reads, a 1 MB write via `execute`, Code Mode
+  `bash` synchronous completion, `execute` yield + `wait`, the bash deadline,
+  bounded output with the full log kept, the process title, and that SIGTERM
+  finishes an in-flight call, refuses new connections and exits 0.
 - `npm test` runs `behavior-tests/*.test.mjs` (fork deltas, against `dist/`)
   and then upstream's `src/**/*.test.ts`. CI (`.github/workflows/test.yml`,
   Node 22 and 24) runs `npm ci`, typecheck, `npm test` and the smoke script;
@@ -71,6 +81,48 @@ from a git tag) and is not committed.
 - Request logs retain only the Referer origin; client-controlled RPC IDs and
   methods are logged only as bounded strings or finite numbers. Workspace
   pages are not mounted unless `ui.enabled` is true.
+
+## CQRS Code Mode architecture (`src/core/`, `src/read-plane/`, `src/write-plane/`, `src/runtime/`, `src/mcp/cqrs-tools.ts`, `src/fsm.ts`, `src/eternal-laws.test.ts`)
+
+- Disjoint dual-plane MCP surface (`open_workspace`, read-only `query`,
+  `execute`, read-only `wait`, `cancel`, `show_changes`): `query` runs
+  `readOnlyHint: true` primitives (`read`, `list`, `search`, `git_read`,
+  `job_list`, `job_status`, `job_log`, and when subagents are enabled,
+  `agent_targets`, `agent_list`, `agent_show`, `agent_events`), while `execute`
+  adds mutating workspace, process, subagent, and workflow tools (`write`,
+  `edit`/`apply_patch`, `bash`/`exec_command`/`write_stdin`, `agent_run`,
+  `agent_continue`, `agent_stop`, `workflow_run`, `workflow_cancel`), with
+  `AgentBridge` initialized lazily on demand.
+- Bounded concurrency & cancellation: `AdmissionGate` bounds `QueryRunner` to
+  `MAX_RUNNING_QUERIES = 8` concurrent sandboxes and `MAX_QUEUED_QUERIES = 32`
+  queued callers under a shared deadline; `AbortSignal` propagates across
+  `query`, `execute` (yield wait), `wait`, `list`, `search`, `git_read`, `git()`,
+  and `CodeModeExecutions.start()`.
+- Introspectable FSMs & executable eternal laws: `src/fsm.ts` provides frozen
+  `FsmSnapshot` history (`fsmStart`, `fsmStep`, `fsmStepOrStay`, `fsmReplay`)
+  and unified `stopCause` states across `CodeModeExecutions` and
+  `ProcessSessionManager`. `src/eternal-laws.test.ts` enforces the one-way
+  layer DAG (`core` -> `runtime` | `read-plane` | `write-plane` -> `mcp`) and
+  FSM/domain invariants against real modules.
+- `JobCoordinator` lifecycle fixes: `job_list({ include_agents: true })`
+  treats `AgentBridgeError` with `WORKFLOWS_UNAVAILABLE` from `listWorkflows`
+  as `[]` while propagating all other errors; `cancel` on `proc_<session_id>`
+  waits via `waitOwned` up to `PROCESS_CANCEL_SETTLE_MS`
+  (`Math.min(STOP_ESCALATION_MS + 500, 5_000)` ms) so cancelled processes
+  settle to `status: "cancelled", running: false`.
+- Code Mode process responses (`inCodeMode` only): yielding `bash`,
+  `exec_command`, and `write_stdin` return `job_id: "proc_<session_id>"` and
+  steer running calls toward `wait` and `tools.job_log` instead of
+  `write_stdin` or `sleep` loops inside `execute` (direct-mode surfaces are
+  unchanged).
+- Schema rejection & inner-plane logging: `InvalidToolInputObserver` in
+  `src/mcp-modern-server.ts` logs rejected MCP tool inputs (field paths and
+  messages only, never values); `planeToolLogger` in
+  `src/tool-surfaces/shared.ts` logs every inner read-plane and write-plane
+  call with safe metadata only (`path`, `op`, `id`, `target`), redacting all
+  other argument strings (including JSON-escaped values and word-boundary-safe
+  short `<8`-char tokens) in a single pass across both the inner log and the
+  enclosing `query`/`execute` error log.
 
 ## Read (`src/pi-tools.ts`, `src/workspaces.ts`)
 
@@ -218,6 +270,10 @@ from a git tag) and is not committed.
   git's "not a git repository" answer means "not git", any other failure
   (git missing, timeout, dubious ownership) propagates. `getGitEligibility`
   uses it.
+- `cleanupManagedWorktree` deletes stale DB rows whose path outside a changed
+  `worktreeRoot` is confirmed absent on disk (`lstat` `ENOENT`), while any
+  existing entry (including symlinks) or un-inspectable path outside
+  `worktreeRoot` is still rejected via `assertAllowedPath` and never touched.
 
 ## Nested instruction discovery (`src/workspaces.ts`)
 
