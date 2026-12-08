@@ -49,8 +49,9 @@ export interface AdmissionSnapshot {
 /**
  * Bounded admission for a scarce resource: at most `maxActive` holders, at most `maxQueued`
  * waiters in arrival order. A full queue is backpressure, not buffering: the caller is rejected
- * at once and counted. A waiter whose `signal` aborts leaves the queue immediately, so an
- * abandoned caller can neither hold nor later receive a slot.
+ * at once and counted. A waiter whose `signal` aborts leaves the queue immediately, and one
+ * that aborts in the same turn it is handed a slot passes the slot on, so an abandoned caller
+ * never comes away holding one.
  */
 export class AdmissionGate {
   private active = 0;
@@ -87,7 +88,7 @@ export class AdmissionGate {
       throw new AdmissionRejectedError("queue_full", `All ${this.maxActive} slots are busy and ${this.maxQueued} callers are already waiting.`);
     }
 
-    return new Promise<() => void>((resolve, reject) => {
+    const release = await new Promise<() => void>((resolve, reject) => {
       const onAbort = (): void => {
         const position = this.waiters.indexOf(admit);
 
@@ -105,6 +106,16 @@ export class AdmissionGate {
       signal.addEventListener("abort", onAbort, { once: true });
       this.waiters.push(admit);
     });
+
+    // The hand-off detaches the abort listener, so an abort that lands after it but before this
+    // caller resumes went unseen: give the slot to the next waiter instead of to a caller that left.
+    if (signal.aborted) {
+      release();
+
+      throw new AdmissionRejectedError("aborted", "Aborted before a slot was free.");
+    }
+
+    return release;
   }
 
   private releaser(): () => void {

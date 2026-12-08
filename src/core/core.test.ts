@@ -352,3 +352,34 @@ test("AdmissionGate drops an aborted waiter at once and never grants it a slot",
   await assert.rejects(gate.acquire(abandoned.signal), AdmissionRejectedError);
   assert.equal(gate.snapshot().active, 0, "an already-aborted caller takes no slot");
 });
+
+test("AdmissionGate passes on a slot handed to a waiter that aborts in the same turn", async () => {
+  const gate = new AdmissionGate(1, 4);
+  const never = new AbortController().signal;
+  const release = await gate.acquire(never);
+  const leaving = new AbortController();
+  const left = gate.acquire(leaving.signal);
+  const patient = gate.acquire(never);
+
+  // The hand-off happens first, so the abort finds no listener left on the waiter.
+  release();
+  leaving.abort();
+
+  await assert.rejects(left, (error: Error) => error instanceof AdmissionRejectedError && error.reason === "aborted");
+
+  const releasePatient = await patient;
+
+  assert.deepEqual(gate.snapshot(), { active: 1, queued: 0, rejected: 0 }, "the slot went to the caller still waiting");
+  releasePatient();
+  assert.deepEqual(gate.snapshot(), { active: 0, queued: 0, rejected: 0 });
+
+  // Control: with nobody behind it, the returned slot is simply freed.
+  const held = await gate.acquire(never);
+  const alone = new AbortController();
+  const lone = gate.acquire(alone.signal);
+
+  held();
+  alone.abort();
+  await assert.rejects(lone, AdmissionRejectedError);
+  assert.equal(gate.snapshot().active, 0);
+});
