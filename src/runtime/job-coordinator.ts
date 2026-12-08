@@ -22,10 +22,10 @@ import { isJsonValue, optionalFields, type JsonValue, type WireInput } from "../
 import type { LocalAgentTurnEvent } from "../local-agent-events.js";
 import type { LocalAgentWaitResult } from "../local-agent-manager.js";
 import type { LocalAgentRecord } from "../local-agent-store.js";
-import type { ProcessSessionManager, ProcessSessionSummary } from "../process-sessions.js";
-import type { WorkflowRun, WorkflowStatus } from "../workflow-types.js";
+import { STOP_ESCALATION_MS, type ProcessSessionManager, type ProcessSessionSummary } from "../process-sessions.js";
+import { WORKFLOWS_UNAVAILABLE, type WorkflowRun, type WorkflowStatus } from "../workflow-types.js";
 import type { Workspace } from "../workspaces.js";
-import type { AgentBridge } from "./agent-bridge.js";
+import { AgentBridgeError, type AgentBridge } from "./agent-bridge.js";
 
 /** Most handles one `wait` or `cancel` call may name; each agent or workflow handle holds a daemon connection while waiting. */
 export const MAX_JOB_HANDLES_PER_CALL = 64;
@@ -35,6 +35,12 @@ export const MAX_JOB_HANDLES_PER_CALL = 64;
  * it, and the returned text is cut down from it to the caller's byte budget.
  */
 const PROCESS_LOG_SCAN_BYTES = MAX_OUTPUT_MAX_BYTES;
+
+/**
+ * Longest `cancel` holds for a stopped process to exit. A process that honors SIGTERM settles in
+ * milliseconds; one that ignores it is killed after `STOP_ESCALATION_MS`, and the margin lets its log flush.
+ */
+const PROCESS_CANCEL_SETTLE_MS = Math.min(STOP_ESCALATION_MS + 500, 5_000);
 
 /** Configuration options for `JobCoordinator`. */
 export interface JobCoordinatorOptions {
@@ -230,6 +236,20 @@ function workflowToJobSnapshot(run: WorkflowRun): JobSnapshot {
   };
 }
 
+/**
+ * Workflow runs of a workspace. A daemon running without the experimental workflow engine has
+ * none, which is an answer rather than a failure; every other error propagates.
+ */
+async function listWorkflowsWhenAvailable(agents: AgentBridge, workspace: Workspace): Promise<WorkflowRun[]> {
+  try {
+    return await agents.listWorkflows(workspace);
+  } catch (error) {
+    if (error instanceof AgentBridgeError && error.code === WORKFLOWS_UNAVAILABLE) return [];
+
+    throw error;
+  }
+}
+
 function formatAgentEventLine(event: LocalAgentTurnEvent): string {
   switch (event.type) {
     case "turn_started":
@@ -312,7 +332,7 @@ export class JobCoordinator implements JobReadPort {
     if (options.includeAgents && this.options.agents?.isEnabled()) {
       const [agents, workflows] = await Promise.all([
         this.options.agents.list(workspace),
-        this.options.agents.listWorkflows(workspace),
+        listWorkflowsWhenAvailable(this.options.agents, workspace),
       ]);
 
       for (const agent of agents) {
@@ -605,8 +625,10 @@ export class JobCoordinator implements JobReadPort {
       case "process":
         this.options.processes.terminate(workspace.id, parsed.sessionId, callerId);
 
+        // waitOwned resolves with the session's summary however the process ended, and with
+        // running: true only if it outlived the SIGKILL escalation.
         return processToJobSnapshot(
-          this.options.processes.getOwnedSnapshot(workspace.id, parsed.sessionId, callerId),
+          await this.options.processes.waitOwned(workspace.id, parsed.sessionId, PROCESS_CANCEL_SETTLE_MS, callerId),
         );
 
       case "agent":

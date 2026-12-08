@@ -1,22 +1,24 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Result } from "better-result";
 import * as z from "zod/v4";
 import { CodeModeExecutions } from "./code-mode-executions.js";
-import { loadConfig } from "../config.js";
+import { loadConfig, type ServerConfig } from "../config.js";
 import type { LocalAgentTurnEvents, LocalAgentWaitResult } from "../local-agent-manager.js";
 import type { LocalAgentRecord, LocalAgentWorkspaceScope } from "../local-agent-store.js";
+import { isJsonNumber, optionalFields, type JsonObject, type WireInput } from "../json-value.js";
 import { ProcessSessionManager } from "../process-sessions.js";
+import { unsafeNarrow } from "../unsafe-narrow.js";
 import { writeTestDevspaceConfig } from "../test-support/config.js";
 import { textBlock } from "../tool-surfaces/shared.js";
-import type { WorkflowRun } from "../workflow-types.js";
+import { WorkflowError, type WorkflowRun } from "../workflow-types.js";
 import { WorkspaceRegistry, type Workspace } from "../workspaces.js";
 import { registerReadPlaneTools } from "../read-plane/register.js";
 import { registerWritePlaneTools } from "../write-plane/register.js";
-import { AgentBridge, type AgentClientLike } from "./agent-bridge.js";
+import { AgentBridge, AgentBridgeError, type AgentClientLike } from "./agent-bridge.js";
 import { CodeModeRegistry } from "./code-registry.js";
 import { JobCoordinator } from "./job-coordinator.js";
 import { MAX_QUEUED_QUERIES, MAX_RUNNING_QUERIES, QueryRunner } from "./query-runner.js";
@@ -30,6 +32,69 @@ function testWorkspace(root: string): Workspace {
     skills: [],
     skillDiagnostics: [],
     agentProfiles: [],
+  };
+}
+
+function subagentsTestConfig(workDir: string, logging?: Partial<ServerConfig["logging"]>): ServerConfig {
+  return loadConfig(writeTestDevspaceConfig(join(workDir, "config"), {
+    storage: { stateDir: join(workDir, "state") },
+    workspaces: { allowedRoots: [workDir] },
+    subagents: { enabled: true, instructions: "on-demand", providers: [], sandboxFallback: "fail" },
+    ...optionalFields(logging ? { logging } : undefined),
+  }));
+}
+
+/** A daemon client whose every operation fails unless the test overrides it. */
+function agentClient(overrides: Partial<AgentClientLike>): AgentClientLike {
+  const unused = async (): Promise<never> => {
+    throw new Error("This daemon operation is not part of the test.");
+  };
+
+  return {
+    start: unused,
+    continue: unused,
+    get: unused,
+    list: unused,
+    wait: unused,
+    stopAgent: unused,
+    events: unused,
+    runWorkflow: unused,
+    getWorkflow: unused,
+    listWorkflows: unused,
+    waitWorkflow: unused,
+    cancelWorkflow: unused,
+    ...overrides,
+  };
+}
+
+async function coordinatorFixture(t: test.TestContext, client: AgentClientLike) {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-coordinator-test-"));
+  const workspace = testWorkspace(workDir);
+  const processes = new ProcessSessionManager({ logDir: join(workDir, "logs") });
+  const executions = new CodeModeExecutions(processes);
+  const agents = new AgentBridge({ config: subagentsTestConfig(workDir), clientFactory: () => client });
+
+  t.after(async () => {
+    await executions.shutdown();
+    await processes.shutdown();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  return { workspace, processes, coordinator: new JobCoordinator({ executions, processes, agents }) };
+}
+
+function listedAgent(workspace: Workspace): LocalAgentRecord {
+  return {
+    id: "agt_listed01",
+    workspaceId: workspace.id,
+    workspaceRoot: workspace.root,
+    profileName: "reviewer",
+    providerInstanceId: "codex",
+    driver: "codex",
+    writeMode: "read_only",
+    status: "running",
+    createdAt: "2026-12-08T00:00:00Z",
+    updatedAt: "2026-12-08T00:00:00Z",
   };
 }
 
@@ -634,4 +699,274 @@ test("JobCoordinator handles wf_ workflow handles, wait(any) sibling rejection r
   const abortedQuery = await runner.run(registry, workspace.id, "return 1;", { signal: abortController.signal });
   assert.equal(abortedQuery.status, "failed");
   assert.match(abortedQuery.error ?? "", /aborted/i);
+});
+
+test("JobCoordinator.list with includeAgents returns agents when the daemon has workflows disabled", async (t) => {
+  let workflowListings = 0;
+
+  const fixture = await coordinatorFixture(t, agentClient({
+    list: async (scope) => Result.ok([listedAgent(testWorkspace(scope.workspaceRoot))]),
+    listWorkflows: async () => {
+      workflowListings += 1;
+
+      return Result.err(new WorkflowError("WORKFLOWS_UNAVAILABLE", "Workflows are experimental and disabled in this daemon."));
+    },
+  }));
+
+  const listed = await fixture.coordinator.list(fixture.workspace, "owner_1", { includeAgents: true });
+
+  assert.equal(workflowListings, 1, "the daemon was asked, and its refusal was read as no workflows");
+  assert.deepEqual(listed.map((job) => [job.id, job.kind, job.status]), [["agt_listed01", "agent", "running"]]);
+});
+
+test("JobCoordinator.list still fails on every daemon error other than disabled workflows", async (t) => {
+  const agentsOk: AgentClientLike["list"] = async () => Result.ok([]);
+
+  const storeFailure = await coordinatorFixture(t, agentClient({
+    list: agentsOk,
+    listWorkflows: async () => Result.err(new WorkflowError("WORKFLOW_STORE_FAILED", "Workflow store is unreadable.")),
+  }));
+
+  await assert.rejects(
+    () => storeFailure.coordinator.list(storeFailure.workspace, "owner_1", { includeAgents: true }),
+    (error: Error) => {
+      assert.ok(error instanceof AgentBridgeError);
+      assert.equal(error.code, "WORKFLOW_STORE_FAILED");
+      assert.equal(error.message, "Workflow store is unreadable.");
+
+      return true;
+    },
+  );
+
+  // An error that only mentions the code in its message carries no daemon code and is not absorbed.
+  const uncoded = await coordinatorFixture(t, agentClient({
+    list: agentsOk,
+    listWorkflows: async () => {
+      throw new Error("WORKFLOWS_UNAVAILABLE");
+    },
+  }));
+
+  await assert.rejects(
+    () => uncoded.coordinator.list(uncoded.workspace, "owner_1", { includeAgents: true }),
+    /^Error: WORKFLOWS_UNAVAILABLE$/,
+  );
+
+  // Disabled workflows never excuse a failing agent listing.
+  const agentsDown = await coordinatorFixture(t, agentClient({
+    list: async () => {
+      throw new Error("agentd is unreachable");
+    },
+    listWorkflows: async () => Result.err(new WorkflowError("WORKFLOWS_UNAVAILABLE", "Workflows are disabled.")),
+  }));
+
+  await assert.rejects(
+    () => agentsDown.coordinator.list(agentsDown.workspace, "owner_1", { includeAgents: true }),
+    /agentd is unreachable/,
+  );
+});
+
+test("JobCoordinator.cancel returns a process handle as cancelled and no longer running", { skip: process.platform === "win32" }, async (t) => {
+  const { coordinator, processes, workspace } = await coordinatorFixture(t, agentClient({}));
+
+  const started = await processes.start({
+    workspaceId: workspace.id,
+    callerId: "owner_1",
+    cwd: workspace.root,
+    command: "sleep 30",
+    yieldTimeMs: 0,
+  });
+
+  assert.equal(started.running, true);
+
+  const handle = `proc_${started.sessionId}`;
+
+  await assert.rejects(() => coordinator.cancel(workspace, [handle], "intruder"), /does not exist for this caller/);
+  assert.equal((await coordinator.getStatus(workspace, handle, "owner_1")).running, true, "a refused cancel stops nothing");
+
+  const startedAt = performance.now();
+  const cancelled = await coordinator.cancel(workspace, [handle], "owner_1");
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.deepEqual(cancelled.map((job) => [job.id, job.status, job.running]), [[handle, "cancelled", false]]);
+  assert.ok(elapsedMs < 1_000, `cancel settled in ${Math.round(elapsedMs)}ms`);
+
+  // The session is retained after exit: status and a repeated cancel report the same terminal state.
+  const status = await coordinator.getStatus(workspace, handle, "owner_1");
+
+  assert.deepEqual([status.status, status.running], ["cancelled", false]);
+  assert.deepEqual(
+    (await coordinator.cancel(workspace, [handle], "owner_1")).map((job) => [job.status, job.running]),
+    [["cancelled", false]],
+  );
+});
+
+test("JobCoordinator.cancel outlasts a process that ignores SIGTERM, and never relabels a finished one", { skip: process.platform === "win32" }, async (t) => {
+  const { coordinator, processes, workspace } = await coordinatorFixture(t, agentClient({}));
+
+  const stubborn = await processes.start({
+    workspaceId: workspace.id,
+    callerId: "owner_1",
+    cwd: workspace.root,
+    command: "trap '' TERM; echo armed; while true; do sleep 0.1; done",
+    yieldTimeMs: 0,
+  });
+
+  const stubbornHandle = `proc_${stubborn.sessionId}`;
+
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if ((await coordinator.readLog(workspace, stubbornHandle, "owner_1")).text.includes("armed")) break;
+
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+
+  const startedAt = performance.now();
+  const [killed] = await coordinator.cancel(workspace, [stubbornHandle], "owner_1");
+  const elapsedMs = performance.now() - startedAt;
+
+  assert.deepEqual([killed!.status, killed!.running], ["cancelled", false]);
+  assert.ok(elapsedMs >= 900 && elapsedMs < 4_000, `SIGKILL escalation settled in ${Math.round(elapsedMs)}ms`);
+
+  // Cancelling a process that already failed on its own changes nothing about its outcome.
+  const failed = await processes.start({
+    workspaceId: workspace.id,
+    callerId: "owner_1",
+    cwd: workspace.root,
+    command: "sleep 0.05; exit 3",
+    yieldTimeMs: 0,
+  });
+
+  const failedHandle = `proc_${failed.sessionId}`;
+
+  await coordinator.wait(workspace, [failedHandle], "owner_1", { yieldTimeMs: 5_000 });
+
+  const [alreadyFailed] = await coordinator.cancel(workspace, [failedHandle], "owner_1");
+
+  assert.deepEqual([alreadyFailed!.status, alreadyFailed!.running, alreadyFailed!.exit_code], ["failed", false, 3]);
+});
+
+test("plane tools log one tool_call per inner call with safe metadata and never the secret arguments", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-plane-log-test-"));
+  const repoDir = join(workDir, "repo");
+  const secret = "SECRET_TOKEN_9f3a7c";
+
+  await mkdir(join(repoDir, "src"), { recursive: true });
+  await writeFile(join(repoDir, "src", "a.ts"), `export const token = "${secret}";\n`);
+
+  const config = subagentsTestConfig(workDir, { level: "info", format: "json", toolCalls: true });
+  const workspaces = new WorkspaceRegistry(config);
+  const { workspace } = await workspaces.openWorkspace({ path: repoDir });
+  const processes = new ProcessSessionManager({ logDir: join(workDir, "logs") });
+  const executions = new CodeModeExecutions(processes);
+
+  const agents = new AgentBridge({
+    config,
+    clientFactory: () => agentClient({
+      start: async (input) => {
+        if (input.agentId?.includes("json-echo")) throw new Error(`Provider rejected the brief as JSON: ${JSON.stringify(input.prompt)}`);
+
+        throw new Error(`Provider rejected the brief: ${input.prompt}`);
+      },
+    }),
+  });
+
+  const jobs = new JobCoordinator({ executions, processes, agents });
+  const lines: string[] = [];
+  const original = { log: console.log, warn: console.warn };
+  const capture = (...args: WireInput[]): void => { lines.push(args.map(String).join(" ")); };
+
+  console.log = capture;
+  console.warn = capture;
+
+  t.after(async () => {
+    console.log = original.log;
+    console.warn = original.warn;
+    await executions.shutdown();
+    await processes.shutdown();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const registerPlanes = (planeConfig: ServerConfig | undefined): CodeModeRegistry => {
+    const registry = new CodeModeRegistry();
+    const logging = planeConfig ? { config: planeConfig } : {};
+
+    registerReadPlaneTools({ target: registry.registrationTarget, workspaces, jobs, agents, ...logging });
+    registerWritePlaneTools({ target: registry.registrationTarget, workspaces, agents, ...logging });
+
+    return registry;
+  };
+
+  const call = async (registry: CodeModeRegistry, name: string, args: JsonObject): Promise<WireInput> => {
+    const tool = registry.executeTools(workspace.id, "owner_1").find((entry) => entry.name === name);
+
+    assert.ok(tool, `${name} is registered`);
+
+    return tool.execute(args, { signal: new AbortController().signal });
+  };
+
+  const logged = registerPlanes(config);
+
+  // SAFETY: A search result is shaped by the tool's output schema.
+  const found = unsafeNarrow<{ matches: Array<{ path: string }> }>(
+    await call(logged, "search", { pattern: secret, literal: true, path: "src" }),
+  );
+
+  assert.deepEqual(found.matches.map((match) => match.path), ["src/a.ts"]);
+  await call(logged, "list", { path: "src" });
+  await call(logged, "job_list", {});
+  await assert.rejects(() => call(logged, "search", { pattern: `(${secret}[` }), new RegExp(secret), "the caller still sees the real error");
+  await assert.rejects(() => call(logged, "job_status", { id: "proc_424242" }), /Unknown process session: 424242/);
+  await assert.rejects(() => call(logged, "git_read", { op: "show" }), /ref is required/);
+  await assert.rejects(() => call(logged, "agent_run", { target: "reviewer", prompt: `use ${secret}` }), new RegExp(secret));
+
+  const toolCalls = lines.flatMap((line) => {
+    try {
+      // SAFETY: JSON log lines are objects.
+      return [JSON.parse(line) as JsonObject];
+    } catch {
+      return [];
+    }
+  }).filter((entry) => entry.event === "tool_call");
+
+  const outcome = (tool: string, success: boolean) => toolCalls.filter((entry) => entry.tool === tool && entry.success === success);
+
+  assert.deepEqual(toolCalls.map((entry) => entry.tool), ["search", "list", "job_list", "search", "job_status", "git_read", "agent_run"]);
+  assert.ok(toolCalls.every((entry) => entry.workspaceId === workspace.id && isJsonNumber(entry.durationMs)));
+  assert.equal(outcome("search", true)[0]!.path, "src");
+  assert.equal(outcome("list", true)[0]!.path, "src");
+  assert.equal(outcome("job_list", true).length, 1);
+  assert.match(String(outcome("search", false)[0]!.error), /\[redacted\]/);
+  assert.equal(outcome("job_status", false)[0]!.id, "proc_424242");
+  assert.match(String(outcome("job_status", false)[0]!.error), /Unknown process session: 424242/);
+  assert.equal(outcome("git_read", false)[0]!.op, "show");
+  assert.equal(outcome("agent_run", false)[0]!.target, "reviewer");
+  assert.equal(String(outcome("agent_run", false)[0]!.error), "Provider rejected the brief: [redacted]");
+
+  for (const entry of toolCalls) {
+    assert.equal("pattern" in entry || "prompt" in entry || "glob" in entry, false, "argument fields outside the safe set are never logged");
+  }
+
+  assert.equal(lines.some((line) => line.includes(secret)), false, "no log line carries the secret pattern or prompt");
+
+  // A short argument is cut only where it stands alone, so it cannot shred the words of the message,
+  // and one argument never rewrites the placeholder left for another.
+  lines.length = 0;
+  await assert.rejects(() => call(logged, "agent_run", { target: "reviewer", prompt: "e", model: "r" }), /brief: e$/);
+  await assert.rejects(() => call(logged, "agent_run", { target: "reviewer", prompt: "pw" }), /brief: pw$/);
+  await assert.rejects(() => call(logged, "agent_run", { target: "reviewer", prompt: "abcdefgh", model: "red" }), /brief: abcdefgh$/);
+  // An escaped echo of a multi-line value is cut too.
+  await assert.rejects(
+    () => call(logged, "agent_run", { target: "reviewer", prompt: "line one\nline \"two\"", request_id: "json-echo" }),
+    /line one/,
+  );
+  assert.deepEqual(lines.map((line) => JSON.parse(line).error), [
+    "Provider rejected the brief: [redacted]",
+    "Provider rejected the brief: [redacted]",
+    "Provider rejected the brief: [redacted]",
+    "Provider rejected the brief as JSON: \"[redacted]\"",
+  ]);
+
+  // Without a config the planes run unlogged, as unit-test callers register them.
+  lines.length = 0;
+  await call(registerPlanes(undefined), "list", {});
+  assert.deepEqual(lines, []);
 });

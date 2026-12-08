@@ -56,7 +56,8 @@ export const DEFAULT_COMPLETED_SESSION_TTL_MS = 60 * 60_000;
 export const DEFAULT_MAX_COMPLETED_SESSIONS = 128;
 const DEFAULT_LOG_RETENTION_MS = 15 * 60_000;
 
-const STOP_ESCALATION_MS = 1_000;
+/** Grace between the signal that stops a session and the SIGKILL sent if its process group is still alive. */
+export const STOP_ESCALATION_MS = 1_000;
 const DEFAULT_COLUMNS = 80;
 const DEFAULT_ROWS = 24;
 const OWNER_TERMINATE_GRACE_MS = 2_000;

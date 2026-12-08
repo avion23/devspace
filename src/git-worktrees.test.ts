@@ -1,7 +1,7 @@
 import { isErrorValue, type WireInput } from "./json-value.js";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { mkdir, mkdtemp, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { platform } from "node:os";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -184,6 +184,60 @@ test("missing worktree directories only clear stale persisted sessions", async (
 
   assert.deepEqual(result.missing, ["ws_missing"]);
   assert.equal(fixture.store.getSession("ws_missing"), undefined);
+});
+
+test("a stale session whose directory is gone is cleared even outside the current worktree root", async (t) => {
+  const fixture = await worktreeFixture(t, "ws_inside");
+  const formerRoot = join(fixture.root, "former-worktrees");
+  await mkdir(formerRoot);
+  fixture.store.createSession({
+    id: "ws_moved_root",
+    root: join(formerRoot, "gone"),
+    mode: "worktree",
+    sourceRoot: fixture.sourceRoot,
+    managed: true,
+  });
+
+  const result = unwrap(await cleanupManagedWorktrees({
+    store: fixture.store,
+    worktreeRoot: fixture.worktreeRoot,
+    allowedRoots: [fixture.root],
+    staleBefore: futureCutoff(),
+  }));
+
+  assert.deepEqual(result.missing, ["ws_moved_root"]);
+  assert.deepEqual(result.failed, []);
+  assert.equal(fixture.store.getSession("ws_moved_root"), undefined);
+  assert.deepEqual(await readdir(formerRoot), [], "nothing was created or removed outside the worktree root");
+});
+
+test("a stale session whose directory still exists outside the worktree root is never touched", async (t) => {
+  const fixture = await worktreeFixture(t, "ws_inside");
+  const outsidePath = join(fixture.root, "former-worktrees", "kept");
+  await mkdir(outsidePath, { recursive: true });
+  await writeFile(join(outsidePath, "work.txt"), "unsaved work\n");
+  fixture.store.createSession({
+    id: "ws_outside",
+    root: outsidePath,
+    mode: "worktree",
+    sourceRoot: fixture.sourceRoot,
+    managed: true,
+  });
+
+  const result = unwrap(await cleanupManagedWorktrees({
+    store: fixture.store,
+    worktreeRoot: fixture.worktreeRoot,
+    allowedRoots: [fixture.root],
+    staleBefore: futureCutoff(),
+  }));
+
+  assert.deepEqual(result.missing, []);
+  assert.deepEqual(result.failed.map((entry) => entry.workspaceId), ["ws_outside"]);
+  assert.equal(ManagedWorktreeError.is(result.failed[0]?.error), true);
+  assert.match(result.failed[0]!.error.message, /outside allowed roots/);
+  assert.equal(await readFile(join(outsidePath, "work.txt"), "utf8"), "unsaved work\n");
+  assert.ok(fixture.store.getSession("ws_outside"));
+  assert.equal(result.removed.some((entry) => entry.workspaceId === "ws_inside"), true, "the rejection does not block other sessions");
 });
 
 test("one broken stale session does not block cleanup of another", async (t) => {

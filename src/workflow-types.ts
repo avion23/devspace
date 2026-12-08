@@ -8,6 +8,9 @@ export type WorkflowWriteMode = "read_only" | "allowed";
 
 export interface WorkflowFailure { code: string; message: string; retryable: boolean }
 
+/** Code of the error a daemon started without the experimental workflow engine answers every workflow request with. */
+export const WORKFLOWS_UNAVAILABLE = "WORKFLOWS_UNAVAILABLE";
+
 export class WorkflowError extends Error {
   constructor(readonly code: string, message: string, readonly retryable = false) {
     super(message);

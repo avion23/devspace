@@ -237,7 +237,7 @@ function registerShellTool(context: ToolRegistrationContext): void {
               : `Milliseconds to wait before returning a running session. Defaults to ${config.processes.defaultExecYieldMs}, maximum ${maxYieldMs}.`,
           ),
       },
-      outputSchema: processOutputSchema(),
+      outputSchema: processOutputSchema({ inCodeMode }),
       annotations: SHELL_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, working_directory, command, timeout, yield_time_ms }, { authInfo }) => {
@@ -280,9 +280,9 @@ function registerShellTool(context: ToolRegistrationContext): void {
         && (snapshot.timedOut || snapshot.signal !== undefined || snapshot.exitCode !== 0);
 
       // Like a blocking bash call, a failed command is a tool error; its output stays in the result.
-      return exitedWithFailure
-        ? { ...processToolResponse(snapshot), isError: true }
-        : processToolResponse(snapshot);
+      const response = processToolResponse(snapshot, { inCodeMode });
+
+      return exitedWithFailure ? { ...response, isError: true } : response;
     },
   );
 }
