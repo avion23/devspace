@@ -94,6 +94,11 @@ For UI changes, include before/after images and a short interaction video when b
 ## Where code lives
 
 - `src/server.ts` — MCP server setup, tool registration, and response wiring.
+- `src/core/` — shared leaf types, handles, output budgets, ports, and `AdmissionGate` concurrency primitives.
+- `src/read-plane/` and `src/write-plane/` — Code Mode read-only inspection and mutating subagent/workflow tools.
+- `src/runtime/` — `QueryRunner`, `CodeModeExecutions`, `JobCoordinator`, `CodeModeRegistry`, and lazy `AgentBridge`.
+- `src/mcp/cqrs-tools.ts` — outer CQRS MCP handlers (`query`, `execute`, `wait`, `cancel`).
+- `src/fsm.ts` and `src/eternal-laws.test.ts` — introspectable FSM snapshots/replay and executable DAG/invariant laws.
 - `src/workspaces.ts` — workspace lifecycle, instructions, skills, and profiles.
 - `src/roots.ts` — allowed roots and path containment.
 - `src/process-sessions.ts` — long-running process lifecycle.

@@ -34,18 +34,20 @@ Code Mode (`tools.codeMode: true`) is enabled by default so remote MCP hosts can
 batch read-only inspections in `query`, run writes/shell/subagent dispatches in
 `execute`, wait on handles in `wait`, and cancel handles in `cancel`. Inside
 `execute`, `tools.bash` and `tools.exec_command` wait synchronously until
-completion unless `yield_time_ms` is passed.
+completion unless `yield_time_ms` is passed; when a process stays running, it
+returns `job_id: "proc_<session_id>"` so the script can return that handle for
+read-only `wait` / `tools.job_log` rather than looping `write_stdin` or
+`sleep` inside `execute`.
 
-On direct MCP calls (`tools.codeMode: false`) or outer CQRS `query`/`execute`/`wait`,
-defaults are configurable under `processes` (`defaultExecYieldMs`: 50 s,
-`defaultPollYieldMs`: 50 s, `maxYieldMs`: 55 s,
+On direct MCP calls (`tools.codeMode: false`), if `running` is true on a process
+session, poll `write_stdin` with the same `workspace_id` and `session_id` (do
+not rerun the command; send `chars="\u0003"` to cancel the owned process
+group). Across both modes, defaults are configurable under `processes`
+(`defaultExecYieldMs`: 50 s, `defaultPollYieldMs`: 50 s, `maxYieldMs`: 55 s,
 `defaultCommandTimeoutSeconds`: 900 s, `maxCommandTimeoutSeconds`: 3600 s,
-`maxScriptMs`: 60 min, `completedSessionTtlMs`: 60 min).
-If `running` is true on a process session, poll `write_stdin` with the same
-`workspace_id` and `session_id`; do not rerun the command. Bash's `timeout`
-(default 900 s, max 3600 s) is the execution deadline across polls. Send
-`chars="\u0003"` to cancel the owned process group. Truncated output names a
-log file that holds all of it.
+`maxScriptMs`: 60 min, `completedSessionTtlMs`: 60 min), `timeout` is the
+execution deadline across polls, and truncated output names a log file that
+holds all of it.
 
 Text reads stream only the requested range, with bounded output; the 5 MiB
 guard applies only to images. `read` also accepts the exact
@@ -57,6 +59,7 @@ symlink that redirects it.
 ```
 npm ci
 npm run typecheck
+npx oxlint
 npm test
 node scripts/smoke.mjs
 ```
