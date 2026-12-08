@@ -6,15 +6,15 @@ import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "./pro
 import type { CodeModeRegistry } from "./code-mode-registry.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
-export const DEFAULT_CODE_MODE_YIELD_MS = 25_000;
-export const DEFAULT_CODE_MODE_POLL_MS = 25_000;
+export const DEFAULT_CODE_MODE_YIELD_MS = 50_000;
+export const DEFAULT_CODE_MODE_POLL_MS = 50_000;
 export const MAX_CODE_MODE_YIELD_MS = 55_000;
-export const MAX_SCRIPT_MS = 15 * 60_000;
+export const MAX_SCRIPT_MS = 60 * 60_000;
 export const MAX_CALLS = 128;
 export const MAX_CONCURRENT_CALLS = 8;
 
 // Each running script holds a worker with its own 256 MiB heap allowance.
-export const MAX_RUNNING_EXECUTIONS = 4;
+export const MAX_RUNNING_EXECUTIONS = 8;
 export const DEFAULT_COMPLETED_EXECUTION_TTL_MS = 60 * 60_000;
 export const DEFAULT_MAX_COMPLETED_EXECUTIONS = 64;
 
@@ -22,6 +22,7 @@ export interface CodeModeExecutionsOptions {
   defaultExecYieldMs?: number;
   defaultPollYieldMs?: number;
   maxYieldMs?: number;
+  maxScriptMs?: number;
   completedTtlMs?: number;
   maxCompletedExecutions?: number;
 }
@@ -112,6 +113,7 @@ export class CodeModeExecutions {
   private readonly defaultExecYieldMs: number;
   private readonly defaultPollYieldMs: number;
   private readonly maxYieldMs: number;
+  private readonly maxScriptMs: number;
   private readonly completedTtlMs: number;
   private readonly maxCompletedExecutions: number;
 
@@ -120,15 +122,17 @@ export class CodeModeExecutions {
     options: CodeModeExecutionsOptions = {},
   ) {
     this.maxYieldMs = options.maxYieldMs ?? MAX_CODE_MODE_YIELD_MS;
+    this.maxScriptMs = options.maxScriptMs ?? MAX_SCRIPT_MS;
     this.defaultExecYieldMs = options.defaultExecYieldMs ?? Math.min(DEFAULT_CODE_MODE_YIELD_MS, this.maxYieldMs);
     this.defaultPollYieldMs = options.defaultPollYieldMs ?? Math.min(DEFAULT_CODE_MODE_POLL_MS, this.maxYieldMs);
 
     if (
       !Number.isFinite(this.maxYieldMs) || this.maxYieldMs < 1
+      || !Number.isFinite(this.maxScriptMs) || this.maxScriptMs < 1
       || !Number.isFinite(this.defaultExecYieldMs) || this.defaultExecYieldMs < 0 || this.defaultExecYieldMs > this.maxYieldMs
       || !Number.isFinite(this.defaultPollYieldMs) || this.defaultPollYieldMs < 0 || this.defaultPollYieldMs > this.maxYieldMs
     ) {
-      throw new Error("Code Mode yield bounds must satisfy 0 <= defaultExecYieldMs, defaultPollYieldMs <= maxYieldMs.");
+      throw new Error("Code Mode yield bounds must satisfy 0 <= defaultExecYieldMs, defaultPollYieldMs <= maxYieldMs and maxScriptMs >= 1.");
     }
 
     this.completedTtlMs = options.completedTtlMs ?? DEFAULT_COMPLETED_EXECUTION_TTL_MS;
@@ -301,7 +305,7 @@ export class CodeModeExecutions {
 
       const sandbox = new CodemodeSandbox({
         tools,
-        timeoutMs: MAX_SCRIPT_MS,
+        timeoutMs: this.maxScriptMs,
         memoryLimitBytes: 256 * 1024 * 1024,
       });
 

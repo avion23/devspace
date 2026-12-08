@@ -37,11 +37,13 @@ and `cancel_execution`). Inside `execute`, `tools.bash` and
 is passed.
 
 On direct MCP calls (`tools.codeMode: false`) or outer `execute`/`poll_execution`,
-defaults are configurable under `processes` (`defaultExecYieldMs`: 25 s,
-`defaultPollYieldMs`: 25 s, `maxYieldMs`: 55 s, `completedSessionTtlMs`: 60 min).
+defaults are configurable under `processes` (`defaultExecYieldMs`: 50 s,
+`defaultPollYieldMs`: 50 s, `maxYieldMs`: 55 s,
+`defaultCommandTimeoutSeconds`: 900 s, `maxCommandTimeoutSeconds`: 3600 s,
+`maxScriptMs`: 60 min, `completedSessionTtlMs`: 60 min).
 If `running` is true on a process session, poll `write_stdin` with the same
 `workspace_id` and `session_id`; do not rerun the command. Bash's `timeout`
-(default 300 s, max 900 s) is the execution deadline across polls. Send
+(default 900 s, max 3600 s) is the execution deadline across polls. Send
 `chars="\u0003"` to cancel the owned process group. Truncated output names a
 log file that holds all of it.
 

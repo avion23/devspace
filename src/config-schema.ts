@@ -36,12 +36,18 @@ const toolsConfigSchema = z.object({
 }).strict().prefault({});
 
 const processesConfigSchema = z.object({
-  defaultExecYieldMs: z.number().int().min(0).max(120_000).default(25_000)
+  defaultExecYieldMs: z.number().int().min(0).max(120_000).default(50_000)
     .describe("Default milliseconds to wait before returning a running session/script on start."),
-  defaultPollYieldMs: z.number().int().min(0).max(120_000).default(25_000)
+  defaultPollYieldMs: z.number().int().min(0).max(120_000).default(50_000)
     .describe("Default milliseconds to wait before returning while polling a running session/script."),
   maxYieldMs: z.number().int().min(1_000).max(120_000).default(55_000)
     .describe("Maximum model-facing yield window in milliseconds for direct shell/poll and Code Mode calls."),
+  defaultCommandTimeoutSeconds: z.number().int().min(1).max(7_200).default(900)
+    .describe("Default execution timeout in seconds for bash commands across polls."),
+  maxCommandTimeoutSeconds: z.number().int().min(1).max(7_200).default(3_600)
+    .describe("Maximum execution timeout in seconds allowed for bash commands."),
+  maxScriptMs: z.number().int().min(1_000).max(2 * 60 * 60_000).default(60 * 60_000)
+    .describe("Maximum lifetime in milliseconds for a Code Mode script and its synchronous inner commands."),
   completedSessionTtlMs: z.number().int().min(1_000).max(24 * 60 * 60_000).default(60 * 60_000)
     .describe("Milliseconds to retain completed process sessions and Code Mode execution results."),
 }).strict().refine(
@@ -49,6 +55,16 @@ const processesConfigSchema = z.object({
     && processes.defaultPollYieldMs <= processes.maxYieldMs,
   {
     message: "processes.defaultExecYieldMs and processes.defaultPollYieldMs must not exceed processes.maxYieldMs.",
+  },
+).refine(
+  (processes) => processes.defaultCommandTimeoutSeconds <= processes.maxCommandTimeoutSeconds,
+  {
+    message: "processes.defaultCommandTimeoutSeconds must not exceed processes.maxCommandTimeoutSeconds.",
+  },
+).refine(
+  (processes) => processes.maxCommandTimeoutSeconds * 1_000 <= processes.maxScriptMs,
+  {
+    message: "processes.maxCommandTimeoutSeconds * 1000 must not exceed processes.maxScriptMs.",
   },
 ).prefault({});
 

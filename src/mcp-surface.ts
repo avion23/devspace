@@ -42,6 +42,7 @@ import {
   logFailedToolResponse,
   logToolCall,
   resultOutputSchema,
+  runLoggedToolOperation,
   textBlock,
   workspaceAppDescriptorMeta,
 } from "./tool-surfaces/shared.js";
@@ -295,6 +296,7 @@ export function createMcpServer(
         defaultExecYieldMs: config.processes.defaultExecYieldMs,
         defaultPollYieldMs: config.processes.defaultPollYieldMs,
         maxYieldMs: config.processes.maxYieldMs,
+        maxScriptMs: config.processes.maxScriptMs,
         completedTtlMs: config.processes.completedSessionTtlMs,
       })
     : undefined;
@@ -843,6 +845,16 @@ function executionResponse(snapshot: ExecutionSnapshot) {
   };
 }
 
+function executionLogFields(snapshot: ExecutionSnapshot) {
+  return {
+    executionId: snapshot.execution_id,
+    running: snapshot.running,
+    status: snapshot.status,
+    success: snapshot.status !== "failed",
+    ...optionalFields(snapshot.error ? { error: snapshot.error } : undefined),
+  };
+}
+
 function registerCodeModeTools(
   target: McpRegistrationTarget,
   config: ServerConfig,
@@ -882,14 +894,24 @@ function registerCodeModeTools(
     },
     outputSchema,
   }, async ({ workspace_id, code, yield_time_ms }, { authInfo }) => {
-    await workspaces.getWorkspace(workspace_id);
+    const startedAt = performance.now();
 
-    return executionResponse(await executions.start(
-      registry,
-      workspace_id,
-      code,
-      yield_time_ms,
-      authInfo?.clientId ?? LOCAL_CALLER_ID,
+    return executionResponse(await runLoggedToolOperation(
+      config,
+      { tool: "execute", workspaceId: workspace_id },
+      startedAt,
+      async () => {
+        await workspaces.getWorkspace(workspace_id);
+
+        return executions.start(
+          registry,
+          workspace_id,
+          code,
+          yield_time_ms,
+          authInfo?.clientId ?? LOCAL_CALLER_ID,
+        );
+      },
+      executionLogFields,
     ));
   });
   target.registerTool("poll_execution", {
@@ -903,13 +925,23 @@ function registerCodeModeTools(
     outputSchema,
     annotations: { readOnlyHint: true },
   }, async ({ workspace_id, execution_id, yield_time_ms }, { authInfo }) => {
-    await workspaces.getWorkspace(workspace_id);
+    const startedAt = performance.now();
 
-    return executionResponse(await executions.poll(
-      workspace_id,
-      execution_id,
-      yield_time_ms,
-      authInfo?.clientId ?? LOCAL_CALLER_ID,
+    return executionResponse(await runLoggedToolOperation(
+      config,
+      { tool: "poll_execution", workspaceId: workspace_id, executionId: execution_id },
+      startedAt,
+      async () => {
+        await workspaces.getWorkspace(workspace_id);
+
+        return executions.poll(
+          workspace_id,
+          execution_id,
+          yield_time_ms,
+          authInfo?.clientId ?? LOCAL_CALLER_ID,
+        );
+      },
+      executionLogFields,
     ));
   });
   target.registerTool("cancel_execution", {
@@ -918,12 +950,22 @@ function registerCodeModeTools(
     inputSchema: { workspace_id: z.string(), execution_id: z.string() },
     outputSchema,
   }, async ({ workspace_id, execution_id }, { authInfo }) => {
-    await workspaces.getWorkspace(workspace_id);
+    const startedAt = performance.now();
 
-    return executionResponse(await executions.cancel(
-      workspace_id,
-      execution_id,
-      authInfo?.clientId ?? LOCAL_CALLER_ID,
+    return executionResponse(await runLoggedToolOperation(
+      config,
+      { tool: "cancel_execution", workspaceId: workspace_id, executionId: execution_id },
+      startedAt,
+      async () => {
+        await workspaces.getWorkspace(workspace_id);
+
+        return executions.cancel(
+          workspace_id,
+          execution_id,
+          authInfo?.clientId ?? LOCAL_CALLER_ID,
+        );
+      },
+      executionLogFields,
     ));
   });
 }

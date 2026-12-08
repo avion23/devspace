@@ -2,7 +2,6 @@ import { optionalFields } from "../json-value.js";
 import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
 import {
-  CODE_MODE_MAX_PROCESS_YIELD_MS,
   DEFAULT_MAX_OUTPUT_TOKENS,
   LOCAL_CALLER_ID,
   type ProcessSnapshot,
@@ -155,7 +154,7 @@ function registerApplyPatchTool(context: ToolRegistrationContext): void {
 /** exec_command and write_stdin; every tool surface registers them for long-running work. */
 export function registerProcessTools(context: ToolRegistrationContext): void {
   const { server, config, workspaces, processSessions, inCodeMode = false } = context;
-  const maxYieldMs = inCodeMode ? CODE_MODE_MAX_PROCESS_YIELD_MS : config.processes.maxYieldMs;
+  const maxYieldMs = inCodeMode ? config.processes.maxScriptMs : config.processes.maxYieldMs;
   const defaultExecYieldMs = config.processes.defaultExecYieldMs;
   const defaultPollYieldMs = config.processes.defaultPollYieldMs;
 

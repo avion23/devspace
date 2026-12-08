@@ -464,11 +464,10 @@ async function serve(): Promise<void> {
   const config = loadConfig();
   await runStartupWorktreeCleanup(config);
   const { startDevspaceServer } = await import("./server.js");
-  const { BASH_TOOL_DEFAULT_TIMEOUT_SECONDS, BASH_TOOL_MAX_TIMEOUT_SECONDS } = await import("./tool-surfaces/claude.js");
 
   await startDevspaceServer(config, {
-    bashDefaultTimeoutSeconds: BASH_TOOL_DEFAULT_TIMEOUT_SECONDS,
-    bashMaxTimeoutSeconds: BASH_TOOL_MAX_TIMEOUT_SECONDS,
+    bashDefaultTimeoutSeconds: config.processes.defaultCommandTimeoutSeconds,
+    bashMaxTimeoutSeconds: config.processes.maxCommandTimeoutSeconds,
   });
 }
 

@@ -37,11 +37,11 @@ function isSessionActive(state: ProcessSessionState): boolean {
   return state !== "completed" && state !== "failed";
 }
 
-export const DEFAULT_EXEC_YIELD_MS = 25_000;
+export const DEFAULT_EXEC_YIELD_MS = 50_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
-export const DEFAULT_POLL_YIELD_MS = 25_000;
+export const DEFAULT_POLL_YIELD_MS = 50_000;
 export const MAX_PROCESS_YIELD_MS = 55_000;
-export const CODE_MODE_MAX_PROCESS_YIELD_MS = 15 * 60_000;
+export const CODE_MODE_MAX_PROCESS_YIELD_MS = 60 * 60_000;
 
 export const DEFAULT_MAX_OUTPUT_TOKENS = 3_000;
 const DEFAULT_BUFFER_CHARACTERS = 1_000_000;
@@ -165,6 +165,7 @@ interface ProcessSessionManagerOptions {
   defaultExecYieldMs?: number;
   defaultPollYieldMs?: number;
   maxYieldMs?: number;
+  codeModeMaxYieldMs?: number;
   completedSessionTtlMs?: number;
   maxCompletedSessions?: number;
   /** Directory for each session's complete output. Without it, output is only kept in memory. */
@@ -494,6 +495,7 @@ export class ProcessSessionManager {
   private readonly defaultExecYieldMs: number;
   private readonly defaultPollYieldMs: number;
   private readonly maxYieldMs: number;
+  private readonly codeModeMaxYieldMs: number;
   private readonly completedSessionTtlMs: number;
   private readonly maxCompletedSessions: number;
   private readonly logDir?: string;
@@ -506,15 +508,17 @@ export class ProcessSessionManager {
     this.maxConcurrentSessions = options.maxConcurrentSessions ?? DEFAULT_MAX_CONCURRENT_SESSIONS;
     this.maxLogBytes = options.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
     this.maxYieldMs = options.maxYieldMs ?? MAX_PROCESS_YIELD_MS;
+    this.codeModeMaxYieldMs = options.codeModeMaxYieldMs ?? CODE_MODE_MAX_PROCESS_YIELD_MS;
     this.defaultExecYieldMs = options.defaultExecYieldMs ?? Math.min(DEFAULT_EXEC_YIELD_MS, this.maxYieldMs);
     this.defaultPollYieldMs = options.defaultPollYieldMs ?? Math.min(DEFAULT_POLL_YIELD_MS, this.maxYieldMs);
 
     if (
       !Number.isFinite(this.maxYieldMs) || this.maxYieldMs < 1
+      || !Number.isFinite(this.codeModeMaxYieldMs) || this.codeModeMaxYieldMs < 1
       || !Number.isFinite(this.defaultExecYieldMs) || this.defaultExecYieldMs < 0 || this.defaultExecYieldMs > this.maxYieldMs
       || !Number.isFinite(this.defaultPollYieldMs) || this.defaultPollYieldMs < 0 || this.defaultPollYieldMs > this.maxYieldMs
     ) {
-      throw new Error("Process yield bounds must satisfy 0 <= defaultExecYieldMs, defaultPollYieldMs <= maxYieldMs.");
+      throw new Error("Process yield bounds must satisfy 0 <= defaultExecYieldMs, defaultPollYieldMs <= maxYieldMs and codeModeMaxYieldMs >= 1.");
     }
 
     this.completedSessionTtlMs = options.completedSessionTtlMs ?? DEFAULT_COMPLETED_SESSION_TTL_MS;
@@ -540,7 +544,7 @@ export class ProcessSessionManager {
     const yieldTimeMs = owner !== undefined
       ? (input.yieldTimeMs === undefined
         ? undefined
-        : boundedInteger(input.yieldTimeMs, 0, CODE_MODE_MAX_PROCESS_YIELD_MS))
+        : boundedInteger(input.yieldTimeMs, 0, this.codeModeMaxYieldMs))
       : boundedInteger(input.yieldTimeMs, this.defaultExecYieldMs, this.maxYieldMs);
 
     boundedInteger(input.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
@@ -643,10 +647,10 @@ export class ProcessSessionManager {
     if (!session.failure && isSessionActive(session.state)) {
       const yieldTimeMs = owner !== undefined
         ? (interactionRequested
-          ? boundedInteger(input.yieldTimeMs, DEFAULT_INTERACTIVE_YIELD_MS, CODE_MODE_MAX_PROCESS_YIELD_MS)
+          ? boundedInteger(input.yieldTimeMs, DEFAULT_INTERACTIVE_YIELD_MS, this.codeModeMaxYieldMs)
           : input.yieldTimeMs === undefined
             ? undefined
-            : boundedInteger(input.yieldTimeMs, 0, CODE_MODE_MAX_PROCESS_YIELD_MS))
+            : boundedInteger(input.yieldTimeMs, 0, this.codeModeMaxYieldMs))
         : boundedInteger(
           input.yieldTimeMs,
           interactionRequested ? DEFAULT_INTERACTIVE_YIELD_MS : this.defaultPollYieldMs,

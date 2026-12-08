@@ -50,6 +50,8 @@ export interface ToolLogFields {
   command?: string;
   commandLength?: number;
   sessionId?: number;
+  executionId?: string;
+  status?: string;
   running?: boolean;
   exitCode?: number;
   success: boolean;

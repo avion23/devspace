@@ -121,14 +121,14 @@
       "type": "object",
       "properties": {
         "defaultExecYieldMs": {
-          "default": 25000,
+          "default": 50000,
           "description": "Default milliseconds to wait before returning a running session/script on start.",
           "type": "integer",
           "minimum": 0,
           "maximum": 120000
         },
         "defaultPollYieldMs": {
-          "default": 25000,
+          "default": 50000,
           "description": "Default milliseconds to wait before returning while polling a running session/script.",
           "type": "integer",
           "minimum": 0,
@@ -140,6 +140,27 @@
           "type": "integer",
           "minimum": 1000,
           "maximum": 120000
+        },
+        "defaultCommandTimeoutSeconds": {
+          "default": 900,
+          "description": "Default execution timeout in seconds for bash commands across polls.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7200
+        },
+        "maxCommandTimeoutSeconds": {
+          "default": 3600,
+          "description": "Maximum execution timeout in seconds allowed for bash commands.",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7200
+        },
+        "maxScriptMs": {
+          "default": 3600000,
+          "description": "Maximum lifetime in milliseconds for a Code Mode script and its synchronous inner commands.",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 7200000
         },
         "completedSessionTtlMs": {
           "default": 3600000,

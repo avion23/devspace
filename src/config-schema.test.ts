@@ -56,9 +56,12 @@ test("oauth.allowedResourceUrls accepts HTTPS and loopback HTTP URLs only", () =
 test("processes config validates bounds and rejects defaults above maxYieldMs", () => {
   const defaults = devspaceConfigSchema.parse({ configVersion: 1 }).processes;
   assert.deepEqual(defaults, {
-    defaultExecYieldMs: 25_000,
-    defaultPollYieldMs: 25_000,
+    defaultExecYieldMs: 50_000,
+    defaultPollYieldMs: 50_000,
     maxYieldMs: 55_000,
+    defaultCommandTimeoutSeconds: 900,
+    maxCommandTimeoutSeconds: 3_600,
+    maxScriptMs: 3_600_000,
     completedSessionTtlMs: 3_600_000,
   });
 
@@ -70,6 +73,16 @@ test("processes config validates bounds and rejects defaults above maxYieldMs", 
   assert.equal(devspaceConfigSchema.safeParse({
     configVersion: 1,
     processes: { defaultPollYieldMs: 60_000, maxYieldMs: 55_000 },
+  }).success, false);
+
+  assert.equal(devspaceConfigSchema.safeParse({
+    configVersion: 1,
+    processes: { defaultCommandTimeoutSeconds: 1_800, maxCommandTimeoutSeconds: 1_200 },
+  }).success, false);
+
+  assert.equal(devspaceConfigSchema.safeParse({
+    configVersion: 1,
+    processes: { maxCommandTimeoutSeconds: 3_600, maxScriptMs: 1_800_000 },
   }).success, false);
 });
 

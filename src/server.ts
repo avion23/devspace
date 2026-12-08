@@ -157,6 +157,7 @@ export function createServer(
     defaultExecYieldMs: config.processes.defaultExecYieldMs,
     defaultPollYieldMs: config.processes.defaultPollYieldMs,
     maxYieldMs: config.processes.maxYieldMs,
+    codeModeMaxYieldMs: config.processes.maxScriptMs,
     completedSessionTtlMs: config.processes.completedSessionTtlMs,
   });
 
@@ -165,6 +166,7 @@ export function createServer(
         defaultExecYieldMs: config.processes.defaultExecYieldMs,
         defaultPollYieldMs: config.processes.defaultPollYieldMs,
         maxYieldMs: config.processes.maxYieldMs,
+        maxScriptMs: config.processes.maxScriptMs,
         completedTtlMs: config.processes.completedSessionTtlMs,
       })
     : undefined;
@@ -622,11 +624,12 @@ export function formatStartupBanner(
   lines.push(`logging: ${config.logging.level} ${config.logging.format}`);
   lines.push(`code mode: ${config.experimentalCodeMode ? "enabled" : "disabled"}`);
   lines.push(`yield window: exec ${Math.round(config.processes.defaultExecYieldMs / 1_000)}s, poll ${Math.round(config.processes.defaultPollYieldMs / 1_000)}s, max ${Math.round(config.processes.maxYieldMs / 1_000)}s`);
+  lines.push(`script timeout: ${Math.round(config.processes.maxScriptMs / 1_000)}s`);
   lines.push(`subagent providers: ${formatLocalAgentProviderStatusSummary(localAgentProviders)}`);
 
-  if (extra?.bashDefaultTimeoutSeconds && extra?.bashMaxTimeoutSeconds) {
-    lines.push(`bash timeout: default ${extra.bashDefaultTimeoutSeconds}s, max ${extra.bashMaxTimeoutSeconds}s`);
-  }
+  const bashDefault = extra?.bashDefaultTimeoutSeconds ?? config.processes.defaultCommandTimeoutSeconds;
+  const bashMax = extra?.bashMaxTimeoutSeconds ?? config.processes.maxCommandTimeoutSeconds;
+  lines.push(`bash timeout: default ${bashDefault}s, max ${bashMax}s`);
 
   return lines.join("\n");
 }

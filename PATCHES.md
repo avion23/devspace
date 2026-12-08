@@ -95,7 +95,7 @@ from a git tag) and is not committed.
   clients.
 - Inside Code Mode (`ProcessOwner` scope), omitted `yield_time_ms` runs
   `tools.bash`, `tools.exec_command`, and poll-mode `tools.write_stdin`
-  synchronously until exit (up to the command's `timeout` / 15-minute script
+  synchronously until exit (up to the command's `timeout` / 60-minute script
   cap) while the outer `execute`/`poll_execution` boundary enforces the HTTP
   yield window cleanly.
 - `write_stdin` polls (`!interactionRequested`) always honor their wait window
@@ -103,9 +103,11 @@ from a git tag) and is not committed.
   that returned in `<1 ms` whenever background output was buffered.
 - Direct-surface `bash` now accepts optional `yield_time_ms` alongside
   `exec_command` and `write_stdin`. Configurable `processes` settings default to
-  `defaultExecYieldMs: 25000`, `defaultPollYieldMs: 25000`, `maxYieldMs: 55000`,
-  and `completedSessionTtlMs: 3600000` (60 min, FIFO-bounded to 128 completed
-  process sessions and 64 completed Code Mode executions), with monotonic
+  `defaultExecYieldMs: 50000`, `defaultPollYieldMs: 50000`, `maxYieldMs: 55000`,
+  `defaultCommandTimeoutSeconds: 900`, `maxCommandTimeoutSeconds: 3600`,
+  `maxScriptMs: 3600000`, and `completedSessionTtlMs: 3600000` (60 min,
+  FIFO-bounded to 128 completed process sessions and 64 completed Code Mode
+  executions, with up to 8 concurrent running executions), with monotonic
   `performance.now()` timing for `wallTimeMs` and execution deadlines.
 - Each session's complete output is logged under
   `<storage.stateDir>/process-logs` (kept 15 minutes after exit; stale logs

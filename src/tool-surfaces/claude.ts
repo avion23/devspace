@@ -10,10 +10,7 @@ import {
   processToolResponse,
   registerProcessTools,
 } from "./codex.js";
-import {
-  CODE_MODE_MAX_PROCESS_YIELD_MS,
-  LOCAL_CALLER_ID,
-} from "../process-sessions.js";
+import { LOCAL_CALLER_ID } from "../process-sessions.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
@@ -35,8 +32,8 @@ import {
 
 // Seconds. The deadline is enforced by the process session across polls, so
 // it can exceed any HTTP or host tool-call timeout.
-export const BASH_TOOL_DEFAULT_TIMEOUT_SECONDS = 300;
-export const BASH_TOOL_MAX_TIMEOUT_SECONDS = 900;
+export const BASH_TOOL_DEFAULT_TIMEOUT_SECONDS = 900;
+export const BASH_TOOL_MAX_TIMEOUT_SECONDS = 3_600;
 
 const CLAUDE_INSTRUCTIONS = `Follow instructions returned by ${toolNames.openWorkspace}; read applicable instruction and skill files before working in their scope.`;
 
@@ -196,9 +193,11 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
 
 function registerShellTool(context: ToolRegistrationContext): void {
   const { server, config, workspaces, processSessions, inCodeMode = false } = context;
-  const maxYieldMs = inCodeMode ? CODE_MODE_MAX_PROCESS_YIELD_MS : config.processes.maxYieldMs;
+  const maxYieldMs = inCodeMode ? config.processes.maxScriptMs : config.processes.maxYieldMs;
   const defaultExecSeconds = Math.round(config.processes.defaultExecYieldMs / 1_000);
   const maxYieldSeconds = Math.round(maxYieldMs / 1_000);
+  const defaultTimeoutSeconds = config.processes.defaultCommandTimeoutSeconds;
+  const maxTimeoutSeconds = config.processes.maxCommandTimeoutSeconds;
 
   const description = inCodeMode
     ? "Run a bash command in a workspace with the user's local permissions. Inside execute(), runs synchronously until exit (up to timeout) unless yield_time_ms is set. Pass yield_time_ms (e.g. 0) only for background/interactive processes, then poll with write_stdin."
@@ -223,9 +222,9 @@ function registerShellTool(context: ToolRegistrationContext): void {
         timeout: z
           .number()
           .positive()
-          .max(BASH_TOOL_MAX_TIMEOUT_SECONDS)
+          .max(maxTimeoutSeconds)
           .optional()
-          .describe(`Execution deadline in seconds, kept across write_stdin polls. Defaults to ${BASH_TOOL_DEFAULT_TIMEOUT_SECONDS}, max ${BASH_TOOL_MAX_TIMEOUT_SECONDS}.`),
+          .describe(`Execution deadline in seconds, kept across write_stdin polls. Defaults to ${defaultTimeoutSeconds}, max ${maxTimeoutSeconds}.`),
         yield_time_ms: z
           .number()
           .int()
@@ -268,7 +267,7 @@ function registerShellTool(context: ToolRegistrationContext): void {
             cwd,
             workspaceRoot: workspace.root,
             yieldTimeMs,
-            timeoutSeconds: timeout ?? BASH_TOOL_DEFAULT_TIMEOUT_SECONDS,
+            timeoutSeconds: timeout ?? defaultTimeoutSeconds,
             errorOnFailure: true,
             // The tool is named bash: run bash, not the user's login $SHELL.
             shellConfig: getShellConfig(),

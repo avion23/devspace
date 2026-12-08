@@ -30,9 +30,12 @@ test("an empty config dir loads secure-by-default server config", (t) => {
   assert.deepEqual(defaults.allowedHosts, ["localhost", "127.0.0.1", "::1"]);
   assert.equal(defaults.experimentalCodeMode, true);
   assert.deepEqual(defaults.processes, {
-    defaultExecYieldMs: 25_000,
-    defaultPollYieldMs: 25_000,
+    defaultExecYieldMs: 50_000,
+    defaultPollYieldMs: 50_000,
     maxYieldMs: 55_000,
+    defaultCommandTimeoutSeconds: 900,
+    maxCommandTimeoutSeconds: 3_600,
+    maxScriptMs: 3_600_000,
     completedSessionTtlMs: 3_600_000,
   });
   assert.equal(defaults.artifactsEnabled, false);
@@ -66,6 +69,9 @@ test("processes config overrides yield bounds and session TTL", (t) => {
       defaultExecYieldMs: 30_000,
       defaultPollYieldMs: 40_000,
       maxYieldMs: 90_000,
+      defaultCommandTimeoutSeconds: 600,
+      maxCommandTimeoutSeconds: 1_800,
+      maxScriptMs: 2_400_000,
       completedSessionTtlMs: 120_000,
     },
   }, env);
@@ -73,6 +79,9 @@ test("processes config overrides yield bounds and session TTL", (t) => {
     defaultExecYieldMs: 30_000,
     defaultPollYieldMs: 40_000,
     maxYieldMs: 90_000,
+    defaultCommandTimeoutSeconds: 600,
+    maxCommandTimeoutSeconds: 1_800,
+    maxScriptMs: 2_400_000,
     completedSessionTtlMs: 120_000,
   });
 });

@@ -259,7 +259,10 @@ test("Code Mode rejects scripts beyond the server-wide running limit", async (t)
 
   const rejected = await execute();
   assert.equal(rejected.isError, true);
-  assert.match(JSON.stringify(rejected.content), /already running 4 Code Mode scripts.*cancel_execution/);
+  assert.match(
+    JSON.stringify(rejected.content),
+    new RegExp(`already running ${MAX_RUNNING_EXECUTIONS} Code Mode scripts.*cancel_execution`),
+  );
 
   await context.client.callTool({
     name: "cancel_execution",
@@ -369,6 +372,89 @@ test("Code Mode preserves the Claude tool surface and runs bash synchronously in
   assert.match(finished.value as string, /claude-sync-ok/);
   // SAFETY: The surrounding checks or construction already match this type.
   assert.deepEqual((finished.calls as { tool: string }[]).map((call) => call.tool), ["bash"]);
+});
+
+test("Code Mode honors configured command timeouts and emits tool_call logs for execute/poll/cancel", async (t) => {
+  const loggedLines: string[] = [];
+  const origLog = console.log;
+  const origWarn = console.warn;
+
+  console.log = (...args: unknown[]) => { loggedLines.push(args.map(String).join(" ")); };
+
+  console.warn = (...args: unknown[]) => { loggedLines.push(args.map(String).join(" ")); };
+
+  t.after(() => {
+    console.log = origLog;
+    console.warn = origWarn;
+  });
+
+  const context = await fixture(t, {
+    surface: "claude",
+    experimentalCodeMode: true,
+    uiEnabled: false,
+    logging: { level: "info", format: "json", toolCalls: true },
+    processes: {
+      defaultExecYieldMs: 50,
+      defaultPollYieldMs: 50,
+      maxYieldMs: 1_000,
+      defaultCommandTimeoutSeconds: 1,
+      maxCommandTimeoutSeconds: 2,
+      maxScriptMs: 5_000,
+    },
+  });
+
+  const opened = await callOpen(context.client, context.project, "codemode-timeouts");
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(opened).workspace_id as string;
+  // SAFETY: The surrounding checks or construction already match this type.
+  const signatures = (structuredContent(opened).code_mode as { tool_signatures: string }).tool_signatures;
+  assert.match(signatures, /Defaults to 1, max 2\./);
+  assert.match(signatures, /\(max 5000\)/);
+
+  const started = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: {
+      workspace_id: workspaceId,
+      code: "await tools.bash({ command: 'sleep 5' });",
+    },
+  }));
+
+  assert.equal(started.running, true);
+  // SAFETY: The surrounding checks or construction already match this type.
+  const executionId = started.execution_id as string;
+
+  const cancelled = structuredContent(await context.client.callTool({
+    name: "cancel_execution",
+    arguments: { workspace_id: workspaceId, execution_id: executionId },
+  }));
+
+  assert.equal(cancelled.status, "cancelled");
+
+  const finished = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: {
+      workspace_id: workspaceId,
+      code: "return 'ok';",
+      yield_time_ms: 1_000,
+    },
+  }));
+
+  assert.equal(finished.status, "completed");
+
+  const toolCalls = loggedLines
+    .flatMap((line) => {
+      try {
+        // SAFETY: The surrounding checks or construction already match this type.
+        return [JSON.parse(line) as JsonObject];
+      } catch {
+        return [];
+      }
+    })
+    .filter((entry) => entry.event === "tool_call");
+
+  assert.ok(toolCalls.some((entry) => entry.tool === "execute" && entry.executionId === executionId && entry.status === "running"));
+  assert.ok(toolCalls.some((entry) => entry.tool === "cancel_execution" && entry.executionId === executionId && entry.status === "cancelled"));
+  assert.ok(toolCalls.some((entry) => entry.tool === "execute" && entry.executionId === finished.execution_id && entry.status === "completed"));
 });
 
 test("Claude edit and bash tools accept snake_case runtime inputs", async (t) => {
@@ -1449,6 +1535,7 @@ async function fixture(
     experimentalCodeMode?: boolean;
     captureActivity?: boolean;
     processes?: Partial<ServerConfig["processes"]>;
+    logging?: Partial<ServerConfig["logging"]>;
   } = {},
 ): Promise<ServerFixture> {
   const root = await mkdtemp(join(tmpdir(), "devspace-server-test-"));
@@ -1487,6 +1574,7 @@ async function fixture(
     workspaces: { allowedRoots: [root], worktreeRoot: join(root, ".worktrees") },
     skills: { agentDir },
     processes: options.processes,
+    logging: options.logging ?? { level: "silent" },
     subagents: {
       enabled: options.localAgentProviders !== undefined,
       instructions: "on-demand",
@@ -1545,6 +1633,7 @@ async function fixture(
       defaultExecYieldMs: config.processes.defaultExecYieldMs,
       defaultPollYieldMs: config.processes.defaultPollYieldMs,
       maxYieldMs: config.processes.maxYieldMs,
+      codeModeMaxYieldMs: config.processes.maxScriptMs,
       completedSessionTtlMs: config.processes.completedSessionTtlMs,
     }),
     resolveLocalAgentProviders,
