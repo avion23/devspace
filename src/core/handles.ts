@@ -1,0 +1,129 @@
+import { validateAgentId } from "../local-agent-id.js";
+
+/** Supported asynchronous job domains in DevSpace. */
+export type JobKind = "execution" | "agent" | "workflow" | "process";
+
+/** Parsed representation of an external CQRS job handle. */
+export type ParsedJobHandle =
+  | { kind: "execution"; id: string; rawId: string }
+  | { kind: "process"; id: string; sessionId: number }
+  | { kind: "workflow"; id: string; rawId: string }
+  | { kind: "agent"; id: string; rawId: string };
+
+const EXECUTION_PREFIX = "exec_";
+const PROCESS_PREFIX = "proc_";
+const WORKFLOW_PREFIX = "wfl_";
+const GENERATED_AGENT_PREFIX = "agt_";
+const CUSTOM_AGENT_PREFIX = "agent:";
+const POSITIVE_CANONICAL_INTEGER = /^[1-9]\d*$/;
+const RESERVED_REQUEST_ID_PREFIXES = [EXECUTION_PREFIX, PROCESS_PREFIX, WORKFLOW_PREFIX, CUSTOM_AGENT_PREFIX] as const;
+
+/** Format an execution ID as an `exec_`-prefixed job handle. */
+export function formatExecutionHandle(uuidOrId: string): string {
+  if (uuidOrId.length === 0 || uuidOrId === EXECUTION_PREFIX) {
+    throw new Error("Execution id must be non-empty.");
+  }
+
+  return uuidOrId.startsWith(EXECUTION_PREFIX) ? uuidOrId : `${EXECUTION_PREFIX}${uuidOrId}`;
+}
+
+/** Format a positive safe integer process session ID as a `proc_`-prefixed job handle. */
+export function formatProcessHandle(sessionId: number): string {
+  if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
+    throw new Error(`Process session id must be a positive safe integer; received ${sessionId}.`);
+  }
+
+  return `${PROCESS_PREFIX}${sessionId}`;
+}
+
+/** Format an internal (`agt_...`) or caller-supplied agent ID as an agent job handle. */
+export function formatAgentHandle(agentId: string): string {
+  if (agentId.startsWith(GENERATED_AGENT_PREFIX)) {
+    if (agentId.length <= GENERATED_AGENT_PREFIX.length) {
+      throw new Error(`Agent id must be non-empty after "${GENERATED_AGENT_PREFIX}".`);
+    }
+
+    return agentId;
+  }
+
+  validateAgentId(agentId);
+
+  return `${CUSTOM_AGENT_PREFIX}${agentId}`;
+}
+
+/** Validate a custom agent request ID and reject prefixes reserved for job handle namespaces. */
+export function validateCustomAgentRequestId(requestId: string): string {
+  validateAgentId(requestId, "Request id");
+
+  for (const prefix of RESERVED_REQUEST_ID_PREFIXES) {
+    if (requestId.startsWith(prefix)) {
+      throw new Error(`Request id cannot start with reserved prefix "${prefix}".`);
+    }
+  }
+
+  return requestId;
+}
+
+/** Parse and validate a CQRS job handle into its domain kind and underlying identifier. */
+export function parseJobHandle(handle: string): ParsedJobHandle {
+  if (handle.length === 0) {
+    throw new Error("Job handle must be a non-empty string.");
+  }
+
+  if (handle.startsWith(EXECUTION_PREFIX)) {
+    const suffix = handle.slice(EXECUTION_PREFIX.length);
+
+    if (suffix.length === 0) {
+      throw new Error(`Malformed execution handle "${handle}": missing identifier after "${EXECUTION_PREFIX}".`);
+    }
+
+    return { kind: "execution", id: handle, rawId: handle };
+  }
+
+  if (handle.startsWith(PROCESS_PREFIX)) {
+    const suffix = handle.slice(PROCESS_PREFIX.length);
+
+    if (!POSITIVE_CANONICAL_INTEGER.test(suffix)) {
+      throw new Error(`Malformed process handle "${handle}": expected positive integer without leading zeros.`);
+    }
+
+    const sessionId = Number(suffix);
+
+    if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
+      throw new Error(`Malformed process handle "${handle}": session id exceeds safe integer range.`);
+    }
+
+    return { kind: "process", id: handle, sessionId };
+  }
+
+  if (handle.startsWith(WORKFLOW_PREFIX)) {
+    const suffix = handle.slice(WORKFLOW_PREFIX.length);
+
+    if (suffix.length === 0) {
+      throw new Error(`Malformed workflow handle "${handle}": missing identifier after "${WORKFLOW_PREFIX}".`);
+    }
+
+    return { kind: "workflow", id: handle, rawId: handle };
+  }
+
+  if (handle.startsWith(GENERATED_AGENT_PREFIX)) {
+    const suffix = handle.slice(GENERATED_AGENT_PREFIX.length);
+
+    if (suffix.length === 0) {
+      throw new Error(`Malformed agent handle "${handle}": missing identifier after "${GENERATED_AGENT_PREFIX}".`);
+    }
+
+    return { kind: "agent", id: handle, rawId: handle };
+  }
+
+  if (handle.startsWith(CUSTOM_AGENT_PREFIX)) {
+    const rawId = handle.slice(CUSTOM_AGENT_PREFIX.length);
+    validateAgentId(rawId);
+
+    return { kind: "agent", id: handle, rawId };
+  }
+
+  throw new Error(
+    `Invalid job handle "${handle}": expected prefix "${EXECUTION_PREFIX}", "${PROCESS_PREFIX}", "${WORKFLOW_PREFIX}", "${GENERATED_AGENT_PREFIX}", or "${CUSTOM_AGENT_PREFIX}".`,
+  );
+}
