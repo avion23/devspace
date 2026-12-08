@@ -1,21 +1,21 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  budgetTextOutput,
   canonicalHandleKey,
-  decodeUtf8FromOffset,
-  DEFAULT_OUTPUT_MAX_BYTES,
-  DEFAULT_OUTPUT_TAIL_LINES,
   formatAgentHandle,
   formatExecutionHandle,
   formatProcessHandle,
-  isTerminalJobStatus,
-  jobSnapshotSchema,
-  MAX_EXTRACTED_ERROR_LINES,
   parseJobHandle,
   validateCustomAgentRequestId,
-  waitResultSchema,
-} from "./index.js";
+} from "./handles.js";
+import { isTerminalJobStatus, jobSnapshotSchema, waitResultSchema } from "./job-types.js";
+import {
+  budgetTextOutput,
+  decodeUtf8FromOffset,
+  DEFAULT_OUTPUT_MAX_BYTES,
+  DEFAULT_OUTPUT_TAIL_LINES,
+  MAX_EXTRACTED_ERROR_LINES,
+} from "./output-budget.js";
 
 test("formatExecutionHandle normalizes raw ids and preserves exec_ prefix", () => {
   assert.equal(formatExecutionHandle("123e4567"), "exec_123e4567");

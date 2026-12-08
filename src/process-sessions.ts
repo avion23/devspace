@@ -3,10 +3,13 @@ import { unsafeNarrow } from "./unsafe-narrow.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createWriteStream, mkdirSync, readdirSync, statSync, unlinkSync, type WriteStream } from "node:fs";
-import { open as openFile, stat as statFile } from "node:fs/promises";
+import { open as openFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveShellCommand, terminateProcessTree, type KillableProcess } from "./process-platform.js";
+import { errorCode } from "./core/error-code.js";
+import type { JobStatus } from "./core/job-types.js";
 import { decodeUtf8FromOffset } from "./core/output-budget.js";
+import { settleWithin } from "./core/wait-window.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
 import { childProcessEnvironment } from "./child-environment.js";
 
@@ -59,6 +62,11 @@ const DEFAULT_ROWS = 24;
 const OWNER_TERMINATE_GRACE_MS = 2_000;
 const OWNER_KILL_WAIT_MS = 2_000;
 export const LOCAL_CALLER_ID = "devspace:local";
+
+/** Owner identity for jobs and process sessions: the OAuth client, or the local caller when unauthenticated. */
+export function resolveCallerId(authInfo: { clientId?: string } | undefined): string {
+  return authInfo?.clientId ?? LOCAL_CALLER_ID;
+}
 
 async function allExitWithin(sessions: ProcessSession[], ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
@@ -120,12 +128,10 @@ export interface ProcessSnapshot {
   wallTimeMs: number;
 }
 
-export type ProcessJobStatus = "running" | "completed" | "failed" | "cancelled";
-
 export interface ProcessSessionSummary {
   sessionId: number;
   workspaceId: string;
-  status: ProcessJobStatus;
+  status: JobStatus;
   running: boolean;
   exitCode?: number;
   signal?: string;
@@ -133,6 +139,32 @@ export interface ProcessSessionSummary {
   timeoutSeconds?: number;
   wallTimeMs: number;
   logAvailable: boolean;
+}
+
+/** Tail of a process session's output as read by `readOwnedLog`. */
+export interface ProcessLogTail {
+  text: string;
+  /** UTF-8 size of the whole log, of which `text` is the end. */
+  totalBytes: number;
+  /** Whether output older than `text` exists but was not returned. */
+  truncated: boolean;
+}
+
+/** Default and largest tail window `readOwnedLog` reads, in bytes. */
+const DEFAULT_LOG_TAIL_BYTES = 64 * 1024;
+const MAX_LOG_TAIL_BYTES = 1024 * 1024;
+
+/** In-memory output kept per session after it has been drained to the caller, in UTF-16 code units. */
+const RETAINED_OUTPUT_CHARACTERS = 65_536;
+
+/** Keeps the last `maxCharacters` UTF-16 code units without leaving half of a surrogate pair at the cut. */
+function tailCharacters(text: string, maxCharacters: number): string {
+  if (text.length <= maxCharacters) return text;
+
+  const tail = text.slice(-maxCharacters);
+  const first = tail.charCodeAt(0);
+
+  return first >= 0xdc00 && first <= 0xdfff ? tail.slice(1) : tail;
 }
 
 interface ManagedProcess {
@@ -200,6 +232,44 @@ function boundedInteger(value: number | undefined, fallback: number, maximum: nu
   }
 
   return Math.min(Math.floor(value), maximum);
+}
+
+/** Reads the last `windowBytes` of a session log; `undefined` when the file has already been reaped. */
+async function readLogFileTail(logPath: string, windowBytes: number): Promise<ProcessLogTail | undefined> {
+  let handle;
+
+  try {
+    handle = await openFile(logPath, "r");
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+
+    throw error;
+  }
+
+  try {
+    // fstat on the open descriptor: size and bytes come from the same file even if the path is replaced.
+    const { size } = await handle.stat();
+    const readLength = Math.min(size, windowBytes);
+    const offset = size - readLength;
+    const buffer = Buffer.allocUnsafe(readLength);
+    let filled = 0;
+
+    while (filled < readLength) {
+      const { bytesRead } = await handle.read(buffer, filled, readLength - filled, offset + filled);
+
+      if (bytesRead === 0) break;
+
+      filled += bytesRead;
+    }
+
+    return {
+      text: decodeUtf8FromOffset(buffer.subarray(0, filled), offset),
+      totalBytes: size,
+      truncated: offset > 0,
+    };
+  } finally {
+    await handle.close();
+  }
 }
 
 function terminalSize(value: number | undefined, fallback: number): number {
@@ -740,45 +810,33 @@ export class ProcessSessionManager {
     return this.summarizeSession(this.getOwnedSession(workspaceId, sessionId, resolvedCaller));
   }
 
-  /** Reads bounded tail/retained output for one owned process session without mutating it. */
+  /**
+   * Reads the last `tailBytes` bytes of one owned session's output without mutating the session.
+   * Cost is O(`tailBytes`) regardless of log size: one open, one fstat, one positioned read on a
+   * descriptor that is closed before returning. Falls back to memory only when no log file exists.
+   */
   async readOwnedLog(
     workspaceId: string,
     sessionId: number,
     callerId = LOCAL_CALLER_ID,
-    maxBytes = 64 * 1024,
-  ): Promise<string> {
+    tailBytes = DEFAULT_LOG_TAIL_BYTES,
+  ): Promise<ProcessLogTail> {
     const resolvedCaller = this.owners.getStore()?.callerId ?? callerId;
     const session = this.getOwnedSession(workspaceId, sessionId, resolvedCaller);
-    const boundedBytes = boundedInteger(maxBytes, 64 * 1024, 1024 * 1024);
+    const windowBytes = Math.max(1, boundedInteger(tailBytes, DEFAULT_LOG_TAIL_BYTES, MAX_LOG_TAIL_BYTES));
+    const fromFile = session.logPath ? await readLogFileTail(session.logPath, windowBytes) : undefined;
 
-    if (session.logPath && boundedBytes > 0) {
-      try {
-        const info = await statFile(session.logPath);
-        const readLength = Math.min(info.size, boundedBytes * 2);
+    if (fromFile && fromFile.totalBytes > 0) return fromFile;
 
-        if (readLength > 0) {
-          const offset = Math.max(0, info.size - readLength);
-          const handle = await openFile(session.logPath, "r");
+    const peeked = session.buffer.hasOutput()
+      ? session.buffer.peek(windowBytes)
+      : { output: session.retainedOutput ?? "", truncated: false };
 
-          try {
-            const buffer = Buffer.allocUnsafe(readLength);
-            const { bytesRead } = await handle.read(buffer, 0, readLength, offset);
-
-            return decodeUtf8FromOffset(buffer.subarray(0, bytesRead), offset);
-          } finally {
-            await handle.close();
-          }
-        }
-      } catch {
-        // Fall through to in-memory buffer if the log file was already reaped or not yet flushed.
-      }
-    }
-
-    const peeked = session.buffer.hasOutput() ? session.buffer.peek(Math.max(256, boundedBytes)).output : "";
-
-    if (peeked) return peeked;
-
-    return session.retainedOutput ?? "";
+    return {
+      text: peeked.output,
+      totalBytes: Buffer.byteLength(peeked.output, "utf8"),
+      truncated: peeked.truncated,
+    };
   }
 
   /** Waits for one owned process session to finish, time out, or be aborted. */
@@ -793,32 +851,7 @@ export class ProcessSessionManager {
     const session = this.getOwnedSession(workspaceId, sessionId, resolvedCaller);
     const waitMs = boundedInteger(timeoutMs, 0, this.codeModeMaxYieldMs);
 
-    if (isSessionActive(session.state) && waitMs > 0 && !signal?.aborted) {
-      let timer: NodeJS.Timeout | undefined;
-      let onAbort: (() => void) | undefined;
-
-      try {
-        const racers: Array<Promise<void>> = [
-          session.exitPromise,
-          new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, waitMs);
-          }),
-        ];
-
-        if (signal) {
-          racers.push(new Promise<void>((resolve) => {
-            onAbort = () => resolve();
-            signal.addEventListener("abort", onAbort, { once: true });
-          }));
-        }
-
-        await Promise.race(racers);
-      } finally {
-        if (timer) clearTimeout(timer);
-
-        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
-      }
-    }
+    if (isSessionActive(session.state)) await settleWithin(session.exitPromise, waitMs, signal);
 
     return this.summarizeSession(session);
   }
@@ -1248,7 +1281,7 @@ export class ProcessSessionManager {
 
     if (buffered.output) {
       const combined = session.retainedOutput ? `${session.retainedOutput}\n${buffered.output}` : buffered.output;
-      session.retainedOutput = combined.length > 65_536 ? combined.slice(-65_536) : combined;
+      session.retainedOutput = tailCharacters(combined, RETAINED_OUTPUT_CHARACTERS);
     }
 
     // The model gets head and tail; this note says where the rest is, so it
@@ -1292,7 +1325,7 @@ export class ProcessSessionManager {
   private summarizeSession(session: ProcessSession): ProcessSessionSummary {
     const running = isSessionActive(session.state);
 
-    const status: ProcessJobStatus = running
+    const status: JobStatus = running
       ? "running"
       : session.cancelled && !session.timedOut
         ? "cancelled"

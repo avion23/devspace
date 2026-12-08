@@ -4,6 +4,12 @@ export const DEFAULT_OUTPUT_MAX_BYTES = 16 * 1024;
 /** Default maximum number of trailing lines preserved when truncating output. */
 export const DEFAULT_OUTPUT_TAIL_LINES = 80;
 
+/** Largest UTF-8 byte budget a caller may request for one job log read (256 KiB). */
+export const MAX_OUTPUT_MAX_BYTES = 256 * 1024;
+
+/** Largest trailing-line budget a caller may request for one job log read. */
+export const MAX_OUTPUT_TAIL_LINES = 2_000;
+
 /** Maximum number of deduplicated error/failure lines extracted across full output. */
 export const MAX_EXTRACTED_ERROR_LINES = 20;
 
@@ -26,10 +32,23 @@ export interface OutputBudgetOptions {
   tailLines?: number;
 }
 
+/**
+ * Keeps at most the first `maxChars` UTF-16 code units of `text` without ending on half of a
+ * surrogate pair, so the cut never produces an unpaired surrogate.
+ */
+export function truncateChars(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+
+  const lastKept = text.charCodeAt(maxChars - 1);
+  const endsOnHighSurrogate = lastKept >= 0xd800 && lastKept <= 0xdbff;
+
+  return text.slice(0, endsOnHighSurrogate ? maxChars - 1 : maxChars);
+}
+
 function capErrorLine(line: string): string {
   if (line.length <= MAX_ERROR_LINE_CHARS) return line;
 
-  return `${line.slice(0, MAX_ERROR_LINE_CHARS - 3)}...`;
+  return `${truncateChars(line, MAX_ERROR_LINE_CHARS - 3)}...`;
 }
 
 function extractErrorLines(text: string): string[] {
@@ -86,13 +105,38 @@ function sliceBufferEndUtf8(buffer: Buffer, maxBytes: number): string {
   return buffer.subarray(start).toString("utf8");
 }
 
+/** Bytes a UTF-8 lead byte announces for its whole sequence (1 for ASCII and stray bytes). */
+function utf8SequenceLength(leadByte: number): number {
+  if (leadByte >= 0xf0) return 4;
+
+  if (leadByte >= 0xe0) return 3;
+
+  if (leadByte >= 0xc0) return 2;
+
+  return 1;
+}
+
+/** Length of a trailing multi-byte sequence whose remaining bytes lie beyond the end of `buffer`. */
+function incompleteUtf8TailBytes(buffer: Buffer): number {
+  const maxLookback = Math.min(3, buffer.length);
+
+  for (let back = 1; back <= maxLookback; back++) {
+    const byte = buffer[buffer.length - back]!;
+
+    if (isUtf8ContinuationByte(byte)) continue;
+
+    return utf8SequenceLength(byte) > back ? back : 0;
+  }
+
+  return 0;
+}
+
 /**
- * Decodes `buffer` read at file offset `offset`, skipping any leading partial UTF-8
- * continuation bytes when `offset > 0` so multi-byte characters are never corrupted.
+ * Decodes a byte window read at file offset `offset` without corrupting characters cut by
+ * the window: leading continuation bytes are skipped when `offset > 0`, and a trailing
+ * sequence still being written (cut by end of file) is dropped.
  */
 export function decodeUtf8FromOffset(buffer: Buffer, offset: number): string {
-  if (buffer.length === 0) return "";
-
   let start = 0;
 
   if (offset > 0) {
@@ -101,7 +145,9 @@ export function decodeUtf8FromOffset(buffer: Buffer, offset: number): string {
     }
   }
 
-  return buffer.subarray(start).toString("utf8");
+  const window = buffer.subarray(start);
+
+  return window.subarray(0, window.length - incompleteUtf8TailBytes(window)).toString("utf8");
 }
 
 function formatTruncationMarker(omittedBytes: number): string {

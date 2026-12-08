@@ -1,6 +1,7 @@
 import * as z from "zod/v4";
 import type { CodeModeExecutions, ExecutionSnapshot } from "../code-mode-executions.js";
 import type { ServerConfig } from "../config.js";
+import { isExecutionHandle } from "../core/handles.js";
 import {
   isTerminalJobStatus,
   jobCallSummarySchema,
@@ -14,9 +15,9 @@ import {
 } from "../core/job-types.js";
 import { jsonValueSchema, optionalFields } from "../json-value.js";
 import type { McpRegistrationTarget } from "../mcp-modern-server.js";
-import { LOCAL_CALLER_ID } from "../process-sessions.js";
+import { resolveCallerId } from "../process-sessions.js";
 import type { CodeModeRegistry } from "../runtime/code-registry.js";
-import type { JobCoordinator } from "../runtime/job-coordinator.js";
+import { MAX_JOB_HANDLES_PER_CALL, type JobCoordinator } from "../runtime/job-coordinator.js";
 import type { QueryResult, QueryRunner } from "../runtime/query-runner.js";
 import { resultOutputSchema, runLoggedToolOperation, textBlock } from "../tool-surfaces/shared.js";
 import { workspaceIdDescription } from "../tool-surfaces/types.js";
@@ -43,6 +44,16 @@ const CANCEL_MCP_ANNOTATIONS = {
   openWorldHint: false,
 };
 
+const SCRIPT_DESCRIPTION =
+  "JavaScript async function body. Call tools.name(args) as declared by open_workspace; workspace_id is bound for you. Use await and return; the returned value is the result.";
+
+/** Handle forms a model may pass; subagent and workflow handles are named only when those tools exist. */
+function jobHandlesDescription(subagents: boolean): string {
+  const agentHandles = subagents ? ", subagent handles (agt_... or agent:<request_id>), workflow handles (wfl_...)" : "";
+
+  return `1-${MAX_JOB_HANDLES_PER_CALL} job handles: execution_id from execute (exec_...), proc_<session_id> for a background command${agentHandles}.`;
+}
+
 /** Dependencies required to register the 4 CQRS MCP Code Mode tools. */
 export interface RegisterCqrsToolsOptions {
   target: McpRegistrationTarget;
@@ -62,62 +73,61 @@ function mapCalls(calls: ExecutionSnapshot["calls"] | QueryResult["calls"]): Job
   }));
 }
 
-function queryResponse(result: QueryResult) {
-  const structured = {
-    status: result.status,
-    calls: mapCalls(result.calls),
-    value: result.result ?? null,
-    output: result.output ?? [],
-    ...optionalFields(result.error ? { error: result.error } : undefined),
-  };
-
+/**
+ * Host-facing result: `content` carries the whole payload as JSON for hosts that read only text,
+ * and `structuredContent.result` carries `resultText`, the part a model reads first.
+ */
+function hostResult<T extends object>(structured: T, resultText: string) {
   return {
     content: [textBlock(JSON.stringify(structured))],
-    structuredContent: {
-      ...structured,
-      result: JSON.stringify(structured.value),
-    },
+    structuredContent: { ...structured, result: resultText },
   };
+}
+
+function queryResponse(result: QueryResult) {
+  const value = result.result ?? null;
+
+  return hostResult({
+    status: result.status,
+    calls: mapCalls(result.calls),
+    value,
+    output: result.output ?? [],
+    ...optionalFields(result.error ? { error: result.error } : undefined),
+  }, JSON.stringify(value));
 }
 
 function executionResponse(snapshot: ExecutionSnapshot) {
-  const structured = {
-    ...snapshot,
-    job_id: snapshot.execution_id,
-    calls: mapCalls(snapshot.calls),
-    value: snapshot.result ?? null,
-    output: snapshot.output ?? [],
-  };
+  const value = snapshot.result ?? null;
 
-  return {
-    content: [textBlock(JSON.stringify(structured))],
-    structuredContent: {
-      ...structured,
-      result: JSON.stringify(structured.value),
-    },
-  };
+  return hostResult({
+    execution_id: snapshot.execution_id,
+    running: snapshot.running,
+    status: snapshot.status,
+    calls: mapCalls(snapshot.calls),
+    value,
+    output: snapshot.output ?? [],
+    ...optionalFields(snapshot.error ? { error: snapshot.error } : undefined),
+  }, JSON.stringify(value));
+}
+
+/** One line per job, so `result` summarizes the snapshots instead of repeating them. */
+function jobSummaryLines(jobs: readonly JobSnapshot[]): string {
+  return jobs.map((job) => `${job.id}: ${job.status}`).join("\n");
 }
 
 function waitResponse(result: WaitResult) {
-  return {
-    content: [textBlock(JSON.stringify(result))],
-    structuredContent: {
-      ...result,
-      result: JSON.stringify(result),
-    },
-  };
+  return hostResult(result, `done: ${result.done} (mode ${result.mode})\n${jobSummaryLines(result.jobs)}`);
 }
 
 function cancelResponse(jobs: JobSnapshot[]) {
-  const structured = { jobs };
+  return hostResult({ jobs }, jobSummaryLines(jobs));
+}
 
-  return {
-    content: [textBlock(JSON.stringify(structured))],
-    structuredContent: {
-      ...structured,
-      result: JSON.stringify(structured),
-    },
-  };
+/** Log correlation for `wait` and `cancel`: the execution a call is about, when its first handle is one. */
+function executionLogField(ids: readonly string[]) {
+  const firstId = ids[0];
+
+  return optionalFields(firstId !== undefined && isExecutionHandle(firstId) ? { executionId: firstId } : undefined);
 }
 
 function executionLogFields(snapshot: ExecutionSnapshot) {
@@ -131,7 +141,9 @@ function executionLogFields(snapshot: ExecutionSnapshot) {
 }
 
 /**
- * Registers the CQRS MCP edge: read-only `query` & `wait`, mutating `execute` & `cancel`.
+ * Registers the CQRS MCP edge. `query` and `wait` are `readOnlyHint: true`, so hosts run them
+ * without an approval prompt; `execute` and `cancel` are not. Titles and descriptions here are
+ * model-facing and written for remote hosts with a per-turn call cap and a ~60 s HTTP ceiling.
  */
 export function registerCqrsTools({
   target,
@@ -143,31 +155,37 @@ export function registerCqrsTools({
   jobs,
 }: RegisterCqrsToolsOptions): void {
   const { defaultExecYieldMs, defaultPollYieldMs, maxYieldMs } = config.processes;
+  const defaultQueryYieldMs = queries.defaultTimeoutMs;
+  // Subagent tools are registered only when subagents are enabled; descriptions must not name absent tools.
+  const subagents = config.subagents.enabled;
 
   const queryYieldSchema = z.number().int().min(1).max(maxYieldMs).optional()
-    .describe(`Milliseconds before aborting a synchronous read-only query. Defaults to ${maxYieldMs}, maximum ${maxYieldMs}.`);
+    .describe(`Milliseconds before the query is aborted. Defaults to ${defaultQueryYieldMs}, maximum ${maxYieldMs}.`);
 
   const execYieldSchema = z.number().int().min(0).max(maxYieldMs).optional()
-    .describe(`Milliseconds to wait before returning a running execution. Defaults to ${defaultExecYieldMs}, maximum ${maxYieldMs}.`);
+    .describe(`Milliseconds to hold this call before returning a still-running script with running: true. Defaults to ${defaultExecYieldMs}, maximum ${maxYieldMs}.`);
 
   const waitYieldSchema = z.number().int().min(0).max(maxYieldMs).optional()
-    .describe(`Milliseconds to wait before returning running handles. Defaults to ${defaultPollYieldMs}, maximum ${maxYieldMs}.`);
+    .describe(`Milliseconds to hold this call before returning the handles still running. 0 returns the current state at once. Defaults to ${defaultPollYieldMs}, maximum ${maxYieldMs}.`);
+
+  const jobHandlesSchema = z.array(z.string().min(1)).min(1).max(MAX_JOB_HANDLES_PER_CALL)
+    .describe(jobHandlesDescription(subagents));
 
   target.registerTool(
     "query",
     {
       title: "Query workspace (read-only)",
       description:
-        "Execute batched strictly read-only JavaScript using read/list/search/git_read/job_*/agent_* read tools. Cannot mutate files, run shell commands, or start agents.",
+        `Default tool for all inspection: runs a read-only JavaScript script and never needs approval. The script can call only the read-only tools.* declared by open_workspace (read, list, search, git_read, job_*${subagents ? " and agent_* lookups" : " lookups"}); it cannot edit files${subagents ? ", run commands or start subagents" : " or run commands"}, and leaves no job behind. Batch every independent lookup into one script with Promise.all and return only the data you need. A script that runs past yield_time_ms is aborted.`,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        code: z.string().min(1),
+        code: z.string().min(1).describe(SCRIPT_DESCRIPTION),
         yield_time_ms: queryYieldSchema,
       },
       outputSchema: resultOutputSchema({
         status: z.enum(["completed", "failed"]),
-        value: jsonValueSchema.nullable().optional(),
-        output: z.array(z.string()).optional(),
+        value: jsonValueSchema.nullable().optional().describe("The script's return value."),
+        output: z.array(z.string()).optional().describe("console output of the script."),
         error: z.string().optional(),
         calls: z.array(jobCallSummarySchema).optional(),
       }),
@@ -185,7 +203,7 @@ export function registerCqrsTools({
 
           return queries.run(registry, workspace_id, code, {
             yieldTimeMs: yield_time_ms,
-            callerId: authInfo?.clientId ?? LOCAL_CALLER_ID,
+            callerId: resolveCallerId(authInfo),
             signal,
           });
         },
@@ -201,21 +219,20 @@ export function registerCqrsTools({
   target.registerTool(
     "execute",
     {
-      title: "Execute JavaScript",
+      title: "Execute JavaScript (can modify)",
       description:
-        "Execute confined JavaScript using read, write, shell, and subagent tools declared by open_workspace. If still running after the yield window, returns `execution_id` (`job_id`) for `wait` or `cancel`.",
+        `Run a JavaScript script that can edit files${subagents ? ", run shell commands and start subagents or workflows" : " and run shell commands"} through the tools.* declared by open_workspace. Each call may need approval, so put everything one step needs into a single script${subagents ? ", including all parallel agent_run dispatches," : ""} instead of sending several execute calls; use query for anything read-only. A script still running after yield_time_ms keeps running and returns running: true with its execution_id: pass that to wait, or to cancel. Never re-send the script to check on it, because that runs it again.`,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        code: z.string().min(1),
+        code: z.string().min(1).describe(SCRIPT_DESCRIPTION),
         yield_time_ms: execYieldSchema,
       },
       outputSchema: resultOutputSchema({
-        execution_id: z.string(),
-        job_id: z.string(),
+        execution_id: z.string().describe("Handle of this script (exec_...); pass it to wait or cancel while running is true."),
         running: z.boolean(),
         status: jobStatusSchema,
-        value: jsonValueSchema.nullable().optional(),
-        output: z.array(z.string()).optional(),
+        value: jsonValueSchema.nullable().optional().describe("The script's return value once completed."),
+        output: z.array(z.string()).optional().describe("console output of the script."),
         error: z.string().optional(),
         calls: z.array(jobCallSummarySchema).optional(),
       }),
@@ -236,7 +253,7 @@ export function registerCqrsTools({
             workspace_id,
             code,
             yield_time_ms,
-            authInfo?.clientId ?? LOCAL_CALLER_ID,
+            resolveCallerId(authInfo),
           );
         },
         executionLogFields,
@@ -249,11 +266,11 @@ export function registerCqrsTools({
     {
       title: "Wait for jobs (read-only)",
       description:
-        "Wait without side effects for `any` or `all` handles (`exec_...`, `proc_...`, `agt_...`, `agent:...`, `wfl_...`) to finish or return current progress after the yield window.",
+        "Block until running jobs finish; read-only and never needs approval. Use this instead of polling job_status in query or re-sending execute. mode 'all' (default) returns once every handle has finished; 'any' returns as soon as one has. If the yield window ends first it returns done: false with running_ids. For jobs that need minutes, wait once or twice at most, then report the handles and resume in a later turn rather than spending calls on repeated waits.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        ids: z.array(z.string().min(1)).min(1).describe("Job handles to wait on."),
-        mode: waitModeSchema.optional().describe("Barrier mode: 'all' (default) waits for all handles; 'any' returns as soon as any handle finishes."),
+        ids: jobHandlesSchema,
+        mode: waitModeSchema.optional().describe("'all' (default): return when every handle has finished. 'any': return when the first one has."),
         yield_time_ms: waitYieldSchema,
       },
       outputSchema: resultOutputSchema(waitResultFields),
@@ -261,20 +278,15 @@ export function registerCqrsTools({
     },
     async ({ workspace_id, ids, mode, yield_time_ms }, { authInfo, signal }) => {
       const startedAt = performance.now();
-      const firstId = ids[0];
 
       return waitResponse(await runLoggedToolOperation(
         config,
-        {
-          tool: "wait",
-          workspaceId: workspace_id,
-          ...optionalFields(firstId?.startsWith("exec_") ? { executionId: firstId } : undefined),
-        },
+        { tool: "wait", workspaceId: workspace_id, ...executionLogField(ids) },
         startedAt,
         async () => {
           const workspace = await workspaces.getWorkspace(workspace_id);
 
-          return jobs.wait(workspace, ids, authInfo?.clientId ?? LOCAL_CALLER_ID, {
+          return jobs.wait(workspace, ids, resolveCallerId(authInfo), {
             ...optionalFields(mode !== undefined ? { mode } : undefined),
             ...optionalFields(yield_time_ms !== undefined ? { yieldTimeMs: yield_time_ms } : undefined),
             signal,
@@ -293,10 +305,11 @@ export function registerCqrsTools({
     "cancel",
     {
       title: "Cancel jobs",
-      description: "Cancel one or more running handles (`exec_...`, `proc_...`, `agt_...`, `agent:...`, `wfl_...`) and owned subprocesses.",
+      description:
+        "Stop running jobs and the processes they started. A script or command that has already finished is returned unchanged. Returns the state of every handle after the attempt.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        ids: z.array(z.string().min(1)).min(1).describe("Job handles to cancel."),
+        ids: jobHandlesSchema,
       },
       outputSchema: resultOutputSchema({
         jobs: z.array(jobSnapshotSchema),
@@ -305,20 +318,15 @@ export function registerCqrsTools({
     },
     async ({ workspace_id, ids }, { authInfo }) => {
       const startedAt = performance.now();
-      const firstId = ids[0];
 
       return cancelResponse(await runLoggedToolOperation(
         config,
-        {
-          tool: "cancel",
-          workspaceId: workspace_id,
-          ...optionalFields(firstId?.startsWith("exec_") ? { executionId: firstId } : undefined),
-        },
+        { tool: "cancel", workspaceId: workspace_id, ...executionLogField(ids) },
         startedAt,
         async () => {
           const workspace = await workspaces.getWorkspace(workspace_id);
 
-          return jobs.cancel(workspace, ids, authInfo?.clientId ?? LOCAL_CALLER_ID);
+          return jobs.cancel(workspace, ids, resolveCallerId(authInfo));
         },
         (cancelledJobs) => {
           const anyRunning = cancelledJobs.some((job) => !isTerminalJobStatus(job.status));

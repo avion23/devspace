@@ -19,9 +19,9 @@ This replaces the model-facing coding tools with:
 | Tool | Purpose |
 | --- | --- |
 | `open_workspace` | Open a workspace and return JavaScript tool signatures. |
-| `query` | Run a strictly read-only script without triggering write permission prompts. |
+| `query` | Run a strictly read-only script. Marked `readOnlyHint: true`, so hosts run it without an approval prompt. |
 | `execute` | Run a script against read, write, shell, and subagent primitives. |
-| `wait` | Wait (read-only) for any or all async job handles (`exec_`, `proc_`, `agt_`, `wf_`). |
+| `wait` | Block (read-only, no approval prompt) until any or all job handles finish: `exec_`, `proc_`, `agt_`/`agent:`, `wfl_`. |
 | `cancel` | Cancel running job handles and stop owned commands. |
 | `show_changes` | Review the combined changes after the final related edit. |
 
@@ -31,10 +31,29 @@ Code mode forces the internal Codex primitives regardless of host detection or
 
 ## Write a script
 
-Call `open_workspace` first, then follow the JavaScript signatures it returns
-under `code_mode.tool_signatures`. Call those primitives through `tools` inside
-`execute`; `workspace_id` is bound automatically for nested calls. The outer
-`execute` call still takes the workspace ID.
+Call `open_workspace` first, then follow the JavaScript signatures it returns.
+They come as two disjoint sets, each tool declared once:
+
+- `code_mode.query_signatures`: read-only tools (`read`, `list`, `search`,
+  `git_read`, `job_*`, and `agent_*` lookups), callable from `query` and
+  `execute`.
+- `code_mode.execute_only_signatures`: tools that can modify state (edits,
+  shell, `agent_run`, `workflow_run`), callable from `execute` only.
+
+Call them through `tools`; `workspace_id` is bound automatically for nested
+calls. The outer call still takes the workspace ID.
+
+Use `query` for all inspection and batch independent lookups in one script:
+
+```txt
+query({
+  workspace_id: "<workspace_id from open_workspace>",
+  code: "const [status, hits] = await Promise.all([tools.git_read({ op: 'status' }), tools.search({ pattern: 'TODO' })]); return { status: status.output, hits: hits.matches };"
+})
+```
+
+Use `execute` for anything that changes state, and put every mutation of one
+step, including parallel `tools.agent_run` dispatches, into a single script:
 
 ```txt
 execute({
@@ -50,12 +69,16 @@ normal DevSpace tool handlers.
 ## Wait without repeating work
 
 `execute` returns the result immediately when possible. If the script is still
-running after its yield window, it returns an `execution_id`. The default
-window is 10 seconds; `yield_time_ms` can be at most 12 seconds.
+running after its yield window, it returns `running: true` and an
+`execution_id`. The default window is `processes.defaultExecYieldMs` (50
+seconds); `yield_time_ms` can be at most `processes.maxYieldMs` (55 seconds).
+A `query` has no handle: one that runs past its window is aborted.
 
-Pass the handle and the same `workspace_id` to `wait` until the job
-finishes. **Do not rerun `execute` to wait** — that starts another script and
-can repeat side effects. Use `cancel` when a handle is no longer
+Pass the handle and the same `workspace_id` to `wait({ ids, mode })`. `mode:
+"all"` (default) returns when every handle has finished, `"any"` when the
+first one has; a call accepts up to 64 handles. **Do not rerun `execute` to
+wait** — that starts another script and can repeat side effects — and do not
+poll `tools.job_status` in a loop. Use `cancel` when a handle is no longer
 needed.
 
 A long-running nested `tools.exec_command` can return a `session_id` before the
@@ -68,14 +91,16 @@ command needs a terminal.
 
 | Limit | Value |
 | --- | --- |
-| Script deadline | 5 minutes |
-| Nested tool calls per script | 32 |
-| Concurrent nested calls per script | 4 |
-| Running scripts per server | 4 |
+| Script deadline | `processes.maxScriptMs` (60 minutes by default) |
+| Nested tool calls per script | 128 |
+| Concurrent nested calls per script | 8 |
+| Running scripts per server | 8 |
+| Handles per `wait` or `cancel` call | 64 |
 
 Cancelling a script or shutting down the server stops commands owned by running
 scripts. Execution results and process sessions are memory-only and are lost
-on restart. Completed execution records expire after five minutes.
+on restart. Completed execution records expire after
+`processes.completedSessionTtlMs`.
 
 Completed side effects are not rolled back when a script fails or is cancelled.
 After changing files, call the separate `show_changes` tool once to review the

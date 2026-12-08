@@ -174,6 +174,7 @@ export class LocalAgentClient {
     agentIds: readonly string[],
     scope: LocalAgentWorkspaceScope,
     timeoutMs?: number,
+    signal?: AbortSignal,
   ): Promise<BetterResult<LocalAgentWaitResult[], AgentWaitError | AgentDaemonError>> {
     const transportTimeoutMs = timeoutMs === undefined
       ? null
@@ -183,7 +184,7 @@ export class LocalAgentClient {
       ids: [...agentIds],
       scope,
       ...optionalFields(timeoutMs === undefined ? undefined : { timeoutMs }),
-    }, transportTimeoutMs);
+    }, transportTimeoutMs, signal);
 
     return decodeRequestResult(result, "agent.wait", decodeAgentWaitResults);
   }
@@ -236,8 +237,9 @@ export class LocalAgentClient {
     id: string,
     scope: LocalAgentWorkspaceScope,
     timeoutMs = 60_000,
+    signal?: AbortSignal,
   ): Promise<BetterResult<WorkflowRun, WorkflowError | AgentDaemonError>> {
-    const result = await this.request("workflow.wait", { id, scope, timeoutMs }, timeoutMs + this.requestTimeoutMs);
+    const result = await this.request("workflow.wait", { id, scope, timeoutMs }, timeoutMs + this.requestTimeoutMs, signal);
 
     return decodeRequestResult(result, "workflow.wait", decodeWorkflowRun);
   }
@@ -551,6 +553,7 @@ export class LocalAgentClient {
     method: M,
     params: Extract<LocalAgentDaemonRequest, { method: M }>['params'],
     timeoutMs: number | null = this.requestTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<BetterResult<WireInput, RequestError<M>>> {
     const ready = await (isObservationRequest(method)
       ? this.ensureReadyForObservation()
@@ -570,7 +573,7 @@ export class LocalAgentClient {
       authToken: authToken.value,
       method,
       params,
-    }), timeoutMs ?? undefined);
+    }), timeoutMs ?? undefined, signal);
 
     if (response.isErr()) return unsafeNarrow<BetterResult<WireInput, RequestError<M>>>(response);
 
@@ -756,11 +759,26 @@ export function resolveDaemonEntrypoint(): string {
   return fileURLToPath(new URL("./local-agent-daemon-main.ts", import.meta.url));
 }
 
+/**
+ * Sends one request over its own connection. When `signal` aborts, the connection is destroyed
+ * and the call resolves with a retryable error; the daemon sees the close and releases whatever
+ * the request was waiting on. This needs no protocol message, so it is wire-compatible.
+ */
 async function sendRequest(
   endpoint: string,
   request: LocalAgentDaemonRequest,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<BetterResult<LocalAgentDaemonResponse, AgentDaemonError>> {
+  const abortedResult = () => Result.err(new AgentDaemonUnavailableError({
+    code: "DAEMON_UNAVAILABLE",
+    operation: request.method,
+    retryable: true,
+    message: "The local agent daemon request was aborted by its caller.",
+  }));
+
+  if (signal?.aborted) return abortedResult();
+
   return new Promise((resolve) => {
     const socket = createConnection(endpoint);
     let buffer = "";
@@ -786,9 +804,15 @@ async function sendRequest(
 
       if (timer) clearTimeout(timer);
 
+      signal?.removeEventListener("abort", onAbort);
+
       if (destroy) socket.destroy();
       resolve(result);
     };
+
+    const onAbort = () => finish(abortedResult(), true);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string | Buffer) => {

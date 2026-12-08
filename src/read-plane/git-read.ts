@@ -1,14 +1,11 @@
-import { relative } from "node:path";
 import { budgetTextOutput } from "../core/output-budget.js";
 import { git, gitCommandTimeoutMs, validateGitRefInput } from "../git.js";
 import { AccessDeniedError, isPathInsideRoot } from "../roots.js";
 import type { Workspace, WorkspaceRegistry } from "../workspaces.js";
-import { clampInt, toPosixPath } from "./shared.js";
+import { resolveBoundedInt, workspaceRelativePath, type IntBounds } from "./shared.js";
 
-const MAX_OUTPUT_BYTES = 16 * 1024;
-const DEFAULT_LOG_LIMIT = 25;
-const MIN_LOG_LIMIT = 1;
-const MAX_LOG_LIMIT = 200;
+/** Number of commits returned by `op: "log"`. */
+export const GIT_LOG_LIMIT_BOUNDS: IntBounds = { min: 1, max: 200, fallback: 25 };
 
 const GIT_SAFETY_PREFIX_ARGS = [
   "--no-pager",
@@ -55,22 +52,19 @@ interface GitSubcommandArgs {
   args: string[];
 }
 
-async function resolveRelativeGitPath(
+/** Root-contained pathspec. Not canonicalized on disk: a pathspec may name a file deleted from the working tree. */
+async function containedPathspec(
   workspace: Workspace,
   workspaces: WorkspaceRegistry,
-  inputPath: string | undefined,
-): Promise<string | undefined> {
-  if (inputPath === undefined) return undefined;
-
+  inputPath: string,
+): Promise<string> {
   const resolvedPath = await workspaces.resolvePath(workspace, inputPath);
 
   if (!isPathInsideRoot(resolvedPath, workspace.canonicalRoot)) {
     throw new AccessDeniedError(`Path is outside workspace root: ${inputPath}`);
   }
 
-  const relPath = relative(workspace.canonicalRoot, resolvedPath);
-
-  return relPath ? toPosixPath(relPath) : ".";
+  return workspaceRelativePath(workspace, resolvedPath);
 }
 
 function buildGitSubcommandArgs(
@@ -112,7 +106,7 @@ function buildGitSubcommandArgs(
     }
 
     case "log": {
-      const limit = clampInt(input.limit, DEFAULT_LOG_LIMIT, MIN_LOG_LIMIT, MAX_LOG_LIMIT);
+      const limit = resolveBoundedInt(input.limit, "limit", GIT_LOG_LIMIT_BOUNDS);
       const args = ["log", "--no-ext-diff", "--no-textconv", "--oneline", "--no-decorate", "-n", String(limit)];
 
       if (input.statOnly) {
@@ -177,14 +171,18 @@ function buildGitSubcommandArgs(
 
 /**
  * Execute a read-only git inspection operation in a workspace with non-interactive
- * safety flags, ref validation, root-contained pathspecs, and UTF-8 byte capping.
+ * safety flags, ref validation, root-contained pathspecs, and output capped at
+ * `DEFAULT_OUTPUT_MAX_BYTES` UTF-8 bytes (head and tail kept).
  */
 export async function gitReadTool(
   workspace: Workspace,
   workspaces: WorkspaceRegistry,
   input: GitReadInput,
 ): Promise<GitReadResult> {
-  const relPath = await resolveRelativeGitPath(workspace, workspaces, input.path);
+  const relPath = input.path === undefined
+    ? undefined
+    : await containedPathspec(workspace, workspaces, input.path);
+
   const { subcommand, args } = buildGitSubcommandArgs(input, relPath);
   const fullArgs = [...GIT_SAFETY_PREFIX_ARGS, ...args];
 
@@ -192,7 +190,7 @@ export async function gitReadTool(
     timeoutMs: gitCommandTimeoutMs(subcommand),
   });
 
-  const capped = budgetTextOutput(stdout, { maxBytes: MAX_OUTPUT_BYTES });
+  const capped = budgetTextOutput(stdout);
 
   return {
     op: input.op,

@@ -383,6 +383,59 @@ test("disconnecting a workflow wait does not cancel the workflow", async (t) => 
   }
 });
 
+test("aborting a client wait drops its connection at once and releases the daemon-side waiter", async (t) => {
+  const { root } = await fixture(t);
+  const abortStateDir = join(root, "aw");
+  const abortManager = new FakeManager();
+  abortManager.blockWaitUntilAbort = true;
+
+  const abortDaemon = new LocalAgentDaemon({
+    stateDir: abortStateDir,
+    configRevision: CONFIG_REVISION,
+    manager: abortManager,
+    workflows: new FakeWorkflows(),
+    idleShutdownMs: 60_000,
+  });
+
+  const abortClient = new LocalAgentClient({
+    stateDir: abortStateDir,
+    configRevision: CONFIG_REVISION,
+    startupTimeoutMs: 2_000,
+    requestTimeoutMs: 2_000,
+    spawnDaemon: () => { void abortDaemon.start(); },
+  });
+
+  const scope = { workspaceId: record.workspaceId!, workspaceRoot: record.workspaceRoot };
+
+  try {
+    // Observation requests never spawn the daemon, so bring it up with a mutating one first.
+    unwrap(await abortClient.run({ target: "reviewer", prompt: "x", ...scope }));
+
+    const controller = new AbortController();
+    const startedAt = performance.now();
+    // Without the abort this call would hold its socket for the full 30 s wait.
+    const pending = abortClient.wait([record.id], scope, 30_000, controller.signal);
+
+    await waitFor(() => abortManager.waitStarted);
+    controller.abort();
+
+    const result = await pending;
+
+    assert.equal(result.isErr(), true);
+    assert.match(result.isErr() ? result.error.message : "", /aborted by its caller/);
+    assert.ok(performance.now() - startedAt < 5_000, "an aborted wait must not run to its timeout");
+    await waitFor(() => abortManager.waitAborted);
+
+    const preAborted = await abortClient.wait([record.id], scope, 30_000, controller.signal);
+
+    assert.equal(preAborted.isErr(), true, "an already-aborted signal never opens a connection");
+    // The daemon is unaffected: the same client keeps working.
+    assert.equal(unwrap(await abortClient.get(record.id, scope)).id, record.id);
+  } finally {
+    await abortDaemon.close();
+  }
+});
+
 // A stalled workflow shutdown must leave budget for the agent manager phase.
 test("a stalled workflow shutdown leaves budget for the agent manager phase", async (t) => {
   const { root } = await fixture(t);

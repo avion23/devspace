@@ -1,33 +1,47 @@
-import { execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import { constants as fsConstants } from "node:fs";
-import { lstat, open as openFile, readdir, realpath, stat } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, resolve } from "node:path";
-import { promisify } from "node:util";
-import * as z from "zod/v4";
-import { isJsonString } from "../json-value.js";
-import { AccessDeniedError, isPathInsideRoot } from "../roots.js";
+import { open as openFile, stat } from "node:fs/promises";
+import { basename, relative } from "node:path";
+import { createContext, Script } from "node:vm";
+import { errorCode } from "../core/error-code.js";
+import { truncateChars } from "../core/output-budget.js";
+import { isPathInsideRoot } from "../roots.js";
 import type { Workspace, WorkspaceRegistry } from "../workspaces.js";
-import { ALWAYS_SKIPPED_DIRS, clampInt, sortDirents, toPosixPath } from "./shared.js";
+import {
+  ALWAYS_SKIPPED_DIRS,
+  isUnreadableEntryError,
+  readContainedDir,
+  resolveBoundedInt,
+  resolveContainedPath,
+  toPosixPath,
+  type IntBounds,
+} from "./shared.js";
 
-const execFileAsync = promisify(execFile);
+/** Number of returned matching lines. */
+export const SEARCH_MATCH_BOUNDS: IntBounds = { min: 1, max: 500, fallback: 100 };
 
-const MAX_PATTERN_LENGTH = 1000;
-const DEFAULT_MAX_MATCHES = 100;
-const MIN_MAX_MATCHES = 1;
-const MAX_MAX_MATCHES = 500;
-const MAX_LINE_TEXT_CHARS = 300;
-const RG_TIMEOUT_MS = 10_000;
-const RG_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+/** Longest accepted search pattern, in UTF-16 code units. */
+export const MAX_SEARCH_PATTERN_CHARS = 1000;
+
+/** Longest accepted glob filter, in UTF-16 code units. */
+export const MAX_SEARCH_GLOB_CHARS = 256;
+
+/** Longest returned line text, in UTF-16 code units; longer lines are cut. */
+export const MAX_SEARCH_LINE_CHARS = 300;
+
+/** Wall-time budget for one search on either engine, measured on the monotonic clock. */
+export const SEARCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Longest the Node engine may hold the event loop matching one file. JavaScript regexes
+ * backtrack, so a pathological pattern is interrupted here instead of stalling the server.
+ */
+const NODE_REGEX_FILE_BUDGET_MS = 250;
 const MAX_NODE_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
 const BINARY_CHECK_BYTES = 8192;
+const MAX_RG_STDERR_CHARS = 4096;
 const NOFOLLOW_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
-
-const execErrorSchema = z.object({
-  killed: z.boolean().nullish(),
-  code: z.union([z.number(), z.string()]).nullish(),
-  stderr: z.string().nullish(),
-  stdout: z.string().nullish(),
-}).passthrough();
+const RG_NO_MATCH_EXIT_CODE = 1;
 
 /** Input options for searching file contents inside a workspace. */
 export interface SearchFilesInput {
@@ -54,97 +68,195 @@ export interface SearchFilesResult {
 }
 
 function validateSearchInput(input: SearchFilesInput): void {
-  if (!isJsonString(input.pattern) || input.pattern.length === 0 || input.pattern.length > MAX_PATTERN_LENGTH) {
-    throw new Error(`pattern must be a non-empty string of at most ${MAX_PATTERN_LENGTH} characters.`);
+  if (input.pattern.length === 0 || input.pattern.length > MAX_SEARCH_PATTERN_CHARS) {
+    throw new Error(`pattern must be a non-empty string of at most ${MAX_SEARCH_PATTERN_CHARS} characters.`);
   }
 
   if (input.pattern.includes("\0")) {
     throw new Error("pattern cannot contain NUL bytes.");
   }
 
-  if (input.glob !== undefined) {
-    if (!isJsonString(input.glob)) {
-      throw new Error("glob must be a string.");
-    }
+  if (input.glob === undefined) return;
 
-    if (input.glob.includes("\0")) {
-      throw new Error("glob cannot contain NUL bytes.");
-    }
+  if (input.glob.length === 0 || input.glob.length > MAX_SEARCH_GLOB_CHARS) {
+    throw new Error(`glob must be a non-empty string of at most ${MAX_SEARCH_GLOB_CHARS} characters.`);
+  }
+
+  if (input.glob.includes("\0")) {
+    throw new Error("glob cannot contain NUL bytes.");
   }
 }
 
-function toWorkspaceRelativePosixPath(
-  matchedPath: string,
+function searchTimeoutError(): Error {
+  return new Error(
+    `Search timed out after ${SEARCH_TIMEOUT_MS}ms. Narrow path or glob, or simplify the pattern.`,
+  );
+}
+
+function searchAbortedError(): Error {
+  return new Error("Search aborted.");
+}
+
+// --- ripgrep engine -------------------------------------------------------------------------
+
+/** One `rg --null` record: `<path>\0<line>:<text>`. The NUL keeps paths containing `:` unambiguous. */
+function parseRgRecord(record: string, workspace: Workspace): SearchMatch | undefined {
+  const pathEnd = record.indexOf("\0");
+
+  if (pathEnd === -1) return undefined;
+
+  const lineEnd = record.indexOf(":", pathEnd + 1);
+
+  if (lineEnd === -1) return undefined;
+
+  const lineNumber = Number(record.slice(pathEnd + 1, lineEnd));
+  const matchedPath = record.slice(0, pathEnd);
+
+  if (!Number.isSafeInteger(lineNumber) || lineNumber < 1) return undefined;
+
+  if (!isPathInsideRoot(matchedPath, workspace.canonicalRoot)) return undefined;
+
+  const text = record.endsWith("\r") ? record.slice(lineEnd + 1, -1) : record.slice(lineEnd + 1);
+
+  return {
+    path: toPosixPath(relative(workspace.canonicalRoot, matchedPath)),
+    line: lineNumber,
+    text: truncateChars(text, MAX_SEARCH_LINE_CHARS),
+  };
+}
+
+type RgOutcome =
+  | { kind: "searched"; matches: SearchMatch[]; truncated: boolean }
+  | { kind: "unavailable" };
+
+/**
+ * Streams `rg` output and stops the child as soon as `maxMatches` is exceeded, so cost is
+ * proportional to the matches returned rather than to every match in the tree. The child is
+ * owned by this call: it is killed on overflow, timeout, and abort, and its timer and abort
+ * listener are released when it closes.
+ */
+function searchWithRg(
   workspace: Workspace,
-): string | undefined {
-  const absoluteMatch = isAbsolute(matchedPath)
-    ? matchedPath
-    : resolve(workspace.root, matchedPath);
-
-  if (isPathInsideRoot(absoluteMatch, workspace.canonicalRoot)) {
-    return toPosixPath(relative(workspace.canonicalRoot, absoluteMatch));
-  }
-
-  if (isPathInsideRoot(absoluteMatch, workspace.root)) {
-    return toPosixPath(relative(workspace.root, absoluteMatch));
-  }
-
-  return undefined;
-}
-
-interface ParsedRgOutput {
-  matches: SearchMatch[];
-  truncated: boolean;
-}
-
-function parseRgStdout(
-  stdout: string,
-  workspace: Workspace,
+  args: readonly string[],
   maxMatches: number,
-): ParsedRgOutput {
-  const matches: SearchMatch[] = [];
-  let truncated = false;
+  signal: AbortSignal | undefined,
+): Promise<RgOutcome> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("rg", args, { cwd: workspace.root, stdio: ["ignore", "pipe", "pipe"] });
+    const matches: SearchMatch[] = [];
+    let pending = "";
+    let stderr = "";
+    let truncated = false;
+    let stopReason: Error | undefined;
 
-  if (!stdout) {
-    return { matches, truncated };
-  }
+    const stop = (reason?: Error) => {
+      stopReason ??= reason;
+      child.kill("SIGTERM");
+    };
 
-  const lines = stdout.split(/\r?\n/);
+    const timer = setTimeout(() => stop(searchTimeoutError()), SEARCH_TIMEOUT_MS);
+    const onAbort = () => stop(searchAbortedError());
 
-  for (const rawLine of lines) {
-    if (rawLine.length === 0) continue;
+    signal?.addEventListener("abort", onAbort, { once: true });
 
-    const lineMatch = /^(.+?):(\d+):(.*)$/.exec(rawLine);
+    const release = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+    };
 
-    if (!lineMatch) continue;
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
 
-    const rawPath = lineMatch[1];
-    const lineNumStr = lineMatch[2];
-    const rawText = lineMatch[3];
+    child.stdout.on("data", (chunk: string) => {
+      if (truncated) return;
 
-    if (rawPath === undefined || lineNumStr === undefined || rawText === undefined) continue;
+      pending += chunk;
+      let newline = pending.indexOf("\n");
 
-    const relPath = toWorkspaceRelativePosixPath(rawPath, workspace);
+      while (newline !== -1) {
+        const match = parseRgRecord(pending.slice(0, newline), workspace);
 
-    if (relPath === undefined) continue;
+        pending = pending.slice(newline + 1);
+        newline = pending.indexOf("\n");
 
-    const lineNumber = Number.parseInt(lineNumStr, 10);
+        if (!match) continue;
 
-    if (!Number.isFinite(lineNumber) || lineNumber < 1) continue;
+        if (matches.length >= maxMatches) {
+          truncated = true;
+          pending = "";
+          stop();
 
-    if (matches.length >= maxMatches) {
-      truncated = true;
-      break;
-    }
+          return;
+        }
 
-    matches.push({
-      path: relPath,
-      line: lineNumber,
-      text: rawText.slice(0, MAX_LINE_TEXT_CHARS),
+        matches.push(match);
+      }
     });
-  }
 
-  return { matches, truncated };
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < MAX_RG_STDERR_CHARS) stderr += chunk.slice(0, MAX_RG_STDERR_CHARS - stderr.length);
+    });
+
+    child.once("error", (error) => {
+      release();
+
+      if (errorCode(error) === "ENOENT") resolve({ kind: "unavailable" });
+      else reject(error);
+    });
+
+    child.once("close", (exitCode) => {
+      release();
+
+      if (stopReason) {
+        reject(stopReason);
+
+        return;
+      }
+
+      // rg exits 2 when some files were unreadable even though others matched; keep those matches.
+      if (truncated || exitCode === 0 || exitCode === RG_NO_MATCH_EXIT_CODE || matches.length > 0) {
+        resolve({ kind: "searched", matches, truncated });
+
+        return;
+      }
+
+      reject(new Error(stderr.trim() || `rg search failed with exit code ${exitCode}.`));
+    });
+
+    // An abort that landed before the listener was attached would otherwise never be delivered.
+    if (signal?.aborted) onAbort();
+  });
+}
+
+function rgArgs(input: SearchFilesInput, canonicalTarget: string): string[] {
+  const args = [
+    "--no-config",
+    "--color=never",
+    "--line-number",
+    "--no-heading",
+    "--with-filename",
+    "--null",
+    "--no-messages",
+    `--max-columns=${MAX_SEARCH_LINE_CHARS}`,
+    "--max-columns-preview",
+  ];
+
+  if (input.literal) args.push("--fixed-strings");
+
+  if (input.caseSensitive === false) args.push("--ignore-case");
+  else args.push("--case-sensitive");
+
+  if (input.glob !== undefined) args.push(`--glob=${input.glob}`);
+
+  args.push("--", input.pattern, canonicalTarget);
+
+  return args;
+}
+
+// --- Node fallback engine -------------------------------------------------------------------
+
+function escapeRegexLiteral(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function globFragmentToRegExpSource(pattern: string): string {
@@ -152,21 +264,27 @@ function globFragmentToRegExpSource(pattern: string): string {
   let index = 0;
 
   while (index < pattern.length) {
-    const ch = pattern[index];
+    const ch = pattern[index]!;
 
-    if (ch === "*") {
-      if (pattern[index + 1] === "*") {
-        if (pattern[index + 2] === "/") {
-          regexSource += "(?:.*/)?";
-          index += 3;
-          continue;
-        }
+    if (ch === "*" && pattern[index + 1] === "*") {
+      // Collapse runs like `**/**/` into one wildcard so repeated globstars cannot stack backtracking.
+      let end = index;
 
-        regexSource += ".*";
-        index += 2;
+      while (pattern.startsWith("**/", end)) end += 3;
+
+      if (end > index) {
+        regexSource += "(?:.*/)?";
+        index = end;
         continue;
       }
 
+      while (pattern[index] === "*") index += 1;
+
+      regexSource += ".*";
+      continue;
+    }
+
+    if (ch === "*") {
       regexSource += "[^/]*";
       index += 1;
       continue;
@@ -178,226 +296,193 @@ function globFragmentToRegExpSource(pattern: string): string {
       continue;
     }
 
-    if (ch === "{") {
-      const closeIndex = pattern.indexOf("}", index + 1);
+    const closeIndex = ch === "{" ? pattern.indexOf("}", index + 1) : -1;
 
-      if (closeIndex !== -1) {
-        const alternatives = pattern
-          .slice(index + 1, closeIndex)
-          .split(",")
-          .map((alt) => globFragmentToRegExpSource(alt));
+    if (closeIndex !== -1) {
+      const alternatives = pattern
+        .slice(index + 1, closeIndex)
+        .split(",")
+        .map((alternative) => globFragmentToRegExpSource(alternative));
 
-        regexSource += `(?:${alternatives.join("|")})`;
-        index = closeIndex + 1;
-        continue;
-      }
+      regexSource += `(?:${alternatives.join("|")})`;
+      index = closeIndex + 1;
+      continue;
     }
 
-    if (ch !== undefined) {
-      regexSource += escapeRegexLiteral(ch);
-    }
-
+    regexSource += escapeRegexLiteral(ch);
     index += 1;
   }
 
   return regexSource;
 }
 
-function globPatternToRegExp(pattern: string): RegExp {
-  return new RegExp(`^${globFragmentToRegExpSource(pattern)}$`);
-}
-
-function escapeRegexLiteral(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-function matchesGlob(relPosixPath: string, globPattern: string): boolean {
+/** Compiles the glob once per search; a pattern without `/` matches the file name at any depth, as in rg. */
+function compileGlob(globPattern: string): (relPosixPath: string) => boolean {
   const negated = globPattern.startsWith("!");
   const rawPattern = negated ? globPattern.slice(1) : globPattern;
+  const normalizedPattern = rawPattern.replace(/^\.?\//, "");
 
-  const normalizedPattern = rawPattern.startsWith("./")
-    ? rawPattern.slice(2)
-    : rawPattern.startsWith("/")
-      ? rawPattern.slice(1)
-      : rawPattern;
+  if (!normalizedPattern) return () => true;
 
-  if (!normalizedPattern) return true;
+  const regex = new RegExp(`^${globFragmentToRegExpSource(normalizedPattern)}$`);
+  const matchesFullPath = normalizedPattern.includes("/");
 
-  const regex = globPatternToRegExp(normalizedPattern);
-  const target = normalizedPattern.includes("/") ? relPosixPath : basename(relPosixPath);
-  const matched = regex.test(target);
+  return (relPosixPath) => regex.test(matchesFullPath ? relPosixPath : basename(relPosixPath)) !== negated;
+}
 
-  return negated ? !matched : matched;
+/** Zero-based indexes of the lines that match, stopping once `limit` hits are collected. */
+type LineScanner = (lines: readonly string[], limit: number, budgetMs: number) => number[];
+
+interface RegexScanGlobals {
+  regex: RegExp;
+  lines: readonly string[];
+  limit: number;
+  hits: number[];
+}
+
+const REGEX_SCAN_SCRIPT = new Script(
+  "for (let i = 0; i < lines.length && hits.length < limit; i++) { if (regex.test(lines[i])) hits.push(i); }",
+);
+
+/**
+ * Regex scanning runs under `vm`'s interruptible timeout: V8 honours it inside regex
+ * backtracking, which a plain `regex.test` on the main context never would.
+ */
+function createRegexScanner(regex: RegExp): LineScanner {
+  const globals: RegexScanGlobals = { regex, lines: [], limit: 0, hits: [] };
+  const context = createContext(globals);
+
+  return (lines, limit, budgetMs) => {
+    globals.lines = lines;
+    globals.limit = limit;
+    globals.hits = [];
+
+    try {
+      REGEX_SCAN_SCRIPT.runInContext(context, { timeout: Math.max(1, Math.floor(budgetMs)) });
+    } catch (error) {
+      if (errorCode(error) === "ERR_SCRIPT_EXECUTION_TIMEOUT") {
+        throw new Error(
+          `Search pattern exceeded its ${NODE_REGEX_FILE_BUDGET_MS}ms per-file matching budget (catastrophic backtracking). Simplify the pattern or set literal: true.`,
+          { cause: error },
+        );
+      }
+
+      throw error;
+    } finally {
+      globals.lines = [];
+    }
+
+    return globals.hits;
+  };
+}
+
+function createLineScanner(input: SearchFilesInput): LineScanner {
+  const caseSensitive = input.caseSensitive !== false;
+
+  if (!input.literal) {
+    try {
+      return createRegexScanner(new RegExp(input.pattern, caseSensitive ? "" : "i"));
+    } catch (error) {
+      throw new Error(`Invalid search regular expression: ${input.pattern}`, { cause: error });
+    }
+  }
+
+  const needle = caseSensitive ? input.pattern : input.pattern.toLowerCase();
+
+  return (lines, limit) => {
+    const hits: number[] = [];
+
+    for (let index = 0; index < lines.length && hits.length < limit; index++) {
+      const line = lines[index]!;
+
+      if ((caseSensitive ? line : line.toLowerCase()).includes(needle)) hits.push(index);
+    }
+
+    return hits;
+  };
 }
 
 function isBinaryBuffer(buffer: Buffer): boolean {
-  const checkLength = Math.min(buffer.length, BINARY_CHECK_BYTES);
-
-  for (let i = 0; i < checkLength; i += 1) {
-    if (buffer[i] === 0) return true;
-  }
-
-  return false;
+  return buffer.subarray(0, BINARY_CHECK_BYTES).includes(0);
 }
 
-interface LineMatcher {
-  matchesLine: (line: string) => boolean;
-}
-
-function createLineMatcher(input: SearchFilesInput): LineMatcher {
-  const caseSensitive = input.caseSensitive !== false;
-
-  if (input.literal) {
-    const needle = caseSensitive ? input.pattern : input.pattern.toLowerCase();
-
-    return {
-      matchesLine: (line: string): boolean => {
-        const haystack = caseSensitive ? line : line.toLowerCase();
-
-        return haystack.includes(needle);
-      },
-    };
-  }
-
-  let regex: RegExp;
+/** Reads a regular file of at most `MAX_NODE_SEARCH_FILE_BYTES` without following a final symlink. */
+async function readSearchableFile(canonicalFilePath: string): Promise<Buffer | undefined> {
+  let fileHandle;
 
   try {
-    regex = new RegExp(input.pattern, caseSensitive ? "" : "i");
+    fileHandle = await openFile(canonicalFilePath, NOFOLLOW_OPEN_FLAGS);
   } catch (error) {
-    throw new Error(`Invalid search regular expression: ${input.pattern}`, { cause: error });
+    if (isUnreadableEntryError(error)) return undefined;
+
+    throw error;
   }
-
-  return {
-    matchesLine: (line: string): boolean => regex.test(line),
-  };
-}
-
-async function resolveSafeFileOrDir(
-  entryPath: string,
-  isSymlink: boolean,
-  canonicalRoot: string,
-): Promise<{ isDirectory: boolean; isFile: boolean; canonicalPath: string } | undefined> {
-  if (isSymlink) {
-    let targetCanonical: string;
-
-    try {
-      targetCanonical = await realpath(entryPath);
-    } catch {
-      return undefined;
-    }
-
-    if (!isPathInsideRoot(targetCanonical, canonicalRoot)) {
-      return undefined;
-    }
-
-    try {
-      const targetStat = await stat(targetCanonical);
-
-      return {
-        isDirectory: targetStat.isDirectory(),
-        isFile: targetStat.isFile(),
-        canonicalPath: targetCanonical,
-      };
-    } catch {
-      return undefined;
-    }
-  }
-
-  let entryStat;
 
   try {
-    entryStat = await lstat(entryPath);
-  } catch {
-    return undefined;
+    const fileStat = await fileHandle.stat();
+
+    if (!fileStat.isFile() || fileStat.size > MAX_NODE_SEARCH_FILE_BYTES) return undefined;
+
+    const buffer = Buffer.allocUnsafe(fileStat.size);
+    let offset = 0;
+
+    while (offset < fileStat.size) {
+      const { bytesRead } = await fileHandle.read(buffer, offset, fileStat.size - offset, offset);
+
+      if (bytesRead === 0) break;
+
+      offset += bytesRead;
+    }
+
+    return buffer.subarray(0, offset);
+  } finally {
+    await fileHandle.close();
   }
-
-  if (entryStat.isSymbolicLink()) {
-    return resolveSafeFileOrDir(entryPath, true, canonicalRoot);
-  }
-
-  let canonicalPath: string;
-
-  try {
-    canonicalPath = await realpath(entryPath);
-  } catch {
-    return undefined;
-  }
-
-  if (!isPathInsideRoot(canonicalPath, canonicalRoot)) {
-    return undefined;
-  }
-
-  return {
-    isDirectory: entryStat.isDirectory(),
-    isFile: entryStat.isFile(),
-    canonicalPath,
-  };
 }
 
-async function searchFilesWithNode(
+/**
+ * Pure-Node search used only when `rg` is not installed. Mirrors rg's defaults where it can
+ * (skips dot-entries, binary files, and symlinks leaving the workspace) and is bounded by
+ * `SEARCH_TIMEOUT_MS` overall plus `NODE_REGEX_FILE_BUDGET_MS` of regex time per file.
+ */
+async function searchWithNode(
   workspace: Workspace,
-  targetPath: string,
+  canonicalTarget: string,
   input: SearchFilesInput,
   maxMatches: number,
+  signal: AbortSignal | undefined,
 ): Promise<SearchFilesResult> {
-  const matcher = createLineMatcher(input);
-  const globFilter = input.glob && input.glob.length > 0 ? input.glob : undefined;
+  const scanLines = createLineScanner(input);
+  const matchesGlob = input.glob === undefined ? undefined : compileGlob(input.glob);
+  const deadline = performance.now() + SEARCH_TIMEOUT_MS;
   const matches: SearchMatch[] = [];
   let truncated = false;
 
-  async function searchSingleFile(canonicalFilePath: string): Promise<void> {
-    if (truncated) return;
+  const remainingBudgetMs = (): number => {
+    if (signal?.aborted) throw searchAbortedError();
 
-    if (!isPathInsideRoot(canonicalFilePath, workspace.canonicalRoot)) return;
+    const remaining = deadline - performance.now();
 
+    if (remaining <= 0) throw searchTimeoutError();
+
+    return remaining;
+  };
+
+  const searchFile = async (canonicalFilePath: string): Promise<void> => {
     const relPath = toPosixPath(relative(workspace.canonicalRoot, canonicalFilePath));
 
-    if (globFilter !== undefined && !matchesGlob(relPath, globFilter)) {
-      return;
-    }
+    if (matchesGlob && !matchesGlob(relPath)) return;
 
-    let content: Buffer;
+    const content = await readSearchableFile(canonicalFilePath);
 
-    try {
-      const fileHandle = await openFile(canonicalFilePath, NOFOLLOW_OPEN_FLAGS);
-
-      try {
-        const fileStat = await fileHandle.stat();
-
-        if (!fileStat.isFile() || fileStat.size > MAX_NODE_SEARCH_FILE_BYTES) {
-          return;
-        }
-
-        const buffer = Buffer.allocUnsafe(fileStat.size);
-        let offset = 0;
-
-        while (offset < fileStat.size) {
-          const { bytesRead } = await fileHandle.read(buffer, offset, fileStat.size - offset, offset);
-
-          if (bytesRead === 0) break;
-
-          offset += bytesRead;
-        }
-
-        content = buffer.subarray(0, offset);
-      } finally {
-        await fileHandle.close();
-      }
-    } catch {
-      return;
-    }
-
-    if (isBinaryBuffer(content)) return;
+    if (!content || isBinaryBuffer(content)) return;
 
     const lines = content.toString("utf8").split(/\r?\n/);
+    const budgetMs = Math.min(NODE_REGEX_FILE_BUDGET_MS, remainingBudgetMs());
+    // One hit beyond the remaining room proves there was more to return.
+    const hits = scanLines(lines, maxMatches - matches.length + 1, budgetMs);
 
-    for (let i = 0; i < lines.length; i += 1) {
-      const lineText = lines[i];
-
-      if (lineText === undefined) continue;
-
-      if (!matcher.matchesLine(lineText)) continue;
-
+    for (const lineIndex of hits) {
       if (matches.length >= maxMatches) {
         truncated = true;
 
@@ -406,165 +491,79 @@ async function searchFilesWithNode(
 
       matches.push({
         path: relPath,
-        line: i + 1,
-        text: lineText.slice(0, MAX_LINE_TEXT_CHARS),
+        line: lineIndex + 1,
+        text: truncateChars(lines[lineIndex]!, MAX_SEARCH_LINE_CHARS),
       });
     }
+  };
+
+  if ((await stat(canonicalTarget)).isFile()) {
+    await searchFile(canonicalTarget);
+
+    return { matches, truncated, engine: "node" };
   }
 
-  const targetStat = await stat(targetPath);
+  const includeName = (name: string): boolean => !name.startsWith(".") && !ALWAYS_SKIPPED_DIRS.has(name);
+  const visitedDirs = new Set<string>([canonicalTarget]);
+  const pendingDirs: string[] = [canonicalTarget];
 
-  if (targetStat.isFile()) {
-    await searchSingleFile(targetPath);
+  while (pendingDirs.length > 0 && !truncated) {
+    const currentDir = pendingDirs.pop()!;
+    let children;
 
-    return {
-      matches,
-      truncated,
-      engine: "node",
-    };
-  }
+    remainingBudgetMs();
 
-  if (!targetStat.isDirectory()) {
-    return {
-      matches,
-      truncated,
-      engine: "node",
-    };
-  }
+    try {
+      children = await readContainedDir(currentDir, workspace.canonicalRoot, includeName);
+    } catch (error) {
+      if (currentDir !== canonicalTarget && isUnreadableEntryError(error)) continue;
 
-  const visitedDirs = new Set<string>([targetPath]);
+      throw error;
+    }
 
-  async function walk(currentDir: string): Promise<void> {
-    if (truncated) return;
+    const subdirs: string[] = [];
 
-    const dirents = sortDirents(await readdir(currentDir, { withFileTypes: true }));
+    for (const child of children) {
+      if (truncated) break;
 
-    for (const entry of dirents) {
-      if (truncated) return;
-
-      const entryPath = join(currentDir, entry.name);
-
-      const resolved = await resolveSafeFileOrDir(
-        entryPath,
-        entry.isSymbolicLink(),
-        workspace.canonicalRoot,
-      );
-
-      if (!resolved) continue;
-
-      if (resolved.isDirectory) {
-        if (ALWAYS_SKIPPED_DIRS.has(entry.name)) continue;
-
-        if (!visitedDirs.has(resolved.canonicalPath)) {
-          visitedDirs.add(resolved.canonicalPath);
-          await walk(resolved.canonicalPath);
-        }
-
-        continue;
-      }
-
-      if (resolved.isFile) {
-        await searchSingleFile(resolved.canonicalPath);
+      if (child.kind === "file") {
+        await searchFile(child.canonicalPath);
+      } else if (!visitedDirs.has(child.canonicalPath)) {
+        visitedDirs.add(child.canonicalPath);
+        subdirs.push(child.canonicalPath);
       }
     }
+
+    // Reverse so the stack pops subdirectories in name order: a deterministic depth-first walk.
+    for (let index = subdirs.length - 1; index >= 0; index--) pendingDirs.push(subdirs[index]!);
   }
 
-  await walk(targetPath);
-
-  return {
-    matches,
-    truncated,
-    engine: "node",
-  };
+  return { matches, truncated, engine: "node" };
 }
 
 /**
  * Search workspace file contents using `rg` with strict argument separation and
- * canonical root containment, falling back to a pure-Node search when `rg` is
- * unavailable (`ENOENT`).
+ * canonical root containment, falling back to a pure-Node search only when `rg` is
+ * not installed. Both engines stop at `maxMatches`, `SEARCH_TIMEOUT_MS`, or `signal`.
  */
 export async function searchFilesTool(
   workspace: Workspace,
   workspaces: WorkspaceRegistry,
   input: SearchFilesInput,
+  signal?: AbortSignal,
 ): Promise<SearchFilesResult> {
   validateSearchInput(input);
 
-  const requestedPath = input.path ?? ".";
-  const targetPath = await workspaces.resolvePath(workspace, requestedPath);
+  if (signal?.aborted) throw searchAbortedError();
 
-  if (!isPathInsideRoot(targetPath, workspace.canonicalRoot)) {
-    throw new AccessDeniedError(`Path is outside workspace root: ${requestedPath}`);
-  }
+  const maxMatches = resolveBoundedInt(input.maxMatches, "max_matches", SEARCH_MATCH_BOUNDS);
+  const canonicalTarget = await resolveContainedPath(workspace, workspaces, input.path ?? ".");
+  const outcome = await searchWithRg(workspace, rgArgs(input, canonicalTarget), maxMatches, signal);
 
-  await stat(targetPath);
-
-  const maxMatches = clampInt(input.maxMatches, DEFAULT_MAX_MATCHES, MIN_MAX_MATCHES, MAX_MAX_MATCHES);
-
-  const args = [
-    "--no-config",
-    "--color=never",
-    "--line-number",
-    "--no-heading",
-    "--with-filename",
-    "--max-columns=300",
-    "--max-columns-preview",
-  ];
-
-  if (input.literal) {
-    args.push("--fixed-strings");
-  }
-
-  if (input.caseSensitive === true) {
-    args.push("--case-sensitive");
-  } else if (input.caseSensitive === false) {
-    args.push("--ignore-case");
-  }
-
-  if (input.glob !== undefined && input.glob.length > 0) {
-    args.push(`--glob=${input.glob}`);
-  }
-
-  args.push("--", input.pattern, targetPath);
-
-  try {
-    const { stdout } = await execFileAsync("rg", args, {
-      cwd: workspace.root,
-      timeout: RG_TIMEOUT_MS,
-      maxBuffer: RG_MAX_BUFFER_BYTES,
-      killSignal: "SIGTERM",
-    });
-
-    const parsed = parseRgStdout(stdout, workspace, maxMatches);
-
-    return {
-      matches: parsed.matches,
-      truncated: parsed.truncated,
-      engine: "rg",
-    };
-  } catch (error) {
-    const parsedError = execErrorSchema.safeParse(error);
-
-    if (parsedError.success && parsedError.data.code === "ENOENT") {
-      return searchFilesWithNode(workspace, targetPath, input, maxMatches);
-    }
-
-    if (parsedError.success && parsedError.data.code === 1) {
-      return {
-        matches: [],
-        truncated: false,
-        engine: "rg",
-      };
-    }
-
-    if (parsedError.success && parsedError.data.killed === true) {
-      throw new Error(`rg search timed out after ${RG_TIMEOUT_MS}ms`, { cause: error });
-    }
-
-    const stderrText = parsedError.success && parsedError.data.stderr
-      ? parsedError.data.stderr.trim()
-      : "rg search failed";
-
-    throw new Error(stderrText, { cause: error });
+  switch (outcome.kind) {
+    case "searched":
+      return { matches: outcome.matches, truncated: outcome.truncated, engine: "rg" };
+    case "unavailable":
+      return searchWithNode(workspace, canonicalTarget, input, maxMatches, signal);
   }
 }

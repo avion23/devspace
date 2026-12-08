@@ -1,8 +1,9 @@
 import * as z from "zod/v4";
 import { jsonValueSchema } from "../json-value.js";
+import { JOB_KINDS } from "./handles.js";
 
 /** Zod schema for supported CQRS job kinds. */
-export const jobKindSchema = z.enum(["execution", "agent", "workflow", "process"]);
+export const jobKindSchema = z.enum(JOB_KINDS);
 
 /** Zod schema for normalized job execution states. */
 export const jobStatusSchema = z.enum(["running", "completed", "failed", "cancelled"]);

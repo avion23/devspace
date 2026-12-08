@@ -1,23 +1,21 @@
-import type { Dirent } from "node:fs";
-import { lstat, readdir, realpath, stat } from "node:fs/promises";
-import { join, relative } from "node:path";
-import { AccessDeniedError, isPathInsideRoot } from "../roots.js";
+import { stat } from "node:fs/promises";
 import type { Workspace, WorkspaceRegistry } from "../workspaces.js";
 import {
   ALWAYS_SKIPPED_DIRS,
-  clampInt,
   compareLexicographically,
-  sortDirents,
-  toPosixPath,
+  isUnreadableEntryError,
+  readContainedDir,
+  resolveBoundedInt,
+  resolveContainedPath,
+  workspaceRelativePath,
+  type IntBounds,
 } from "./shared.js";
 
-const DEFAULT_MAX_DEPTH = 4;
-const MIN_MAX_DEPTH = 1;
-const MAX_MAX_DEPTH = 10;
+/** Traversal depth in directory levels below `path` (1 lists only its direct children). */
+export const LIST_DEPTH_BOUNDS: IntBounds = { min: 1, max: 10, fallback: 4 };
 
-const DEFAULT_MAX_ENTRIES = 300;
-const MIN_MAX_ENTRIES = 1;
-const MAX_MAX_ENTRIES = 2000;
+/** Number of returned entries. */
+export const LIST_ENTRY_BOUNDS: IntBounds = { min: 1, max: 2000, fallback: 300 };
 
 /** Input options for listing workspace files and directories. */
 export interface ListFilesInput {
@@ -34,81 +32,18 @@ export interface ListFilesResult {
   truncated: boolean;
 }
 
-interface ClassifiedEntry {
-  isDirectory: boolean;
+interface PendingDir {
   canonicalPath: string;
-}
-
-async function classifyEntry(
-  entry: Dirent,
-  entryPath: string,
-  canonicalRoot: string,
-): Promise<ClassifiedEntry | undefined> {
-  if (entry.isSymbolicLink()) {
-    return classifySymbolicPath(entryPath, canonicalRoot);
-  }
-
-  let entryStat;
-
-  try {
-    entryStat = await lstat(entryPath);
-  } catch {
-    return undefined;
-  }
-
-  if (entryStat.isSymbolicLink()) {
-    return classifySymbolicPath(entryPath, canonicalRoot);
-  }
-
-  let canonicalPath: string;
-
-  try {
-    canonicalPath = await realpath(entryPath);
-  } catch {
-    return undefined;
-  }
-
-  if (!isPathInsideRoot(canonicalPath, canonicalRoot)) {
-    return undefined;
-  }
-
-  return {
-    isDirectory: entryStat.isDirectory(),
-    canonicalPath,
-  };
-}
-
-async function classifySymbolicPath(
-  entryPath: string,
-  canonicalRoot: string,
-): Promise<ClassifiedEntry | undefined> {
-  let targetCanonical: string;
-
-  try {
-    targetCanonical = await realpath(entryPath);
-  } catch {
-    return undefined;
-  }
-
-  if (!isPathInsideRoot(targetCanonical, canonicalRoot)) {
-    return undefined;
-  }
-
-  try {
-    const targetStat = await stat(targetCanonical);
-
-    return {
-      isDirectory: targetStat.isDirectory(),
-      canonicalPath: targetCanonical,
-    };
-  } catch {
-    return undefined;
-  }
+  relPrefix: string;
 }
 
 /**
  * List files and directories inside a workspace path with strict canonical root
  * containment, symlink escape prevention, and bounded depth/entry counts.
+ *
+ * Traversal is breadth-first, so a truncated listing still shows every shallow entry
+ * before any deeper one instead of exhausting the budget inside the first subtree.
+ * Work is bounded by `maxEntries` plus the size of the directories actually read.
  *
  * Returned `root` is relative to the workspace root (`"."` when listing the root),
  * and `entries` are lexicographically sorted POSIX paths relative to `root` with
@@ -120,69 +55,79 @@ export async function listFilesTool(
   input?: ListFilesInput,
 ): Promise<ListFilesResult> {
   const requestedPath = input?.path ?? ".";
-  const resolvedBase = await workspaces.resolvePath(workspace, requestedPath);
+  const maxDepth = resolveBoundedInt(input?.maxDepth, "max_depth", LIST_DEPTH_BOUNDS);
+  const maxEntries = resolveBoundedInt(input?.maxEntries, "max_entries", LIST_ENTRY_BOUNDS);
+  const includeHidden = input?.includeHidden === true;
+  const canonicalBase = await resolveContainedPath(workspace, workspaces, requestedPath);
 
-  if (!isPathInsideRoot(resolvedBase, workspace.canonicalRoot)) {
-    throw new AccessDeniedError(`Path is outside workspace root: ${requestedPath}`);
-  }
-
-  const baseStat = await stat(resolvedBase);
-
-  if (!baseStat.isDirectory()) {
+  if (!(await stat(canonicalBase)).isDirectory()) {
     throw new Error(`Path is not a directory: ${requestedPath}`);
   }
 
-  const maxDepth = clampInt(input?.maxDepth, DEFAULT_MAX_DEPTH, MIN_MAX_DEPTH, MAX_MAX_DEPTH);
-  const maxEntries = clampInt(input?.maxEntries, DEFAULT_MAX_ENTRIES, MIN_MAX_ENTRIES, MAX_MAX_ENTRIES);
-  const includeHidden = input?.includeHidden === true;
+  const includeName = (name: string): boolean => (
+    !ALWAYS_SKIPPED_DIRS.has(name) && (includeHidden || !name.startsWith("."))
+  );
 
   const entries: string[] = [];
-  const visitedDirs = new Set<string>([resolvedBase]);
+  const visitedDirs = new Set<string>([canonicalBase]);
+  let level: PendingDir[] = [{ canonicalPath: canonicalBase, relPrefix: "" }];
   let truncated = false;
 
-  async function walk(currentDir: string, currentRelPrefix: string, depth: number): Promise<void> {
-    if (truncated) return;
+  for (let depth = 1; depth <= maxDepth && level.length > 0 && !truncated; depth++) {
+    const nextLevel: PendingDir[] = [];
 
-    const dirents = sortDirents(await readdir(currentDir, { withFileTypes: true }));
+    for (const dir of level) {
+      const children = await readListedDir(dir.canonicalPath, workspace.canonicalRoot, includeName, depth === 1);
 
-    for (const entry of dirents) {
-      if (truncated) return;
+      for (const child of children) {
+        if (entries.length >= maxEntries) {
+          truncated = true;
+          break;
+        }
 
-      if (!includeHidden && entry.name.startsWith(".")) continue;
+        const relPath = dir.relPrefix ? `${dir.relPrefix}/${child.name}` : child.name;
 
-      const entryPath = join(currentDir, entry.name);
-      const classified = await classifyEntry(entry, entryPath, workspace.canonicalRoot);
+        if (child.kind === "file") {
+          entries.push(relPath);
+          continue;
+        }
 
-      if (!classified) continue;
+        entries.push(`${relPath}/`);
 
-      if (classified.isDirectory && ALWAYS_SKIPPED_DIRS.has(entry.name)) continue;
-
-      const relativeEntry = currentRelPrefix ? `${currentRelPrefix}/${entry.name}` : entry.name;
-      const formattedEntry = classified.isDirectory ? `${relativeEntry}/` : relativeEntry;
-
-      if (entries.length >= maxEntries) {
-        truncated = true;
-
-        return;
+        // A directory reachable twice (symlink alias or loop) is listed each time but descended once.
+        if (!visitedDirs.has(child.canonicalPath)) {
+          visitedDirs.add(child.canonicalPath);
+          nextLevel.push({ canonicalPath: child.canonicalPath, relPrefix: relPath });
+        }
       }
 
-      entries.push(formattedEntry);
-
-      if (classified.isDirectory && depth < maxDepth && !visitedDirs.has(classified.canonicalPath)) {
-        visitedDirs.add(classified.canonicalPath);
-        await walk(classified.canonicalPath, relativeEntry, depth + 1);
-      }
+      if (truncated) break;
     }
+
+    level = nextLevel;
   }
 
-  await walk(resolvedBase, "", 1);
   entries.sort(compareLexicographically);
 
-  const relRoot = relative(workspace.canonicalRoot, resolvedBase);
-
   return {
-    root: relRoot ? toPosixPath(relRoot) : ".",
+    root: workspaceRelativePath(workspace, canonicalBase),
     entries,
     truncated,
   };
+}
+
+/** The requested directory must be readable; an unreadable or vanished subdirectory is listed but not descended. */
+async function readListedDir(
+  canonicalDir: string,
+  canonicalRoot: string,
+  includeName: (name: string) => boolean,
+  isRequestedDir: boolean,
+) {
+  try {
+    return await readContainedDir(canonicalDir, canonicalRoot, includeName);
+  } catch (error) {
+    if (!isRequestedDir && isUnreadableEntryError(error)) return [];
+
+    throw error;
+  }
 }

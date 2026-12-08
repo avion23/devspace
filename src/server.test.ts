@@ -91,8 +91,7 @@ test("experimental Code Mode bootstraps CQRS planes, enforces read-only query is
   // SAFETY: The surrounding checks or construction already match this type.
   const codeMode = structuredContent(opened).code_mode as {
     query_signatures: string;
-    execute_signatures: string;
-    tool_signatures: string;
+    execute_only_signatures: string;
   };
 
   assert.match(codeMode.query_signatures, /read\(/);
@@ -101,10 +100,14 @@ test("experimental Code Mode bootstraps CQRS planes, enforces read-only query is
   assert.match(codeMode.query_signatures, /git_read\(/);
   assert.doesNotMatch(codeMode.query_signatures, /apply_patch\(/);
   assert.doesNotMatch(codeMode.query_signatures, /exec_command\(/);
-  assert.match(codeMode.execute_signatures, /apply_patch\(/);
-  assert.equal(codeMode.tool_signatures, codeMode.execute_signatures);
+  assert.match(codeMode.execute_only_signatures, /apply_patch\(/);
+  assert.match(codeMode.execute_only_signatures, /exec_command\(/);
+  // The planes are disjoint: a read-only tool is declared once, never repeated under execute.
+  assert.doesNotMatch(codeMode.execute_only_signatures, /\bread\(/);
+  assert.doesNotMatch(codeMode.execute_only_signatures, /git_read\(/);
   assert.match(JSON.stringify(opened.content), /declare const tools/);
-  assert.doesNotMatch(codeMode.tool_signatures, /workspace_id/);
+  assert.doesNotMatch(codeMode.query_signatures, /workspace_id/);
+  assert.doesNotMatch(codeMode.execute_only_signatures, /workspace_id/);
 
   await writeFile(join(context.project, "note.txt"), "hello world\n");
 
@@ -182,7 +185,91 @@ test("experimental Code Mode bootstraps CQRS planes, enforces read-only query is
   assert.match(reviewed.result as string, /Changed 1 file/);
 });
 
+test("law: Code Mode guidance names only tools that exist, in the plane it assigns them to", async (t) => {
+  const declaredNames = (signatures: string) => new Set(
+    [...signatures.matchAll(/^\s*([a-z_]+)\(args:/gm)].map((match) => match[1]!),
+  );
+
+  const cases: Array<{ surface: ToolSurfaceName; subagentsEnabled: boolean }> = [
+    { surface: "codex", subagentsEnabled: true },
+    { surface: "codex", subagentsEnabled: false },
+    { surface: "claude", subagentsEnabled: true },
+  ];
+
+  for (const { surface, subagentsEnabled } of cases) {
+    await t.test(`${surface}, subagents ${subagentsEnabled ? "on" : "off"}`, async (nested) => {
+      // The fixture enables subagents exactly when provider availability is supplied.
+      const context = await fixture(nested, subagentsEnabled
+        ? { surface, experimentalCodeMode: true, uiEnabled: false, localAgentProviders: [] }
+        : { surface, experimentalCodeMode: true, uiEnabled: false });
+
+      const { tools } = await context.client.listTools();
+
+      // open_workspace stays approval-free: it is the one call every session must make.
+      assert.equal(tools.find((tool) => tool.name === "open_workspace")?.annotations?.readOnlyHint, true);
+
+      const opened = await callOpen(context.client, context.project);
+
+      // SAFETY: Code Mode open_workspace always returns both signature sets.
+      const codeMode = structuredContent(opened).code_mode as { query_signatures: string; execute_only_signatures: string };
+      const queryNames = declaredNames(codeMode.query_signatures);
+      const executeOnlyNames = declaredNames(codeMode.execute_only_signatures);
+
+      assert.ok(queryNames.size > 0 && executeOnlyNames.size > 0);
+      assert.deepEqual([...queryNames].filter((name) => executeOnlyNames.has(name)), [], "the planes are disjoint");
+      assert.equal(queryNames.has("agent_targets"), subagentsEnabled);
+      assert.equal(executeOnlyNames.has("agent_run"), subagentsEnabled);
+
+      // SAFETY: open_workspace returns text content blocks.
+      const openedText = (opened.content as Array<{ type: string; text: string }>).map((block) => block.text).join("\n");
+      const guidance = openedText.slice(openedText.indexOf("Code Mode:"), openedText.indexOf("--- tools.*"));
+
+      assert.ok(guidance.length > 0, "open_workspace carries Code Mode guidance ahead of the signatures");
+
+      const modelFacingProse = [
+        context.client.getInstructions() ?? "",
+        guidance,
+        ...tools.map((tool) => tool.description ?? ""),
+      ].join("\n");
+
+      const referenced = new Set([
+        ...[...modelFacingProse.matchAll(/\btools\.([a-z_]+)/g)].map((match) => match[1]!),
+        ...[...modelFacingProse.matchAll(/\b((?:job|agent|workflow)_[a-z]+)\b/g)].map((match) => match[1]!),
+      ]);
+
+      // "tools.name(args)" is the calling convention, not a tool.
+      referenced.delete("name");
+      assert.ok(referenced.has("read") && referenced.has("search"), "guidance shows concrete read-only calls");
+
+      for (const name of referenced) {
+        assert.ok(
+          queryNames.has(name) || executeOnlyNames.has(name),
+          `guidance names ${name}, which ${surface} does not register (subagents ${subagentsEnabled ? "on" : "off"})`,
+        );
+      }
+
+      // Everything guidance tells the model to batch inside query really is callable there.
+      for (const name of ["read", "list", "search", "git_read", "job_status"]) {
+        assert.ok(queryNames.has(name), `${name} must be a query tool`);
+      }
+
+      if (subagentsEnabled) assert.ok(referenced.has("agent_run"), "guidance teaches batched agent_run dispatch");
+    });
+  }
+});
+
 test("Code Mode leaves the open_workspace schema unchanged when disabled", async (t) => {
+  for (const surface of ["codex", "claude"] as const) {
+    const plain = await fixture(t, { surface, uiEnabled: false });
+    const listed = await plain.client.listTools();
+
+    assert.equal(listed.tools.find((tool) => tool.name === "open_workspace")?.annotations?.readOnlyHint, true);
+
+    for (const cqrsTool of ["query", "execute", "wait", "cancel"]) {
+      assert.equal(listed.tools.some((tool) => tool.name === cqrsTool), false, `${surface} must not expose ${cqrsTool}`);
+    }
+  }
+
   const context = await fixture(t, { surface: "codex", uiEnabled: false });
   const { tools } = await context.client.listTools();
   const openWorkspace = tools.find((tool) => tool.name === "open_workspace");
@@ -208,7 +295,6 @@ test("experimental Code Mode waits for a long-running script via wait without re
 
   assert.equal(start.running, true);
   assert.equal(isJsonString(start.execution_id), true);
-  assert.equal(start.job_id, start.execution_id);
 
   const waited = structuredContent(await context.client.callTool({
     name: "wait",
@@ -508,11 +594,11 @@ test("Code Mode preserves the Claude tool surface and runs bash synchronously in
   // SAFETY: The surrounding checks or construction already match this type.
   const workspaceId = structuredContent(opened).workspace_id as string;
   // SAFETY: The surrounding checks or construction already match this type.
-  const codeMode = structuredContent(opened).code_mode as { tool_signatures: string };
-  assert.match(codeMode.tool_signatures, /bash\(/);
-  assert.match(codeMode.tool_signatures, /edit\(/);
-  assert.match(codeMode.tool_signatures, /write\(/);
-  assert.doesNotMatch(codeMode.tool_signatures, /apply_patch\(/);
+  const codeMode = structuredContent(opened).code_mode as { execute_only_signatures: string };
+  assert.match(codeMode.execute_only_signatures, /bash\(/);
+  assert.match(codeMode.execute_only_signatures, /edit\(/);
+  assert.match(codeMode.execute_only_signatures, /write\(/);
+  assert.doesNotMatch(codeMode.execute_only_signatures, /apply_patch\(/);
 
   // Outer execute yields at 80ms, then completes cleanly on wait while inner tools.bash waited synchronously past 80ms.
   const started = structuredContent(await context.client.callTool({
@@ -579,7 +665,7 @@ test("Code Mode honors configured command timeouts and emits tool_call logs for 
   // SAFETY: The surrounding checks or construction already match this type.
   const workspaceId = structuredContent(opened).workspace_id as string;
   // SAFETY: The surrounding checks or construction already match this type.
-  const signatures = (structuredContent(opened).code_mode as { tool_signatures: string }).tool_signatures;
+  const signatures = (structuredContent(opened).code_mode as { execute_only_signatures: string }).execute_only_signatures;
   assert.match(signatures, /Defaults to 1, max 2\./);
   assert.match(signatures, /\(max 5000\)/);
 
@@ -1532,12 +1618,12 @@ test("experimental Code Mode executes over stateless HTTP MCP requests", async (
 
   // SAFETY: The surrounding checks or construction already match this type.
   const response = await opened.json() as {
-    result?: { structuredContent?: { workspace_id?: string; code_mode?: { tool_signatures: string } } };
+    result?: { structuredContent?: { workspace_id?: string; code_mode?: { query_signatures: string } } };
   };
 
   const workspaceId = response.result?.structuredContent?.workspace_id;
   assert.ok(workspaceId);
-  assert.match(response.result?.structuredContent?.code_mode?.tool_signatures ?? "", /tools/);
+  assert.match(response.result?.structuredContent?.code_mode?.query_signatures ?? "", /tools/);
 
   const call = await postModernMcp(localBaseUrl, accessToken, "tools/call", {
     name: "execute",

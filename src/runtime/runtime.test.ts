@@ -94,7 +94,9 @@ test("CodeModeRegistry separates readOnlyHint tools for query plane from mutatin
   assert.match(registry.querySignatures(), /inspect_item\(/);
   assert.doesNotMatch(registry.querySignatures(), /mutate_item\(/);
   assert.doesNotMatch(registry.querySignatures(), /unannotated_item\(/);
-  assert.match(registry.executeSignatures(), /mutate_item\(/);
+  assert.match(registry.executeOnlySignatures(), /mutate_item\(/);
+  assert.match(registry.executeOnlySignatures(), /unannotated_item\(/);
+  assert.doesNotMatch(registry.executeOnlySignatures(), /inspect_item\(/);
 
   const output = await queryTools[0]!.execute({ name: "alpha" }, { signal: new AbortController().signal });
   assert.deepEqual(output, { result: "read:alpha", ok: true });
@@ -393,8 +395,11 @@ test("ProcessSessionManager.readOwnedLog handles > 2 * maxBytes UTF-8 multi-byte
   assert.equal(waited.running, false);
 
   const log = await processes.readOwnedLog("ws_utf8", started.sessionId, "owner_utf8", 2048);
-  assert.match(log, /TAIL_OK/);
-  assert.equal(log.includes("\ufffd"), false);
+  assert.match(log.text, /TAIL_OK/);
+  assert.equal(log.text.includes("\ufffd"), false);
+  assert.equal(log.truncated, true);
+  assert.ok(log.totalBytes > 2048, "totalBytes reports the whole log, not the tail window");
+  assert.ok(Buffer.byteLength(log.text, "utf8") <= 2048);
 });
 
 test("JobCoordinator handles wf_ workflow handles, wait(any) sibling rejection resilience, and caller AbortSignal", async (t) => {

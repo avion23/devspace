@@ -10,7 +10,7 @@ import {
   processToolResponse,
   registerProcessTools,
 } from "./codex.js";
-import { LOCAL_CALLER_ID } from "../process-sessions.js";
+import { resolveCallerId } from "../process-sessions.js";
 import {
   EDIT_TOOL_ANNOTATIONS,
   SHELL_TOOL_ANNOTATIONS,
@@ -262,7 +262,7 @@ function registerShellTool(context: ToolRegistrationContext): void {
 
           return processSessions.start({
             workspaceId,
-            callerId: authInfo?.clientId ?? LOCAL_CALLER_ID,
+            callerId: resolveCallerId(authInfo),
             command,
             cwd,
             workspaceRoot: workspace.root,
