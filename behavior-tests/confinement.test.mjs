@@ -126,35 +126,49 @@ test("a second OAuth client cannot write, poll, or cancel another client's proce
   const executionId = execution.structuredContent.execution_id;
   assert.ok(executionId);
 
-  const deniedExecutionPoll = await callTool(codeModeFixture, codeOther, "poll_execution", {
+  const deniedExecutionWait = await callTool(codeModeFixture, codeOther, "wait", {
     workspace_id: codeWorkspaceId,
-    execution_id: executionId,
+    ids: [executionId],
     yield_time_ms: 0,
   });
 
-  const deniedExecutionCancel = await callTool(codeModeFixture, codeOther, "cancel_execution", {
+  const deniedExecutionQueryStatus = await callTool(codeModeFixture, codeOther, "query", {
     workspace_id: codeWorkspaceId,
-    execution_id: executionId,
+    code: `return await tools.job_status({ id: ${JSON.stringify(executionId)} });`,
   });
 
-  assert.equal(deniedExecutionPoll.isError, true);
+  const deniedExecutionCancel = await callTool(codeModeFixture, codeOther, "cancel", {
+    workspace_id: codeWorkspaceId,
+    ids: [executionId],
+  });
+
+  assert.equal(deniedExecutionWait.isError, true);
+  assert.equal(deniedExecutionQueryStatus.structuredContent?.status, "failed");
   assert.equal(deniedExecutionCancel.isError, true);
 
-  const ownerExecutionPoll = await callTool(codeModeFixture, codeOwner, "poll_execution", {
+  const ownerExecutionWait = await callTool(codeModeFixture, codeOwner, "wait", {
     workspace_id: codeWorkspaceId,
-    execution_id: executionId,
+    ids: [executionId],
     yield_time_ms: 0,
   });
 
-  assert.notEqual(ownerExecutionPoll.isError, true);
+  assert.notEqual(ownerExecutionWait.isError, true);
+  assert.equal(ownerExecutionWait.structuredContent.done, false);
 
-  const ownerExecutionCancel = await callTool(codeModeFixture, codeOwner, "cancel_execution", {
+  const ownerExecutionQueryStatus = await callTool(codeModeFixture, codeOwner, "query", {
     workspace_id: codeWorkspaceId,
-    execution_id: executionId,
+    code: `return await tools.job_status({ id: ${JSON.stringify(executionId)} });`,
+  });
+
+  assert.equal(ownerExecutionQueryStatus.structuredContent?.status, "completed");
+
+  const ownerExecutionCancel = await callTool(codeModeFixture, codeOwner, "cancel", {
+    workspace_id: codeWorkspaceId,
+    ids: [executionId],
   });
 
   assert.notEqual(ownerExecutionCancel.isError, true);
-  assert.equal(ownerExecutionCancel.structuredContent.status, "cancelled");
+  assert.equal(ownerExecutionCancel.structuredContent.jobs[0].status, "cancelled");
 });
 
 test("a checked read path and apply_patch do not follow a later outside symlink", async (t) => {

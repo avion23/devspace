@@ -3,7 +3,8 @@ import type { WireInput } from "./json-value.js";
 import { randomUUID } from "node:crypto";
 import type { CodemodeResult } from "@earendil-works/pi-codemode";
 import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "./process-sessions.js";
-import type { CodeModeRegistry } from "./code-mode-registry.js";
+import { formatExecutionHandle } from "./core/handles.js";
+import type { CodeModeRegistry } from "./runtime/code-registry.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
 export const DEFAULT_CODE_MODE_YIELD_MS = 50_000;
@@ -155,10 +156,10 @@ export class CodeModeExecutions {
     ).length;
 
     if (running >= MAX_RUNNING_EXECUTIONS) {
-      throw new Error(`DevSpace is already running ${MAX_RUNNING_EXECUTIONS} Code Mode scripts. Wait for one with poll_execution or stop one with cancel_execution, then retry.`);
+      throw new Error(`DevSpace is already running ${MAX_RUNNING_EXECUTIONS} Code Mode scripts. Wait for one with wait or stop one with cancel, then retry.`);
     }
 
-    const id = randomUUID();
+    const id = formatExecutionHandle(randomUUID());
 
     const execution: Execution = {
       id,
@@ -187,6 +188,65 @@ export class CodeModeExecutions {
     const execution = this.get(workspaceId, id, callerId);
     const yieldMs = yieldWindow(yieldTimeMs, this.defaultPollYieldMs, this.maxYieldMs);
     await this.wait(execution, yieldMs);
+
+    return this.snapshot(execution);
+  }
+
+  /** Lists active and retained execution snapshots owned by `callerId` in `workspaceId`. */
+  list(workspaceId: string, callerId = LOCAL_CALLER_ID): ExecutionSnapshot[] {
+    const snapshots: ExecutionSnapshot[] = [];
+
+    for (const execution of this.executions.values()) {
+      if (execution.workspaceId === workspaceId && execution.callerId === callerId) {
+        snapshots.push(this.snapshot(execution));
+      }
+    }
+
+    return snapshots;
+  }
+
+  /** Returns a read-only snapshot for one owned execution without mutating or advancing it. */
+  getSnapshot(workspaceId: string, id: string, callerId = LOCAL_CALLER_ID): ExecutionSnapshot {
+    return this.snapshot(this.get(workspaceId, id, callerId));
+  }
+
+  /** Waits for an execution to settle, timeout after `ms`, or stop waiting when `signal` aborts. */
+  async waitUntil(
+    workspaceId: string,
+    id: string,
+    ms: number,
+    callerId = LOCAL_CALLER_ID,
+    signal?: AbortSignal,
+  ): Promise<ExecutionSnapshot> {
+    const execution = this.get(workspaceId, id, callerId);
+    const waitMs = yieldWindow(ms, this.defaultPollYieldMs, this.maxYieldMs);
+
+    if ((execution.state === "running" || execution.state === "cancelling") && waitMs > 0 && !signal?.aborted) {
+      let timer: NodeJS.Timeout | undefined;
+      let onAbort: (() => void) | undefined;
+
+      try {
+        const racers: Array<Promise<void>> = [
+          execution.done,
+          new Promise<void>((resolve) => {
+            timer = setTimeout(resolve, waitMs);
+          }),
+        ];
+
+        if (signal) {
+          racers.push(new Promise<void>((resolve) => {
+            onAbort = () => resolve();
+            signal.addEventListener("abort", onAbort, { once: true });
+          }));
+        }
+
+        await Promise.race(racers);
+      } finally {
+        if (timer) clearTimeout(timer);
+
+        if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+      }
+    }
 
     return this.snapshot(execution);
   }
@@ -289,7 +349,7 @@ export class CodeModeExecutions {
       let calls = 0;
       const limit = concurrencyLimiter(MAX_CONCURRENT_CALLS);
 
-      const tools = registry.tools(execution.workspaceId)
+      const tools = registry.executeTools(execution.workspaceId, execution.callerId)
         .map((tool) => ({
           ...tool,
           execute: async (args: WireInput, context: Parameters<typeof tool.execute>[1]) => {

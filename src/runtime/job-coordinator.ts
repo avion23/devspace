@@ -1,0 +1,602 @@
+import {
+  formatAgentHandle,
+  formatProcessHandle,
+  parseJobHandle,
+  type ParsedJobHandle,
+} from "../core/handles.js";
+import {
+  isTerminalJobStatus,
+  type JobCallSummary,
+  type JobSnapshot,
+  type JobStatus,
+  type WaitMode,
+  type WaitResult,
+} from "../core/job-types.js";
+import { budgetTextOutput, type BudgetedOutput } from "../core/output-budget.js";
+import type { CodeModeExecutions, ExecutionSnapshot } from "../code-mode-executions.js";
+import { isJsonValue, optionalFields, type JsonValue, type WireInput } from "../json-value.js";
+import type { LocalAgentTurnEvent } from "../local-agent-events.js";
+import type { LocalAgentWaitResult } from "../local-agent-manager.js";
+import type { LocalAgentRecord } from "../local-agent-store.js";
+import type { ProcessSessionManager, ProcessSessionSummary } from "../process-sessions.js";
+import type { WorkflowRun, WorkflowStatus } from "../workflow-types.js";
+import type { Workspace } from "../workspaces.js";
+import type { AgentBridge } from "../write-plane/agent-bridge.js";
+
+const DEFAULT_WAIT_YIELD_MS = 50_000;
+const MAX_WAIT_YIELD_MS = 55_000;
+
+/** Configuration options for `JobCoordinator`. */
+export interface JobCoordinatorOptions {
+  executions: CodeModeExecutions;
+  processes: ProcessSessionManager;
+  agents?: AgentBridge;
+  defaultWaitYieldMs?: number;
+  maxWaitYieldMs?: number;
+}
+
+/** Options for listing workspace jobs. */
+export interface JobListOptions {
+  includeAgents?: boolean;
+}
+
+/** Options for reading bounded logs from a job handle. */
+export interface JobLogOptions {
+  maxBytes?: number;
+  tailLines?: number;
+}
+
+/** Options for waiting on one or more heterogeneous job handles. */
+export interface JobWaitOptions {
+  mode?: WaitMode;
+  yieldTimeMs?: number;
+}
+
+function toJsonResultValue(value: WireInput): JsonValue | undefined {
+  if (value === undefined) return undefined;
+
+  if (isJsonValue(value)) return value;
+
+  try {
+    const serialized = JSON.stringify(value);
+
+    if (serialized === undefined) return undefined;
+
+    const reparsed = JSON.parse(serialized);
+
+    return isJsonValue(reparsed) ? reparsed : String(value);
+  } catch {
+    return String(value);
+  }
+}
+
+function executionToJobSnapshot(snapshot: ExecutionSnapshot): JobSnapshot {
+  const calls: JobCallSummary[] | undefined = snapshot.calls?.map((call) => ({
+    tool: call.name,
+    status: call.status,
+    duration_ms: Math.round(call.durationMs),
+  }));
+
+  // SAFETY: Code Mode execution results are arbitrary JSON-compatible runtime values.
+  const result = toJsonResultValue(snapshot.result as WireInput);
+
+  return {
+    id: snapshot.execution_id,
+    kind: "execution",
+    status: snapshot.status,
+    running: snapshot.running,
+    ...optionalFields(result !== undefined ? { result } : undefined),
+    ...optionalFields(snapshot.output ? { output: snapshot.output } : undefined),
+    ...optionalFields(snapshot.error ? { error: snapshot.error } : undefined),
+    ...optionalFields(calls ? { calls } : undefined),
+    log_available: Boolean((snapshot.output?.length ?? 0) > 0 || snapshot.error),
+  };
+}
+
+function processToJobSnapshot(summary: ProcessSessionSummary): JobSnapshot {
+  const statusSummary = summary.running
+    ? "Running"
+    : summary.timedOut
+      ? "Timed out"
+      : summary.signal !== undefined
+        ? `Signal ${summary.signal}`
+        : summary.exitCode !== undefined
+          ? `Exit ${summary.exitCode}`
+          : summary.status;
+
+  return {
+    id: formatProcessHandle(summary.sessionId),
+    kind: "process",
+    status: summary.status,
+    running: summary.running,
+    summary: statusSummary,
+    ...optionalFields(summary.exitCode !== undefined ? { exit_code: summary.exitCode } : undefined),
+    log_available: summary.logAvailable,
+  };
+}
+
+function agentStatusToJobStatus(status: LocalAgentRecord["status"]): JobStatus {
+  switch (status) {
+    case "starting":
+    case "running":
+      return "running";
+    case "idle":
+      return "completed";
+    case "error":
+      return "failed";
+    case "stopped":
+      return "cancelled";
+  }
+}
+
+function agentToJobSnapshot(record: LocalAgentRecord): JobSnapshot {
+  const status = agentStatusToJobStatus(record.status);
+
+  return {
+    id: formatAgentHandle(record.id),
+    kind: "agent",
+    status,
+    running: !isTerminalJobStatus(status),
+    summary: `${record.profileName} (${record.providerInstanceId}) ${record.status}`,
+    ...optionalFields(record.latestResponse !== undefined ? { result: record.latestResponse } : undefined),
+    ...optionalFields(record.error !== undefined ? { error: record.error } : undefined),
+    ...optionalFields(record.worktreePath !== undefined ? { worktree: record.worktreePath } : undefined),
+    ...optionalFields(record.branch !== undefined ? { branch: record.branch } : undefined),
+    ...optionalFields(record.latestTurnId !== undefined ? { turn_id: record.latestTurnId } : undefined),
+    log_available: true,
+  };
+}
+
+function agentWaitResultToJobSnapshot(handleId: string, entry: LocalAgentWaitResult): JobSnapshot {
+  const baseFields = {
+    id: handleId,
+    kind: "agent" as const,
+    ...optionalFields(entry.turnId !== undefined ? { turn_id: entry.turnId } : undefined),
+    ...optionalFields(entry.worktree !== undefined ? { worktree: entry.worktree } : undefined),
+    ...optionalFields(entry.branch !== undefined ? { branch: entry.branch } : undefined),
+    log_available: true,
+  };
+
+  switch (entry.status) {
+    case "running":
+      return {
+        ...baseFields,
+        status: "running",
+        running: true,
+      };
+    case "completed":
+      return {
+        ...baseFields,
+        status: "completed",
+        running: false,
+        ...optionalFields(entry.response !== undefined ? { result: entry.response } : undefined),
+      };
+    case "failed":
+      return {
+        ...baseFields,
+        status: "failed",
+        running: false,
+        error: entry.error.message,
+      };
+    case "stopped":
+      return {
+        ...baseFields,
+        status: "cancelled",
+        running: false,
+        ...optionalFields(entry.error?.message ? { error: entry.error.message } : undefined),
+      };
+  }
+}
+
+function workflowStatusToJobStatus(status: WorkflowStatus): JobStatus {
+  switch (status) {
+    case "starting":
+    case "running":
+    case "stopping":
+      return "running";
+    case "completed":
+      return "completed";
+    case "failed":
+    case "interrupted":
+      return "failed";
+    case "cancelled":
+      return "cancelled";
+  }
+}
+
+function workflowToJobSnapshot(run: WorkflowRun): JobSnapshot {
+  const status = workflowStatusToJobStatus(run.status);
+
+  return {
+    id: run.id,
+    kind: "workflow",
+    status,
+    running: !isTerminalJobStatus(status),
+    summary: `workflow ${run.name} (${run.callCount} calls) ${run.status}`,
+    ...optionalFields(run.result !== undefined ? { result: run.result } : undefined),
+    ...optionalFields(run.error?.message ? { error: run.error.message } : undefined),
+    log_available: true,
+  };
+}
+
+function formatAgentEventLine(event: LocalAgentTurnEvent): string {
+  switch (event.type) {
+    case "turn_started":
+      return `[${event.at}] #${event.seq} turn_started`;
+    case "message":
+      return `[${event.at}] #${event.seq} message: ${event.text}`;
+    case "tool_started":
+      return `[${event.at}] #${event.seq} tool_started ${event.tool}${event.summary ? `: ${event.summary}` : ""}`;
+    case "tool_completed":
+      return `[${event.at}] #${event.seq} tool_completed ${event.tool} (${event.status})${event.summary ? `: ${event.summary}` : ""}`;
+    case "turn_completed":
+      return `[${event.at}] #${event.seq} turn_completed (${event.status})${event.errorCode ? ` [${event.errorCode}]` : ""}`;
+  }
+}
+
+function uniqueParsedHandles(ids: readonly string[]): ParsedJobHandle[] {
+  if (ids.length === 0) {
+    throw new Error("At least one job id is required.");
+  }
+
+  const seen = new Set<string>();
+  const parsed: ParsedJobHandle[] = [];
+
+  for (const id of ids) {
+    const entry = parseJobHandle(id);
+
+    if (seen.has(entry.id)) continue;
+
+    seen.add(entry.id);
+    parsed.push(entry);
+  }
+
+  return parsed;
+}
+
+/**
+ * Coordinates lifecycle inspection, log reading, multi-handle barrier waits,
+ * and cancellation across Code Mode scripts, process sessions, agents, and workflows.
+ */
+export class JobCoordinator {
+  private readonly defaultWaitYieldMs: number;
+  private readonly maxWaitYieldMs: number;
+
+  constructor(private readonly options: JobCoordinatorOptions) {
+    this.maxWaitYieldMs = options.maxWaitYieldMs ?? MAX_WAIT_YIELD_MS;
+    this.defaultWaitYieldMs = options.defaultWaitYieldMs ?? Math.min(DEFAULT_WAIT_YIELD_MS, this.maxWaitYieldMs);
+  }
+
+  /** Lists workspace jobs owned by `callerId` without touching `agentd` unless `includeAgents` is true. */
+  async list(
+    workspace: Workspace,
+    callerId: string,
+    options: JobListOptions = {},
+  ): Promise<JobSnapshot[]> {
+    const snapshots: JobSnapshot[] = [];
+
+    for (const execution of this.options.executions.list(workspace.id, callerId)) {
+      snapshots.push(executionToJobSnapshot(execution));
+    }
+
+    for (const processSummary of this.options.processes.listOwned(workspace.id, callerId)) {
+      snapshots.push(processToJobSnapshot(processSummary));
+    }
+
+    if (options.includeAgents && this.options.agents?.isEnabled()) {
+      const [agents, workflows] = await Promise.all([
+        this.options.agents.list(workspace),
+        this.options.agents.listWorkflows(workspace),
+      ]);
+
+      for (const agent of agents) {
+        snapshots.push(agentToJobSnapshot(agent));
+      }
+
+      for (const workflow of workflows) {
+        snapshots.push(workflowToJobSnapshot(workflow));
+      }
+    }
+
+    return snapshots;
+  }
+
+  /** Returns the current normalized status snapshot for one owned job handle. */
+  async getStatus(workspace: Workspace, handle: string, callerId: string): Promise<JobSnapshot> {
+    const parsed = parseJobHandle(handle);
+
+    return this.getParsedStatus(workspace, parsed, callerId);
+  }
+
+  /** Reads bounded UTF-8 logs and extracted error lines for one owned job handle. */
+  async readLog(
+    workspace: Workspace,
+    handle: string,
+    callerId: string,
+    options: JobLogOptions = {},
+  ): Promise<BudgetedOutput> {
+    const parsed = parseJobHandle(handle);
+
+    switch (parsed.kind) {
+      case "execution": {
+        const snapshot = this.options.executions.getSnapshot(workspace.id, parsed.rawId, callerId);
+        const lines: string[] = [];
+
+        if (snapshot.output?.length) {
+          lines.push(...snapshot.output);
+        }
+
+        if (snapshot.error) {
+          lines.push(`error: ${snapshot.error}`);
+        }
+
+        return budgetTextOutput(lines.join("\n"), options);
+      }
+
+      case "process": {
+        const raw = await this.options.processes.readOwnedLog(
+          workspace.id,
+          parsed.sessionId,
+          callerId,
+          options.maxBytes,
+        );
+
+        return budgetTextOutput(raw, options);
+      }
+
+      case "agent": {
+        const turnEvents = await this.requireAgents().events(workspace, parsed.rawId);
+        const lines = turnEvents.events.map(formatAgentEventLine);
+
+        return budgetTextOutput(lines.join("\n"), options);
+      }
+
+      case "workflow": {
+        const run = await this.requireAgents().getWorkflow(workspace, parsed.rawId);
+        const lines = [`workflow ${run.id} (${run.name}): status=${run.status} calls=${run.callCount}`];
+
+        if (run.result !== undefined) {
+          lines.push(`result: ${JSON.stringify(run.result)}`);
+        }
+
+        if (run.error) {
+          lines.push(`error [${run.error.code}]: ${run.error.message}`);
+        }
+
+        return budgetTextOutput(lines.join("\n"), options);
+      }
+    }
+  }
+
+  /** Waits for either `any` or `all` handles to reach a terminal state within `yieldTimeMs`. */
+  async wait(
+    workspace: Workspace,
+    ids: readonly string[],
+    callerId: string,
+    options: JobWaitOptions = {},
+  ): Promise<WaitResult> {
+    const mode: WaitMode = options.mode ?? "all";
+    const yieldMs = this.clampYieldMs(options.yieldTimeMs);
+    const parsedHandles = uniqueParsedHandles(ids);
+
+    // Pre-validate every handle and ownership before waiting on any of them.
+    const initialSnapshots = await Promise.all(
+      parsedHandles.map((parsed) => this.getParsedStatus(workspace, parsed, callerId)),
+    );
+
+    const anyInitialTerminal = initialSnapshots.some((snapshot) => isTerminalJobStatus(snapshot.status));
+    const allInitialTerminal = initialSnapshots.every((snapshot) => isTerminalJobStatus(snapshot.status));
+
+    if ((mode === "any" && anyInitialTerminal) || allInitialTerminal || yieldMs === 0) {
+      return buildWaitResult(mode, initialSnapshots);
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), yieldMs);
+    const latestById = new Map<string, JobSnapshot>();
+
+    for (const snapshot of initialSnapshots) {
+      latestById.set(snapshot.id, snapshot);
+    }
+
+    const waiters: Array<Promise<void>> = [];
+
+    for (const [index, parsed] of parsedHandles.entries()) {
+      const initial = initialSnapshots[index]!;
+
+      if (isTerminalJobStatus(initial.status)) continue;
+
+      waiters.push((async () => {
+        const updated = await this.waitForParsedHandle(
+          workspace,
+          parsed,
+          yieldMs,
+          callerId,
+          controller.signal,
+        );
+
+        latestById.set(parsed.id, updated);
+
+        if (mode === "any" && isTerminalJobStatus(updated.status)) {
+          controller.abort();
+        }
+      })());
+    }
+
+    try {
+      await Promise.all(waiters);
+    } finally {
+      clearTimeout(timer);
+    }
+
+    const finalSnapshots = parsedHandles.map((parsed) => latestById.get(parsed.id)!);
+
+    return buildWaitResult(mode, finalSnapshots);
+  }
+
+  /** Cancels every named job handle after validating all handles and caller ownership upfront. */
+  async cancel(
+    workspace: Workspace,
+    ids: readonly string[],
+    callerId: string,
+  ): Promise<JobSnapshot[]> {
+    const parsedHandles = uniqueParsedHandles(ids);
+
+    // Pre-validate ownership and handle validity for every target before mutating state.
+    await Promise.all(
+      parsedHandles.map((parsed) => this.getParsedStatus(workspace, parsed, callerId)),
+    );
+
+    return Promise.all(
+      parsedHandles.map((parsed) => this.cancelParsedHandle(workspace, parsed, callerId)),
+    );
+  }
+
+  private clampYieldMs(yieldTimeMs: number | undefined): number {
+    if (yieldTimeMs === undefined) return this.defaultWaitYieldMs;
+
+    if (!Number.isFinite(yieldTimeMs) || yieldTimeMs < 0) {
+      throw new Error("Wait yield_time_ms must be non-negative.");
+    }
+
+    return Math.min(Math.floor(yieldTimeMs), this.maxWaitYieldMs);
+  }
+
+  private requireAgents(): AgentBridge {
+    if (!this.options.agents || !this.options.agents.isEnabled()) {
+      throw new Error("Subagents are disabled in DevSpace configuration.");
+    }
+
+    return this.options.agents;
+  }
+
+  private async getParsedStatus(
+    workspace: Workspace,
+    parsed: ParsedJobHandle,
+    callerId: string,
+  ): Promise<JobSnapshot> {
+    switch (parsed.kind) {
+      case "execution":
+        return executionToJobSnapshot(
+          this.options.executions.getSnapshot(workspace.id, parsed.rawId, callerId),
+        );
+
+      case "process":
+        return processToJobSnapshot(
+          this.options.processes.getOwnedSnapshot(workspace.id, parsed.sessionId, callerId),
+        );
+
+      case "agent":
+        return agentToJobSnapshot(await this.requireAgents().show(workspace, parsed.rawId));
+
+      case "workflow":
+        return workflowToJobSnapshot(await this.requireAgents().getWorkflow(workspace, parsed.rawId));
+    }
+  }
+
+  private async waitForParsedHandle(
+    workspace: Workspace,
+    parsed: ParsedJobHandle,
+    timeoutMs: number,
+    callerId: string,
+    signal: AbortSignal,
+  ): Promise<JobSnapshot> {
+    switch (parsed.kind) {
+      case "execution":
+        return executionToJobSnapshot(
+          await this.options.executions.waitUntil(workspace.id, parsed.rawId, timeoutMs, callerId, signal),
+        );
+
+      case "process":
+        return processToJobSnapshot(
+          await this.options.processes.waitOwned(workspace.id, parsed.sessionId, timeoutMs, callerId, signal),
+        );
+
+      case "agent": {
+        const agents = this.requireAgents();
+
+        try {
+          const results = await agents.waitAgents(workspace, [parsed.rawId], timeoutMs, signal);
+          const entry = results[0];
+
+          if (!entry) {
+            return await this.getParsedStatus(workspace, parsed, callerId);
+          }
+
+          return agentWaitResultToJobSnapshot(parsed.id, entry);
+        } catch (error) {
+          if (signal.aborted) {
+            return await this.getParsedStatus(workspace, parsed, callerId);
+          }
+
+          throw error;
+        }
+      }
+
+      case "workflow": {
+        const agents = this.requireAgents();
+
+        try {
+          return workflowToJobSnapshot(
+            await agents.waitWorkflow(workspace, parsed.rawId, timeoutMs, signal),
+          );
+        } catch (error) {
+          if (signal.aborted) {
+            return await this.getParsedStatus(workspace, parsed, callerId);
+          }
+
+          throw error;
+        }
+      }
+    }
+  }
+
+  private async cancelParsedHandle(
+    workspace: Workspace,
+    parsed: ParsedJobHandle,
+    callerId: string,
+  ): Promise<JobSnapshot> {
+    switch (parsed.kind) {
+      case "execution":
+        return executionToJobSnapshot(
+          await this.options.executions.cancel(workspace.id, parsed.rawId, callerId),
+        );
+
+      case "process":
+        this.options.processes.terminate(workspace.id, parsed.sessionId, callerId);
+
+        return processToJobSnapshot(
+          this.options.processes.getOwnedSnapshot(workspace.id, parsed.sessionId, callerId),
+        );
+
+      case "agent":
+        return agentToJobSnapshot(await this.requireAgents().stop(workspace, parsed.rawId));
+
+      case "workflow":
+        return workflowToJobSnapshot(await this.requireAgents().cancelWorkflow(workspace, parsed.rawId));
+    }
+  }
+}
+
+function buildWaitResult(mode: WaitMode, jobs: JobSnapshot[]): WaitResult {
+  const completedIds: string[] = [];
+  const runningIds: string[] = [];
+
+  for (const job of jobs) {
+    if (isTerminalJobStatus(job.status)) {
+      completedIds.push(job.id);
+    } else {
+      runningIds.push(job.id);
+    }
+  }
+
+  const done = mode === "any" ? completedIds.length > 0 : runningIds.length === 0;
+
+  return {
+    done,
+    mode,
+    completed_ids: completedIds,
+    running_ids: runningIds,
+    jobs,
+  };
+}

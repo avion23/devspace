@@ -131,19 +131,20 @@ function checkResultText(result, label) {
   ok(body.length > 0 && result.structuredContent?.result === body, `${label}: structuredContent.result carries the text (${body.length}B)`);
 }
 
-async function pollExecutionToExit(client, workspaceId, first) {
-  let state = first.structuredContent;
+async function waitExecutionToExit(client, workspaceId, first) {
+  let job = { running: first.structuredContent?.running, status: first.structuredContent?.status };
   let polls = 0;
-  while (state?.running) {
-    const poll = await client.callTool(
-      { name: "poll_execution", arguments: { workspace_id: workspaceId, execution_id: state.execution_id, yield_time_ms: 10_000 } },
+  const executionId = first.structuredContent?.execution_id;
+  while (job?.running) {
+    const polled = await client.callTool(
+      { name: "wait", arguments: { workspace_id: workspaceId, ids: [executionId], mode: "all", yield_time_ms: 10_000 } },
       undefined,
       { timeout: 120_000 },
     );
-    state = poll.structuredContent;
+    job = polled.structuredContent?.jobs?.[0];
     polls++;
   }
-  return { state, polls };
+  return { state: job, polls };
 }
 
 async function checkTools(server, repo, issuer) {
@@ -163,12 +164,26 @@ async function checkTools(server, repo, issuer) {
   const first = await connect();
   const second = await connect();
   try {
-    const tools = (await first.listTools()).tools.map((tool) => tool.name);
-    ok(["open_workspace", "execute", "poll_execution", "cancel_execution", "show_changes"].every((name) => tools.includes(name)), `tools: ${tools.join(",")}`);
+    const listedTools = (await first.listTools()).tools;
+    const tools = listedTools.map((tool) => tool.name);
+    ok(["open_workspace", "query", "execute", "wait", "cancel", "show_changes"].every((name) => tools.includes(name)), `tools: ${tools.join(",")}`);
+    const queryDef = listedTools.find((tool) => tool.name === "query");
+    const waitDef = listedTools.find((tool) => tool.name === "wait");
+    ok(queryDef?.annotations?.readOnlyHint === true && waitDef?.annotations?.readOnlyHint === true, "query and wait expose readOnlyHint: true");
     const opened = await first.callTool({ name: "open_workspace", arguments: { path: repo } });
     const workspaceId = opened.structuredContent?.workspace_id;
+    const querySignatures = opened.structuredContent?.code_mode?.query_signatures ?? "";
     const toolSignatures = opened.structuredContent?.code_mode?.tool_signatures ?? "";
-    ok(Boolean(workspaceId) && toolSignatures.includes("bash(") && toolSignatures.includes("read("), `open_workspace returns ${workspaceId} with Code Mode signatures`);
+    ok(Boolean(workspaceId) && querySignatures.includes("list(") && !querySignatures.includes("bash(") && toolSignatures.includes("bash(") && toolSignatures.includes("read("), `open_workspace returns ${workspaceId} with dual-plane signatures`);
+
+    const queried = await first.callTool({
+      name: "query",
+      arguments: {
+        workspace_id: workspaceId,
+        code: `const [files, status] = await Promise.all([tools.list({ max_depth: 2 }), tools.git_read({ op: "status" })]); return { entries: files.entries, git: status.op };`,
+      },
+    });
+    ok(queried.structuredContent?.status === "completed" && queried.structuredContent?.value?.git === "status", "read-only query batches list and git_read cleanly");
 
     // 1 MB of JSON-escaped content: over body-parser's 100 KB default.
     const content = "hello \"world\"\n".repeat(75_000);
@@ -211,13 +226,13 @@ async function checkTools(server, repo, issuer) {
     }, undefined, { timeout: 120_000 });
     const seconds = (Date.now() - started) / 1000;
     ok(seconds <= 5 && long.structuredContent?.running === true, `execute yields in ${seconds.toFixed(1)}s with running=true`);
-    const polled = await pollExecutionToExit(first, workspaceId, long);
+    const polled = await waitExecutionToExit(first, workspaceId, long);
     ok(
       polled.state?.status === "completed"
-      && String(polled.state?.value?.result ?? "").includes("done")
-      && polled.state?.value?.exit_code === 0
+      && String(polled.state?.result?.result ?? "").includes("done")
+      && polled.state?.result?.exit_code === 0
       && polled.state?.calls?.map((c) => c.tool).join(",") === "exec_command",
-      `poll_execution waits for synchronous inner command (${polled.polls} poll(s), 0 write_stdin polls)`,
+      `wait completes synchronous inner command (${polled.polls} wait(s), 0 write_stdin polls)`,
     );
 
     const timedOut = await first.callTool({

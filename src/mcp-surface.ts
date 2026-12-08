@@ -12,8 +12,14 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import * as z from "zod/v4";
-import { CodeModeRegistry } from "./code-mode-registry.js";
-import { CodeModeExecutions, type ExecutionSnapshot } from "./code-mode-executions.js";
+import { CodeModeRegistry } from "./runtime/code-registry.js";
+import { CodeModeExecutions } from "./code-mode-executions.js";
+import { JobCoordinator } from "./runtime/job-coordinator.js";
+import { QueryRunner } from "./runtime/query-runner.js";
+import { registerCqrsTools } from "./mcp/cqrs-tools.js";
+import { registerReadPlaneTools } from "./read-plane/register.js";
+import { AgentBridge } from "./write-plane/agent-bridge.js";
+import { registerWritePlaneTools } from "./write-plane/register.js";
 import {
   isArtifactDownloadSupportedPlatform,
   registerArtifactTools,
@@ -22,7 +28,7 @@ import type { ServerConfig } from "./config.js";
 import type { IncomingArtifactAdapter } from "./incoming-artifacts.js";
 import { readFileTool } from "./pi-tools.js";
 import type { McpRegistrationTarget } from "./mcp-modern-server.js";
-import { LOCAL_CALLER_ID, type ProcessSessionManager } from "./process-sessions.js";
+import { type ProcessSessionManager } from "./process-sessions.js";
 import type { createReviewCheckpointManager } from "./review-checkpoints.js";
 import { conversationScopeIdFromRequestMeta } from "./request-meta.js";
 import { formatPathForPrompt } from "./skills.js";
@@ -42,7 +48,6 @@ import {
   logFailedToolResponse,
   logToolCall,
   resultOutputSchema,
-  runLoggedToolOperation,
   textBlock,
   workspaceAppDescriptorMeta,
 } from "./tool-surfaces/shared.js";
@@ -108,7 +113,7 @@ export function serverInstructions(
     const yieldSec = Math.round(config.processes.defaultExecYieldMs / 1_000);
     const maxSec = Math.round(config.processes.maxYieldMs / 1_000);
 
-    return `Call open_workspace once per project or worktree, then batch related reads, edits, and shell commands inside one execute script to minimize MCP calls. Inside execute, shell commands run synchronously until exit when yield_time_ms is omitted. Outer execute and poll_execution wait up to ${yieldSec}s by default (max ${maxSec}s); poll longer scripts with poll_execution or cancel with cancel_execution. Call show_changes once after final file modifications.${artifactInstruction}`;
+    return `Call open_workspace once per project or worktree. Use query (read-only) to batch read/list/search/git_read/job_*/agent_* inspections, and wait (read-only) to wait for any or all async handles (exec_*, proc_*, agt_*, wfl_*). Use execute to batch edits, shell commands (synchronous when yield_time_ms is omitted), and parallel agent_run/workflow_run dispatches. Outer query, execute, and wait hold up to ${yieldSec}s by default (max ${maxSec}s); stop running handles with cancel. Call show_changes once after final file modifications.${artifactInstruction}`;
   }
 
   const showChangesInstruction =
@@ -301,6 +306,30 @@ export function createMcpServer(
       })
     : undefined;
 
+  const agents = codeModeExecutions
+    ? new AgentBridge({
+        config,
+        resolveProviders: resolveLocalAgentProviders,
+      })
+    : undefined;
+
+  const queries = codeModeExecutions
+    ? new QueryRunner({
+        defaultYieldMs: config.processes.maxYieldMs,
+        maxYieldMs: config.processes.maxYieldMs,
+      })
+    : undefined;
+
+  const jobs = codeModeExecutions
+    ? new JobCoordinator({
+        executions: codeModeExecutions,
+        processes: processSessions,
+        agents,
+        defaultWaitYieldMs: config.processes.defaultPollYieldMs,
+        maxWaitYieldMs: config.processes.maxYieldMs,
+      })
+    : undefined;
+
   registerMcpSurface(
     server,
     config,
@@ -314,6 +343,7 @@ export function createMcpServer(
     codeModeRegistry,
     codeModeExecutions,
     workspaceActivityJournal,
+    queries && jobs ? { queries, jobs, agents } : undefined,
   );
 
   if (codeModeExecutions) {
@@ -349,6 +379,11 @@ export function registerMcpSurface(
   codeModeRegistry?: CodeModeRegistry,
   codeModeExecutions?: CodeModeExecutions,
   workspaceActivityJournal?: WorkspaceActivityJournal,
+  cqrsRuntime?: {
+    queries: QueryRunner;
+    jobs: JobCoordinator;
+    agents?: AgentBridge;
+  },
 ): void {
   const registrationTarget = trackToolActivity || workspaceActivityJournal
     ? withObservedToolHandlers(server, { trackToolActivity, workspaceActivityJournal })
@@ -446,6 +481,8 @@ export function registerMcpSurface(
         ...optionalFields(codeModeRegistry ? {
           code_mode: z.object({
             language: z.literal("javascript"),
+            query_signatures: z.string(),
+            execute_signatures: z.string(),
             tool_signatures: z.string(),
           }),
         } : undefined),
@@ -546,7 +583,12 @@ export function registerMcpSurface(
         : workspaceInstruction;
 
       const codeMode = codeModeRegistry
-        ? { language: "javascript" as const, tool_signatures: codeModeRegistry.signatures() }
+        ? {
+            language: "javascript" as const,
+            query_signatures: codeModeRegistry.querySignatures(),
+            execute_signatures: codeModeRegistry.executeSignatures(),
+            tool_signatures: codeModeRegistry.executeSignatures(),
+          }
         : undefined;
 
       const resultContent: ToolContent[] = [
@@ -577,12 +619,15 @@ export function registerMcpSurface(
               : undefined,
             instruction,
             codeMode ? [
-              "Code Mode: tools below are available inside execute({code}) as tools.name(args), with workspace_id automatically bound.",
+              "Code Mode (CQRS): read-only tools are available in query({code}); all tools (read + write/shell/agent/workflow) are available in execute({code}) as tools.name(args), with workspace_id automatically bound.",
               "Scripts are JavaScript async function bodies: top-level await and return work. No Node APIs, filesystem, imports, or network.",
-              "Batch independent reads/checks with Promise.allSettled to save MCP turns; await operations whose completion matters.",
-              "Inside execute, bash/exec_command run synchronously until completion when yield_time_ms is omitted (no write_stdin poll loop needed for normal commands); pass yield_time_ms only for background/interactive processes.",
-              `Scripts longer than ${Math.round(config.processes.defaultExecYieldMs / 1_000)}s (max ${Math.round(config.processes.maxYieldMs / 1_000)}s via yield_time_ms) return execution_id; continue with poll_execution. Native show_changes remains a separate MCP tool.`,
-              codeMode.tool_signatures,
+              "Use query({code}) for batched reads/list/search/git_read/job_*/agent_* checks, and wait({ids, mode}) for multi-handle waiting without side effects.",
+              "Inside execute({code}), bash/exec_command run synchronously until completion when yield_time_ms is omitted; use agent_run/workflow_run for detached background work.",
+              `Scripts/waits longer than ${Math.round(config.processes.defaultExecYieldMs / 1_000)}s (max ${Math.round(config.processes.maxYieldMs / 1_000)}s via yield_time_ms) return running handles; continue with wait or cancel. Native show_changes remains a separate MCP tool.`,
+              "--- Read-only query tools (tools.* inside query & execute) ---",
+              codeMode.query_signatures,
+              "--- All execute tools (tools.* inside execute) ---",
+              codeMode.execute_signatures,
             ].join("\n") : undefined,
           ].filter(Boolean).join("\n"),
         },
@@ -744,8 +789,29 @@ export function registerMcpSurface(
     inCodeMode: Boolean(codeModeRegistry),
   });
 
-  if (codeModeRegistry && codeModeExecutions) {
-    registerCodeModeTools(registrationTarget, config, workspaces, codeModeRegistry, codeModeExecutions);
+  if (codeModeRegistry && codeModeExecutions && cqrsRuntime) {
+    registerReadPlaneTools({
+      target: internalTarget,
+      workspaces,
+      jobs: cqrsRuntime.jobs,
+      agents: cqrsRuntime.agents,
+    });
+
+    registerWritePlaneTools({
+      target: internalTarget,
+      workspaces,
+      agents: cqrsRuntime.agents,
+    });
+
+    registerCqrsTools({
+      target: registrationTarget,
+      config,
+      workspaces,
+      registry: codeModeRegistry,
+      executions: codeModeExecutions,
+      queries: cqrsRuntime.queries,
+      jobs: cqrsRuntime.jobs,
+    });
   }
 
   registerAppTool(
@@ -822,152 +888,6 @@ export function registerMcpSurface(
       incomingArtifactAdapters,
     });
   }
-}
-
-function executionResponse(snapshot: ExecutionSnapshot) {
-  const calls = snapshot.calls?.map(({ name, status, durationMs }) => ({
-    tool: name,
-    status,
-    duration_ms: Math.round(durationMs),
-  }));
-
-  const structured = {
-    ...snapshot,
-    calls,
-    value: snapshot.result ?? null,
-    result: snapshot.result ?? null,
-    output: snapshot.output ?? [],
-  };
-
-  return {
-    content: [textBlock(JSON.stringify(structured))],
-    structuredContent: { ...structured, result: JSON.stringify(structured.result) },
-  };
-}
-
-function executionLogFields(snapshot: ExecutionSnapshot) {
-  return {
-    executionId: snapshot.execution_id,
-    running: snapshot.running,
-    status: snapshot.status,
-    success: snapshot.status !== "failed",
-    ...optionalFields(snapshot.error ? { error: snapshot.error } : undefined),
-  };
-}
-
-function registerCodeModeTools(
-  target: McpRegistrationTarget,
-  config: ServerConfig,
-  workspaces: WorkspaceRegistry,
-  registry: CodeModeRegistry,
-  executions: CodeModeExecutions,
-): void {
-  const { defaultExecYieldMs, defaultPollYieldMs, maxYieldMs } = config.processes;
-
-  const execYieldSchema = z.number().int().min(0).max(maxYieldMs).optional()
-    .describe(`Milliseconds to wait before returning a running execution. Defaults to ${defaultExecYieldMs}, maximum ${maxYieldMs}.`);
-
-  const pollYieldSchema = z.number().int().min(0).max(maxYieldMs).optional()
-    .describe(`Milliseconds to wait before returning a running execution. Defaults to ${defaultPollYieldMs}, maximum ${maxYieldMs}.`);
-
-  const outputSchema = resultOutputSchema({
-    execution_id: z.string(),
-    running: z.boolean(),
-    status: z.enum(["running", "completed", "failed", "cancelled"]),
-    value: z.unknown().optional(),
-    output: z.array(z.string()).optional(),
-    error: z.string().optional(),
-    calls: z.array(z.object({
-      tool: z.string(),
-      status: z.enum(["ok", "error", "cancelled"]),
-      duration_ms: z.number(),
-    })).optional(),
-  });
-
-  target.registerTool("execute", {
-    title: "Execute JavaScript",
-    description: "Execute confined JavaScript using tools declared by open_workspace. If still running after the yield window, returns execution_id for poll_execution.",
-    inputSchema: {
-      workspace_id: z.string(),
-      code: z.string().min(1),
-      yield_time_ms: execYieldSchema,
-    },
-    outputSchema,
-  }, async ({ workspace_id, code, yield_time_ms }, { authInfo }) => {
-    const startedAt = performance.now();
-
-    return executionResponse(await runLoggedToolOperation(
-      config,
-      { tool: "execute", workspaceId: workspace_id },
-      startedAt,
-      async () => {
-        await workspaces.getWorkspace(workspace_id);
-
-        return executions.start(
-          registry,
-          workspace_id,
-          code,
-          yield_time_ms,
-          authInfo?.clientId ?? LOCAL_CALLER_ID,
-        );
-      },
-      executionLogFields,
-    ));
-  });
-  target.registerTool("poll_execution", {
-    title: "Poll JavaScript execution",
-    description: "Wait for the result of an existing execute invocation without restarting its script.",
-    inputSchema: {
-      workspace_id: z.string(),
-      execution_id: z.string(),
-      yield_time_ms: pollYieldSchema,
-    },
-    outputSchema,
-    annotations: { readOnlyHint: true },
-  }, async ({ workspace_id, execution_id, yield_time_ms }, { authInfo }) => {
-    const startedAt = performance.now();
-
-    return executionResponse(await runLoggedToolOperation(
-      config,
-      { tool: "poll_execution", workspaceId: workspace_id, executionId: execution_id },
-      startedAt,
-      async () => {
-        await workspaces.getWorkspace(workspace_id);
-
-        return executions.poll(
-          workspace_id,
-          execution_id,
-          yield_time_ms,
-          authInfo?.clientId ?? LOCAL_CALLER_ID,
-        );
-      },
-      executionLogFields,
-    ));
-  });
-  target.registerTool("cancel_execution", {
-    title: "Cancel JavaScript execution",
-    description: "Request cancellation of a running JavaScript execution and owned subprocesses.",
-    inputSchema: { workspace_id: z.string(), execution_id: z.string() },
-    outputSchema,
-  }, async ({ workspace_id, execution_id }, { authInfo }) => {
-    const startedAt = performance.now();
-
-    return executionResponse(await runLoggedToolOperation(
-      config,
-      { tool: "cancel_execution", workspaceId: workspace_id, executionId: execution_id },
-      startedAt,
-      async () => {
-        await workspaces.getWorkspace(workspace_id);
-
-        return executions.cancel(
-          workspace_id,
-          execution_id,
-          authInfo?.clientId ?? LOCAL_CALLER_ID,
-        );
-      },
-      executionLogFields,
-    ));
-  });
 }
 
 function withObservedToolHandlers(

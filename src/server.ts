@@ -13,8 +13,11 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
 import * as z from "zod/v4";
-import { CodeModeRegistry } from "./code-mode-registry.js";
+import { CodeModeRegistry } from "./runtime/code-registry.js";
 import { CodeModeExecutions } from "./code-mode-executions.js";
+import { JobCoordinator } from "./runtime/job-coordinator.js";
+import { QueryRunner } from "./runtime/query-runner.js";
+import { AgentBridge } from "./write-plane/agent-bridge.js";
 import { FORK_REVISION } from "./fork-revision.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import {
@@ -171,6 +174,13 @@ export function createServer(
       })
     : undefined;
 
+  const queryRunner = config.experimentalCodeMode
+    ? new QueryRunner({
+        defaultYieldMs: config.processes.maxYieldMs,
+        maxYieldMs: config.processes.maxYieldMs,
+      })
+    : undefined;
+
   const toolActivities = new ToolActivityTracker();
 
   const workspaceActivity = config.uiEnabled || config.activity.enabled
@@ -195,6 +205,21 @@ export function createServer(
     getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
   );
 
+  const agentBridge = new AgentBridge({
+    config,
+    resolveProviders: resolveLocalAgentProviders,
+  });
+
+  const jobCoordinator = codeModeExecutions
+    ? new JobCoordinator({
+        executions: codeModeExecutions,
+        processes: processSessions,
+        agents: agentBridge,
+        defaultWaitYieldMs: config.processes.defaultPollYieldMs,
+        maxWaitYieldMs: config.processes.maxYieldMs,
+      })
+    : undefined;
+
   const compileModernSurface = (name: ToolSurfaceName) => {
     const toolSurface = getToolSurface(name);
     const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
@@ -213,6 +238,9 @@ export function createServer(
         codeModeRegistry,
         codeModeExecutions,
         workspaceActivityJournal,
+        queryRunner && jobCoordinator
+          ? { queries: queryRunner, jobs: jobCoordinator, agents: agentBridge }
+          : undefined,
       );
     });
 

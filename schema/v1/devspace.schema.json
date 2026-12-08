@@ -110,7 +110,7 @@
         },
         "codeMode": {
           "default": true,
-          "description": "Expose execute/poll_execution/cancel_execution Code Mode tools instead of individual file/shell MCP tools.",
+          "description": "Expose query/execute/wait/cancel CQRS Code Mode tools instead of individual file/shell MCP tools.",
           "type": "boolean"
         }
       },

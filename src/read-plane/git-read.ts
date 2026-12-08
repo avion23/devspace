@@ -1,4 +1,5 @@
 import { relative, sep } from "node:path";
+import { budgetTextOutput } from "../core/output-budget.js";
 import { git, gitCommandTimeoutMs, validateGitRefInput } from "../git.js";
 import { AccessDeniedError, isPathInsideRoot } from "../roots.js";
 import type { Workspace, WorkspaceRegistry } from "../workspaces.js";
@@ -63,65 +64,9 @@ function toPosixPath(pathValue: string): string {
   return sep === "/" ? pathValue : pathValue.split(sep).join("/");
 }
 
-function utf8LeadByteLength(leadByte: number): number {
-  if (leadByte < 0x80) return 1;
-
-  if (leadByte < 0xe0) return 2;
-
-  if (leadByte < 0xf0) return 3;
-
-  return 4;
-}
-
-interface CappedUtf8Text {
-  output: string;
-  truncated: boolean;
-  totalBytes: number;
-}
-
 interface GitSubcommandArgs {
   subcommand: string;
   args: string[];
-}
-
-function capUtf8Bytes(
-  text: string,
-  maxBytes: number,
-): CappedUtf8Text {
-  const totalBytes = Buffer.byteLength(text, "utf8");
-
-  if (totalBytes <= maxBytes) {
-    return {
-      output: text,
-      truncated: false,
-      totalBytes,
-    };
-  }
-
-  if (maxBytes <= 0) {
-    return {
-      output: "",
-      truncated: true,
-      totalBytes,
-    };
-  }
-
-  const buffer = Buffer.from(text, "utf8");
-  let index = maxBytes - 1;
-
-  while (index > 0 && ((buffer[index] ?? 0) & 0xc0) === 0x80) {
-    index -= 1;
-  }
-
-  const leadByte = buffer[index] ?? 0;
-  const charLength = utf8LeadByteLength(leadByte);
-  const safeEnd = index + charLength <= maxBytes ? index + charLength : index;
-
-  return {
-    output: buffer.subarray(0, safeEnd).toString("utf8"),
-    truncated: true,
-    totalBytes,
-  };
 }
 
 async function resolveRelativeGitPath(
@@ -261,11 +206,11 @@ export async function gitReadTool(
     timeoutMs: gitCommandTimeoutMs(subcommand),
   });
 
-  const capped = capUtf8Bytes(stdout, MAX_OUTPUT_BYTES);
+  const capped = budgetTextOutput(stdout, { maxBytes: MAX_OUTPUT_BYTES });
 
   return {
     op: input.op,
-    output: capped.output,
+    output: capped.text,
     truncated: capped.truncated,
     totalBytes: capped.totalBytes,
   };
