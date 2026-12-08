@@ -481,3 +481,87 @@ test("gitReadTool supports all 6 operations, validates refs and paths, and trunc
   assert.equal(largeDiff.output.includes("\ufffd"), false);
   assert.equal(baseDir.length > 0, true);
 });
+
+test("an aborted signal stops directory traversal before the next read", async (t) => {
+  const { repoDir, registry, workspace } = await createTempWorkspace(t);
+  let deepest = repoDir;
+
+  for (let depth = 0; depth < 8; depth++) {
+    deepest = join(deepest, `level-${depth}`);
+    await mkdir(deepest);
+    await writeFile(join(deepest, "file.txt"), "x\n");
+  }
+
+  const preAborted = new AbortController();
+
+  preAborted.abort();
+  await assert.rejects(listFilesTool(workspace, registry, { maxDepth: 10 }, preAborted.signal), /Listing aborted/);
+
+  // Aborting after the walk has started stops it at the next directory instead of finishing the tree.
+  const midWalk = new AbortController();
+  const listing = listFilesTool(workspace, registry, { maxDepth: 10 }, midWalk.signal);
+
+  setImmediate(() => midWalk.abort());
+  await assert.rejects(listing, /Listing aborted/);
+
+  const unaborted = await listFilesTool(workspace, registry, { maxDepth: 10 }, new AbortController().signal);
+
+  assert.equal(unaborted.entries.length, 16);
+});
+
+test("an aborted signal terminates the spawned git process instead of waiting for its timeout", async (t) => {
+  const { repoDir, registry, workspace } = await createTempWorkspace(t);
+
+  await initGitRepo(repoDir);
+
+  // `cat-file --batch` reads stdin until EOF, which never comes: without the signal it would run to the 10 s timeout.
+  const controller = new AbortController();
+  const startedAt = performance.now();
+  const blocked = git(repoDir, ["cat-file", "--batch"], { signal: controller.signal });
+
+  setTimeout(() => controller.abort(), 100);
+  await assert.rejects(blocked, /git cat-file --batch aborted/);
+  assert.ok(performance.now() - startedAt < 5_000, "git was terminated by the signal, not by its timeout");
+
+  await assert.rejects(git(repoDir, ["status"], { signal: controller.signal }), /git status aborted/);
+  await assert.rejects(gitReadTool(workspace, registry, { op: "status" }, controller.signal), /aborted/);
+
+  const live = await gitReadTool(workspace, registry, { op: "status" }, new AbortController().signal);
+
+  assert.match(live.output, /main/);
+});
+
+test("gitReadTool show returns a file's content at a commit, and diff compares what its description says", async (t) => {
+  const { repoDir, registry, workspace } = await createTempWorkspace(t);
+
+  await initGitRepo(repoDir);
+  await writeFile(join(repoDir, "app.ts"), "export const version = 1;\n");
+  await git(repoDir, ["add", "."]);
+  await git(repoDir, ["commit", "-m", "first"]);
+  await writeFile(join(repoDir, "app.ts"), "export const version = 2;\n");
+  await git(repoDir, ["commit", "-am", "second"]);
+  await writeFile(join(repoDir, "app.ts"), "export const version = 3;\n");
+
+  const atFirst = await gitReadTool(workspace, registry, { op: "show", ref: "HEAD~1:app.ts" });
+
+  assert.equal(atFirst.output, "export const version = 1;\n");
+
+  const unstaged = await gitReadTool(workspace, registry, { op: "diff" });
+
+  assert.match(unstaged.output, /-export const version = 2;\n\+export const version = 3;/);
+
+  const againstFirst = await gitReadTool(workspace, registry, { op: "diff", ref: "HEAD~1" });
+
+  assert.match(againstFirst.output, /-export const version = 1;\n\+export const version = 3;/);
+
+  const range = await gitReadTool(workspace, registry, { op: "diff", ref: "HEAD~1..HEAD" });
+
+  assert.match(range.output, /-export const version = 1;\n\+export const version = 2;/);
+
+  await git(repoDir, ["add", "app.ts"]);
+
+  const staged = await gitReadTool(workspace, registry, { op: "diff", staged: true });
+
+  assert.match(staged.output, /-export const version = 2;\n\+export const version = 3;/);
+  assert.equal((await gitReadTool(workspace, registry, { op: "diff" })).output, "");
+});

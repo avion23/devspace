@@ -97,7 +97,8 @@ export interface LocalAgentClientOptions {
   configDir?: string;
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
-  spawnDaemon?: () => void;
+  /** Starts the daemon detached; `onSpawnError` reports a spawn that fails after this call has returned. */
+  spawnDaemon?: (onSpawnError: (cause: Error) => void) => void;
   endpoint?: string;
 }
 
@@ -108,7 +109,7 @@ export class LocalAgentClient {
   private readonly endpoint: string;
   private readonly startupTimeoutMs: number;
   private readonly requestTimeoutMs: number;
-  private readonly spawnDaemon: () => void;
+  private readonly spawnDaemon: (onSpawnError: (cause: Error) => void) => void;
   private startupPromise?: Promise<BetterResult<LocalAgentDaemonStatus, AgentDaemonError>>;
 
   constructor(options: LocalAgentClientOptions) {
@@ -118,8 +119,10 @@ export class LocalAgentClient {
     this.endpoint = options.endpoint ?? this.paths.endpoint;
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
-    this.spawnDaemon = options.spawnDaemon ?? (() => spawnLocalAgentDaemon(
+    this.spawnDaemon = options.spawnDaemon ?? ((onSpawnError) => spawnLocalAgentDaemon(
       options.configDir ?? devspaceConfigDir(),
+      process.env,
+      onSpawnError,
     ));
   }
 
@@ -327,24 +330,34 @@ export class LocalAgentClient {
 
     if (existing.value) return Result.ok(existing.value);
 
+    const startupFailure = (cause: WireInput) => Result.err(new AgentDaemonStartupError({
+      code: "DAEMON_STARTUP_FAILURE",
+      operation: "startup",
+      retryable: true,
+      cause,
+      message: `Unable to start the local agent daemon in ${this.stateDir}.`,
+    }));
+
+    let spawnError: Error | undefined;
+
     try {
-      this.spawnDaemon();
+      this.spawnDaemon((cause) => {
+        spawnError = cause;
+      });
     } catch (cause) {
-      return Result.err(new AgentDaemonStartupError({
-        code: "DAEMON_STARTUP_FAILURE",
-        operation: "startup",
-        retryable: true,
-        cause,
-        message: `Unable to start the local agent daemon in ${this.stateDir}.`,
-      }));
+      return startupFailure(cause);
     }
 
-    const deadline = Date.now() + this.startupTimeoutMs;
+    // Elapsed time is measured on the monotonic clock: a wall-clock step must not cut or stretch the wait.
+    const deadline = performance.now() + this.startupTimeoutMs;
     let lastError: AgentDaemonError | undefined;
 
-    while (Date.now() < deadline) {
+    while (performance.now() < deadline) {
       await delay(RETRY_DELAY_MS);
       const ready = await this.tryHello();
+
+      // Our daemon never spawned and no other one answers: report the cause now instead of at the deadline.
+      if (spawnError && !(ready.isOk() && ready.value)) return startupFailure(spawnError);
 
       if (ready.isErr()) {
         lastError = ready.error;
@@ -359,13 +372,7 @@ export class LocalAgentClient {
       if (ready.value) return Result.ok(ready.value);
     }
 
-    return Result.err(new AgentDaemonStartupError({
-      code: "DAEMON_STARTUP_FAILURE",
-      operation: "startup",
-      retryable: true,
-      cause: lastError,
-      message: `Unable to start the local agent daemon in ${this.stateDir}.`,
-    }));
+    return startupFailure(lastError);
   }
 
   private async tryHello(
@@ -501,9 +508,9 @@ export class LocalAgentClient {
 
     if (stopResponse.isErr() || !stopResponse.value.ok) return Result.err(cause);
 
-    const deadline = Date.now() + this.startupTimeoutMs;
+    const deadline = performance.now() + this.startupTimeoutMs;
 
-    while (Date.now() < deadline) {
+    while (performance.now() < deadline) {
       await delay(RETRY_DELAY_MS);
 
       const probe = await sendRequest(this.endpoint, {
@@ -701,9 +708,15 @@ export function createLocalAgentClient(
   });
 }
 
+/**
+ * Spawns the daemon detached. A spawn can fail after this returns (the executable vanished, the
+ * process table is full); that arrives as an `error` event, which would crash the server if
+ * nothing listened, so it is always handed to `onSpawnError`.
+ */
 export function spawnLocalAgentDaemon(
   configDir: string,
-  env: NodeJS.ProcessEnv = process.env,
+  env: NodeJS.ProcessEnv,
+  onSpawnError: (cause: Error) => void,
 ): void {
   const entrypoint = resolveDaemonEntrypoint();
 
@@ -721,6 +734,7 @@ export function spawnLocalAgentDaemon(
     env: localAgentDaemonEnvironment(configDir, env),
   });
 
+  child.once("error", onSpawnError);
   child.unref();
 }
 

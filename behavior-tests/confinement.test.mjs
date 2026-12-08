@@ -295,6 +295,7 @@ async function issueAccessToken(fixture, clientName) {
 
   assert.equal(registration.status, 201, await registration.clone().text());
   const client = await registration.json();
+
   const params = {
     client_id: client.client_id,
     redirect_uri: redirectUri,

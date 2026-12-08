@@ -1,5 +1,6 @@
 import { budgetTextOutput } from "../core/output-budget.js";
 import { git, gitCommandTimeoutMs, validateGitRefInput } from "../git.js";
+import { optionalFields } from "../json-value.js";
 import { AccessDeniedError, isPathInsideRoot } from "../roots.js";
 import type { Workspace, WorkspaceRegistry } from "../workspaces.js";
 import { resolveBoundedInt, workspaceRelativePath, type IntBounds } from "./shared.js";
@@ -172,12 +173,14 @@ function buildGitSubcommandArgs(
 /**
  * Execute a read-only git inspection operation in a workspace with non-interactive
  * safety flags, ref validation, root-contained pathspecs, and output capped at
- * `DEFAULT_OUTPUT_MAX_BYTES` UTF-8 bytes (head and tail kept).
+ * `DEFAULT_OUTPUT_MAX_BYTES` UTF-8 bytes (head and tail kept). Aborting `signal`
+ * terminates the git process.
  */
 export async function gitReadTool(
   workspace: Workspace,
   workspaces: WorkspaceRegistry,
   input: GitReadInput,
+  signal?: AbortSignal,
 ): Promise<GitReadResult> {
   const relPath = input.path === undefined
     ? undefined
@@ -188,6 +191,7 @@ export async function gitReadTool(
 
   const { stdout } = await git(workspace.root, fullArgs, {
     timeoutMs: gitCommandTimeoutMs(subcommand),
+    ...optionalFields(signal ? { signal } : undefined),
   });
 
   const capped = budgetTextOutput(stdout);

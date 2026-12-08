@@ -1,4 +1,4 @@
-import { optionalFields, jsonKind } from "./json-value.js";
+import { isObjectValue, optionalFields, jsonKind } from "./json-value.js";
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import type { JsonObject, WireInput } from "./json-value.js";
 import {
@@ -8,6 +8,7 @@ import {
 } from "@modelcontextprotocol/server";
 import type { McpServer as LegacyMcpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { Implementation as LegacyImplementation } from "@modelcontextprotocol/sdk/types.js";
+import * as z from "zod/v4";
 
 export type McpRegistrationTarget = Pick<
   LegacyMcpServer,
@@ -29,9 +30,50 @@ type ModernRegisterTool = (
 
 type ModernRegisterResource = (...args: WireInput[]) => WireInput;
 
+/** Called when the SDK is about to reject a tool call because its arguments do not match the input schema. */
+export type InvalidToolInputObserver = (toolName: string, detail: string) => void;
+
+type ZodObjectSpec = NonNullable<Parameters<typeof z.object>[0]>;
+
+/**
+ * The SDK validates arguments before a handler runs and answers a mismatch itself, so no handler
+ * ever sees the rejected call. This returns the same schema behind the Standard Schema contract
+ * the SDK consumes, with `validate` reporting each rejection. The JSON Schema advertised to
+ * hosts is untouched. `detail` carries field paths and messages only, never argument values.
+ */
+function observedInputSchema(toolName: string, definition: JsonObject, onInvalid: InvalidToolInputObserver): JsonObject {
+  if (definition.inputSchema === undefined) return definition;
+
+  // SAFETY: Every DevSpace tool registers its input as a Zod raw shape.
+  const standard = z.object(unsafeNarrow<ZodObjectSpec>(definition.inputSchema))["~standard"];
+
+  return {
+    ...definition,
+    inputSchema: {
+      "~standard": {
+        ...standard,
+        validate: async (value: WireInput) => {
+          const outcome = await standard.validate(value);
+
+          if (outcome.issues && outcome.issues.length > 0) {
+            onInvalid(toolName, outcome.issues.map((issue) => {
+              const path = (issue.path ?? []).map((segment) => String(isObjectValue(segment) ? segment.key : segment)).join(".");
+
+              return path ? `${path}: ${issue.message}` : issue.message;
+            }).join("; "));
+          }
+
+          return outcome;
+        },
+      },
+    },
+  };
+}
+
 export function createModernMcpServerAdapter(
   serverInfo: LegacyImplementation,
   options?: ServerOptions,
+  onInvalidToolInput?: InvalidToolInputObserver,
 ): ModernMcpServerAdapter {
   const server = new McpServer(serverInfo, options);
   const registerModernTool = unsafeNarrow<ModernRegisterTool>(server.registerTool.bind(server));
@@ -45,7 +87,7 @@ export function createModernMcpServerAdapter(
       handler: (input: WireInput, extra: JsonObject) => WireInput,
     ) => registerModernTool(
       name,
-      definition,
+      onInvalidToolInput ? observedInputSchema(name, definition, onInvalidToolInput) : definition,
       async (input, context) => handler(input, legacyToolHandlerExtra(context)),
     )),
     // SAFETY: The surrounding checks or construction already match this type.

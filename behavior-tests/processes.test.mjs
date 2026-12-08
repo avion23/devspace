@@ -14,15 +14,18 @@ async function manager(t) {
     await sessions.shutdown();
     await rm(dir, { recursive: true, force: true });
   });
+
   return { sessions, dir };
 }
 
 async function pollToExit(sessions, snapshot) {
   let output = snapshot.output;
+
   while (snapshot.running) {
     snapshot = await sessions.write({ workspaceId: "ws", sessionId: snapshot.sessionId, yieldTimeMs: 2_000 });
     output += snapshot.output;
   }
+
   return { snapshot, output };
 }
 
@@ -56,6 +59,7 @@ test("Ctrl-C escalates to SIGKILL for a process that ignores SIGINT", async (t) 
   assert.equal(first.running, true);
   const started = Date.now();
   let snapshot = await sessions.write({ workspaceId: "ws", sessionId: first.sessionId, chars: "\u0003", yieldTimeMs: 5_000 });
+
   while (snapshot.running) snapshot = await sessions.write({ workspaceId: "ws", sessionId: first.sessionId, yieldTimeMs: 2_000 });
   assert.ok(Date.now() - started < 5_000);
   assert.equal(snapshot.running, false);
@@ -63,12 +67,14 @@ test("Ctrl-C escalates to SIGKILL for a process that ignores SIGINT", async (t) 
 
 test("write() polls wait across buffered output unless yieldTimeMs is 0, and ProcessOwner runs synchronously", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "devspace-processes-wait-"));
+
   const sessions = new ProcessSessionManager({
     logDir: join(dir, "logs"),
     defaultExecYieldMs: 40,
     defaultPollYieldMs: 300,
     maxYieldMs: 1_000,
   });
+
   t.after(async () => {
     await sessions.shutdown();
     await rm(dir, { recursive: true, force: true });
@@ -87,11 +93,13 @@ test("write() polls wait across buffered output unless yieldTimeMs is 0, and Pro
   assert.equal(waited.exitCode, 0);
 
   const owner = new ProcessOwner("client-sync");
+
   const syncResult = await sessions.runOwned(owner, () => sessions.start({
     workspaceId: "ws",
     cwd: tmpdir(),
     command: `${JSON.stringify(process.execPath)} -e "setTimeout(() => console.log('owned-sync'), 160)"`,
   }));
+
   assert.equal(syncResult.running, false);
   assert.equal(syncResult.exitCode, 0);
   assert.match(syncResult.output, /owned-sync/);

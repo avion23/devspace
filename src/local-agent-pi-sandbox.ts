@@ -579,7 +579,6 @@ async function assertPiWorkspacePath(
     absolutePath,
     resolvedWorkspace,
     resolvedWorkspace,
-    resolvedWorkspace,
   );
 
   if (forWrite) {

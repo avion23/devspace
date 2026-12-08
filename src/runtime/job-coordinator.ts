@@ -17,7 +17,7 @@ import {
 import { budgetTextOutput, MAX_OUTPUT_MAX_BYTES, type BudgetedOutput } from "../core/output-budget.js";
 import type { JobReadPort } from "../core/ports.js";
 import { DEFAULT_YIELD_MS, MAX_YIELD_MS, resolveYieldMs } from "../core/wait-window.js";
-import type { CodeModeExecutions, ExecutionSnapshot } from "../code-mode-executions.js";
+import type { CodeModeExecutions, ExecutionSnapshot } from "./code-mode-executions.js";
 import { isJsonValue, optionalFields, type JsonValue, type WireInput } from "../json-value.js";
 import type { LocalAgentTurnEvent } from "../local-agent-events.js";
 import type { LocalAgentWaitResult } from "../local-agent-manager.js";

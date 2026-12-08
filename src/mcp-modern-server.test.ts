@@ -65,6 +65,71 @@ test("modern registration adapter preserves tools and request metadata", async (
   assert.equal(callBody.result?.content?.[0]?.text, "ok:modern-chat");
 });
 
+test("modern registration adapter reports calls the SDK rejects for invalid arguments, without argument values", async (t) => {
+  const rejected: Array<{ toolName: string; detail: string }> = [];
+  let handled = 0;
+
+  const handlerFor = (observe: boolean) => createMcpHandler(() => {
+    const adapter = createModernMcpServerAdapter(
+      { name: "devspace-modern-test", version: "1.0.0" },
+      undefined,
+      observe ? (toolName, detail) => rejected.push({ toolName, detail }) : undefined,
+    );
+
+    adapter.registrationTarget.registerTool(
+      "open_thing",
+      {
+        description: "Opens a thing.",
+        inputSchema: { path: z.string(), mode: z.enum(["checkout", "worktree"]).optional() },
+      },
+      async ({ path }) => {
+        handled += 1;
+
+        return { content: [{ type: "text", text: path }] };
+      },
+    );
+
+    return adapter.server;
+  }, { legacy: "reject" });
+
+  const observed = handlerFor(true);
+  const plain = handlerFor(false);
+
+  t.after(async () => {
+    await observed.close();
+    await plain.close();
+  });
+
+  const invalid = await observed.fetch(modernRequest("tools/call", {
+    name: "open_thing",
+    arguments: { path: 7, mode: "hunter2-secret" },
+  }));
+
+  // SAFETY: The surrounding checks or construction already match this type.
+  const invalidBody = await invalid.json() as { result?: { isError?: boolean } };
+
+  assert.equal(invalidBody.result?.isError, true, "the SDK still answers the rejected call itself");
+  assert.equal(handled, 0);
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0]!.toolName, "open_thing");
+  assert.match(rejected[0]!.detail, /path: .*mode: /);
+  assert.doesNotMatch(rejected[0]!.detail, /hunter2-secret/, "argument values never reach the log");
+
+  const valid = await observed.fetch(modernRequest("tools/call", { name: "open_thing", arguments: { path: "/tmp/x" } }));
+
+  assert.equal(valid.status, 200);
+  assert.equal(handled, 1);
+  assert.equal(rejected.length, 1, "a valid call is not reported");
+
+  // Observing validation must not change the schema a host receives.
+  const [observedList, plainList] = await Promise.all([
+    observed.fetch(modernRequest("tools/list", {})).then((response) => response.text()),
+    plain.fetch(modernRequest("tools/list", {})).then((response) => response.text()),
+  ]);
+
+  assert.equal(observedList, plainList);
+});
+
 test("modern registration adapter preserves progress notifications", async (t) => {
   const handler = createMcpHandler(() => {
     const adapter = createModernMcpServerAdapter({

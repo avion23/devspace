@@ -80,7 +80,6 @@ export async function resolveCanonicalAllowedPath(
 export async function resolvePathInsideCanonicalRoot(
   inputPath: string,
   cwd: string,
-  _logicalRoot: string,
   canonicalRoot: string,
 ): Promise<string> {
   const absolutePath = resolve(cwd, expandHomePath(inputPath));

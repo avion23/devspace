@@ -1,0 +1,139 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import * as z from "zod/v4";
+import { fsmReplay } from "../fsm.js";
+import { ProcessSessionManager } from "../process-sessions.js";
+import { textBlock } from "../tool-surfaces/shared.js";
+import {
+  CODE_MODE_MANAGER_TRANSITIONS,
+  CodeModeExecutions,
+  EXECUTION_TRANSITIONS,
+} from "./code-mode-executions.js";
+import { CodeModeRegistry } from "./code-registry.js";
+
+interface BlockingRegistry {
+  registry: CodeModeRegistry;
+  /** Resolves once a script has called the blocking tool. */
+  entered: Promise<void>;
+  release: () => void;
+}
+
+/** A registry whose only tool blocks until `release` is called, so a script can be held mid-run. */
+function blockingRegistry(): BlockingRegistry {
+  const registry = new CodeModeRegistry();
+  let release = (): void => undefined;
+  let markEntered = (): void => undefined;
+
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const entered = new Promise<void>((resolve) => {
+    markEntered = resolve;
+  });
+
+  registry.registrationTarget.registerTool(
+    "hold",
+    {
+      description: "Blocks until the test releases it.",
+      inputSchema: { workspace_id: z.string() },
+      outputSchema: { result: z.string() },
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      markEntered();
+      await held;
+
+      return { content: [textBlock("released")], structuredContent: { result: "released" } };
+    },
+  );
+
+  return { registry, entered, release };
+}
+
+function executionsFixture(t: test.TestContext): CodeModeExecutions {
+  const processes = new ProcessSessionManager();
+  const executions = new CodeModeExecutions(processes, { defaultExecYieldMs: 30_000, maxYieldMs: 30_000 });
+
+  t.after(async () => {
+    await executions.shutdown();
+    await processes.shutdown();
+  });
+
+  return executions;
+}
+
+test("an aborted request ends the execute hold at once and leaves the script running for wait", async (t) => {
+  const executions = executionsFixture(t);
+  const { registry, entered, release } = blockingRegistry();
+  const request = new AbortController();
+  const startedAt = performance.now();
+
+  const starting = executions.start(registry, "ws", "return (await tools.hold({})).result;", undefined, "caller", request.signal);
+
+  await entered;
+  request.abort();
+
+  const yielded = await starting;
+
+  assert.ok(performance.now() - startedAt < 10_000, "the 30 s hold ended when the request aborted");
+  assert.equal(yielded.running, true);
+  assert.deepEqual(
+    executions.introspectExecution("ws", yielded.execution_id, "caller"),
+    { state: "running", transitions: 0, lastEvent: undefined },
+  );
+
+  release();
+
+  const finished = await executions.waitUntil("ws", yielded.execution_id, 20_000, "caller");
+
+  assert.equal(finished.status, "completed");
+  assert.equal(finished.result, "released");
+  assert.deepEqual(
+    executions.introspectExecution("ws", yielded.execution_id, "caller"),
+    fsmReplay(EXECUTION_TRANSITIONS, "running", ["complete"]).at(-1),
+  );
+});
+
+test("a request that is already aborted starts no script", async (t) => {
+  const executions = executionsFixture(t);
+  const { registry } = blockingRegistry();
+  const request = new AbortController();
+
+  request.abort();
+
+  await assert.rejects(
+    executions.start(registry, "ws", "return 1;", undefined, "caller", request.signal),
+    /aborted before the script started/,
+  );
+  assert.deepEqual(executions.list("ws", "caller"), []);
+});
+
+test("execution and manager lifecycles are introspectable and count every transition", async (t) => {
+  const executions = executionsFixture(t);
+  const { registry, entered } = blockingRegistry();
+
+  assert.deepEqual(executions.introspect(), { state: "open", transitions: 0, lastEvent: undefined });
+
+  const started = await executions.start(registry, "ws", "await tools.hold({});", 0, "caller");
+
+  await entered;
+
+  const cancelled = await executions.cancel("ws", started.execution_id, "caller");
+
+  assert.equal(cancelled.status, "cancelled");
+  assert.deepEqual(
+    executions.introspectExecution("ws", started.execution_id, "caller"),
+    fsmReplay(EXECUTION_TRANSITIONS, "running", ["cancel", "cancelled"]).at(-1),
+  );
+  assert.throws(() => executions.introspectExecution("ws", started.execution_id, "someone-else"), /does not exist/);
+
+  // A second cancel is ignored explicitly: no transition is counted.
+  await executions.cancel("ws", started.execution_id, "caller");
+  assert.equal(executions.introspectExecution("ws", started.execution_id, "caller").transitions, 2);
+
+  await executions.shutdown();
+  await executions.shutdown();
+  assert.deepEqual(executions.introspect(), fsmReplay(CODE_MODE_MANAGER_TRANSITIONS, "open", ["close"]).at(-1));
+  await assert.rejects(executions.start(registry, "ws", "return 1;"), /shutting down/);
+});

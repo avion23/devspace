@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import type { JsonObject } from "./json-value.js";
+import type { JsonObject, WireInput } from "./json-value.js";
 import { loadAgentConfig } from "./config.js";
 import { createLocalAgentDrivers } from "./local-agent-adapters.js";
 import { getLinuxSandboxProbeState } from "./local-agent-codex.js";
@@ -103,7 +103,7 @@ process.once("SIGTERM", () => shutdown("SIGTERM"));
 // The daemon runs detached with stdio ignored, so a fatal error Node prints to
 // stderr is lost. Record it before exiting; active runs stay durable and are
 // reconciled by the next daemon start.
-const exitOnFatal = (event: "uncaught_exception" | "unhandled_rejection") => (error: unknown) => {
+const exitOnFatal = (event: "uncaught_exception" | "unhandled_rejection") => (error: WireInput) => {
   log("error", `daemon_${event}`, {
     error: error instanceof Error ? (error.stack ?? error.message) : String(error),
     activeTurns: manager.activeTurnCount,

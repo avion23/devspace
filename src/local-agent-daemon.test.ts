@@ -11,6 +11,7 @@ import {
   daemonExecArgv,
   localAgentDaemonEnvironment,
   LocalAgentClient,
+  spawnLocalAgentDaemon,
 } from "./local-agent-client.js";
 import {
   LocalAgentDaemon,
@@ -632,6 +633,48 @@ test("a failed daemon spawn reports a startup failure", async (t) => {
   assert.equal(startupFailure.isErr(), true);
 
   if (startupFailure.isErr()) assert.equal(startupFailure.error.code, "DAEMON_STARTUP_FAILURE");
+});
+
+test("a daemon spawn that fails after returning is reported with its cause instead of crashing or waiting out the deadline", async (t) => {
+  const { root } = await fixture(t);
+
+  // The real spawn path: an executable that does not exist fails asynchronously with an `error` event.
+  const realExecPath = process.execPath;
+  let spawnCause: Error | undefined;
+
+  process.execPath = join(root, "missing-node-binary");
+
+  try {
+    spawnLocalAgentDaemon(join(root, "config"), process.env, (cause) => {
+      spawnCause = cause;
+    });
+  } finally {
+    process.execPath = realExecPath;
+  }
+
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.match(spawnCause?.message ?? "", /ENOENT/);
+
+  const startedAt = performance.now();
+
+  const client = new LocalAgentClient({
+    stateDir: join(root, "async-spawn-failure-state"),
+    configRevision: CONFIG_REVISION,
+    startupTimeoutMs: 30_000,
+    requestTimeoutMs: 10,
+    spawnDaemon: (onSpawnError) => { setImmediate(() => onSpawnError(new Error("spawn ENOENT"))); },
+  });
+
+  const outcome = await client.ensureReady();
+
+  assert.equal(outcome.isErr(), true);
+
+  if (outcome.isErr()) {
+    assert.equal(outcome.error.code, "DAEMON_STARTUP_FAILURE");
+    assert.match(String(outcome.error.cause), /spawn ENOENT/);
+  }
+
+  assert.ok(performance.now() - startedAt < 10_000, "the failure is reported at once, not at the 30 s startup deadline");
 });
 
 // Keep Unix socket paths below macOS's short sockaddr_un path limit.

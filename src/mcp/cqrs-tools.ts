@@ -1,5 +1,5 @@
 import * as z from "zod/v4";
-import type { CodeModeExecutions, ExecutionSnapshot } from "../code-mode-executions.js";
+import type { CodeModeExecutions, ExecutionSnapshot } from "../runtime/code-mode-executions.js";
 import type { ServerConfig } from "../config.js";
 import { isExecutionHandle } from "../core/handles.js";
 import {
@@ -238,7 +238,7 @@ export function registerCqrsTools({
       }),
       annotations: EXECUTE_MCP_ANNOTATIONS,
     },
-    async ({ workspace_id, code, yield_time_ms }, { authInfo }) => {
+    async ({ workspace_id, code, yield_time_ms }, { authInfo, signal }) => {
       const startedAt = performance.now();
 
       return executionResponse(await runLoggedToolOperation(
@@ -254,6 +254,7 @@ export function registerCqrsTools({
             code,
             yield_time_ms,
             resolveCallerId(authInfo),
+            signal,
           );
         },
         executionLogFields,

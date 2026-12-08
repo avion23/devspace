@@ -83,7 +83,7 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, path, max_depth, max_entries, include_hidden }) => {
+    async ({ workspace_id, path, max_depth, max_entries, include_hidden }, { signal }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const listed = await listFilesTool(workspace, workspaces, {
@@ -91,7 +91,7 @@ export function registerReadPlaneTools({
         ...optionalFields(max_depth !== undefined ? { maxDepth: max_depth } : undefined),
         ...optionalFields(max_entries !== undefined ? { maxEntries: max_entries } : undefined),
         ...optionalFields(include_hidden !== undefined ? { includeHidden: include_hidden } : undefined),
-      });
+      }, signal);
 
       return structuredJsonResult({
         root: listed.root,
@@ -162,10 +162,10 @@ export function registerReadPlaneTools({
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         op: z.enum(GIT_READ_OPERATIONS)
-          .describe("status (short, with branch), diff, log (one line per commit), branch (local and remote), show (one commit), or worktree_list."),
-        ref: z.string().optional().describe("Commit, branch, tag or range such as main..HEAD, for diff, log and show. Required for show."),
-        path: z.string().optional().describe("Workspace-relative path filter for status, diff, log and show."),
-        staged: z.boolean().optional().describe("diff only: show staged changes instead of unstaged ones."),
+          .describe("status (short, with branch), diff (unstaged changes; with ref, the working tree against that commit, or the two ends of a range), log (one line per commit: short hash and subject), branch (local and remote), show (one commit with its patch, or a file's content at a commit), or worktree_list."),
+        ref: z.string().optional().describe("Commit, branch, tag or range such as main..HEAD, for diff, log and show. Required for show, where <commit>:<path> such as HEAD~1:src/app.ts returns that file's content at the commit."),
+        path: z.string().optional().describe("Workspace-relative file or directory that limits status, diff, log and show to changes under it."),
+        staged: z.boolean().optional().describe("diff only: staged changes against HEAD (or against ref) instead of unstaged ones."),
         limit: boundedIntSchema(GIT_LOG_LIMIT_BOUNDS, "log only: number of commits"),
         stat_only: z.boolean().optional().describe("diff, log and show: per-file change summary instead of the full patch."),
       },
@@ -177,7 +177,7 @@ export function registerReadPlaneTools({
       },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, op, ref, path, staged, limit, stat_only }) => {
+    async ({ workspace_id, op, ref, path, staged, limit, stat_only }, { signal }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const inspected = await gitReadTool(workspace, workspaces, {
@@ -187,7 +187,7 @@ export function registerReadPlaneTools({
         ...optionalFields(staged !== undefined ? { staged } : undefined),
         ...optionalFields(limit !== undefined ? { limit } : undefined),
         ...optionalFields(stat_only !== undefined ? { statOnly: stat_only } : undefined),
-      });
+      }, signal);
 
       return structuredJsonResult({
         op: inspected.op,

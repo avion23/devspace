@@ -87,7 +87,7 @@ from a git tag) and is not committed.
 - Edit stats count only unified-patch hunk lines, so changed content lines
   that start with `++`/`--` are not mistaken for file headers.
 
-## Processes, Code Mode, and bash (`src/process-sessions.ts`, `src/code-mode-executions.ts`, `src/tool-surfaces/`, `src/mcp-surface.ts`)
+## Processes, Code Mode, and bash (`src/process-sessions.ts`, `src/runtime/code-mode-executions.ts`, `src/tool-surfaces/`, `src/mcp-surface.ts`)
 
 - Code Mode (`tools.codeMode`, default `true`; `DEVSPACE_EXPERIMENTAL_CODE_MODE=0|1`
   overrides config) is enabled by default and preserves each host's detected
@@ -169,7 +169,7 @@ from a git tag) and is not committed.
   without re-hashing them, restoring confidential `POST /token` refreshes while
   skipping already-prefixed `r24+` digests and public clients.
 
-## Confinement (`src/child-environment.ts`, `src/config.ts`, `src/process-sessions.ts`, `src/code-mode-executions.ts`, `src/local-agent-config.ts`, `src/local-agent-provider-registry.ts`, `src/local-agent-client.ts`, `src/roots.ts`, `src/workspaces.ts`, `src/pi-tools.ts`, `src/apply-patch.ts`, `src/artifact-tools.ts`, `src/server.ts`, `src/tool-surfaces/codex.ts`, `src/tool-surfaces/claude.ts`, `src/git-worktrees.ts`, `src/review-checkpoints.ts`, `src/local-agent-profiles.ts`, `src/workspace-web.ts`)
+## Confinement (`src/child-environment.ts`, `src/config.ts`, `src/process-sessions.ts`, `src/runtime/code-mode-executions.ts`, `src/local-agent-config.ts`, `src/local-agent-provider-registry.ts`, `src/local-agent-client.ts`, `src/roots.ts`, `src/workspaces.ts`, `src/pi-tools.ts`, `src/apply-patch.ts`, `src/artifact-tools.ts`, `src/server.ts`, `src/tool-surfaces/codex.ts`, `src/tool-surfaces/claude.ts`, `src/git-worktrees.ts`, `src/review-checkpoints.ts`, `src/local-agent-profiles.ts`, `src/workspace-web.ts`)
 
 - `DEVSPACE_OAUTH_OWNER_TOKEN` remains available to server configuration, then
   is removed from the server environment and filtered from explicit child

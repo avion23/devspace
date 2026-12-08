@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { AdmissionGate, AdmissionRejectedError, concurrencyLimiter } from "./concurrency.js";
 import {
   canonicalHandleKey,
   formatAgentHandle,
@@ -262,4 +263,123 @@ test("budgetTextOutput supports tailLines: 0 and maxBytes: 0 edge cases", () => 
 
   assert.equal(zeroTail.truncated, true);
   assert.equal(zeroTail.text, "x".repeat(40));
+});
+
+const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+async function afterMicrotasks(count: number): Promise<void> {
+  for (let index = 0; index < count; index += 1) await Promise.resolve();
+}
+
+test("concurrency limiter never runs more tasks than its limit", async () => {
+  // A caller can arrive at any microtask boundary after a slot is released.
+  for (let delay = 0; delay < 8; delay += 1) {
+    const limit = concurrencyLimiter(4);
+    let active = 0;
+    let peak = 0;
+    const releases: Array<() => void> = [];
+
+    const task = () => limit(async () => {
+      peak = Math.max(peak, ++active);
+      await new Promise<void>((resolve) => releases.push(resolve));
+      active--;
+    });
+
+    const started = Array.from({ length: 5 }, task);
+    await settle();
+    releases.shift()?.();
+    await afterMicrotasks(delay);
+    started.push(task());
+    await settle();
+
+    while (releases.length > 0) {
+      releases.shift()?.();
+      await settle();
+    }
+
+    await Promise.all(started);
+    assert.equal(peak, 4, `peak exceeded the limit with a caller arriving after ${delay} microtasks`);
+  }
+});
+
+test("AdmissionGate bounds holders and waiters, rejects a full queue, and hands a released slot to the next waiter", async () => {
+  const gate = new AdmissionGate(2, 1);
+  const never = new AbortController().signal;
+  const releaseFirst = await gate.acquire(never);
+  const releaseSecond = await gate.acquire(never);
+  const queued = gate.acquire(never);
+
+  assert.deepEqual(gate.snapshot(), { active: 2, queued: 1, rejected: 0 });
+
+  await assert.rejects(gate.acquire(never), (error: Error) => error instanceof AdmissionRejectedError && error.reason === "queue_full");
+  assert.deepEqual(gate.snapshot(), { active: 2, queued: 1, rejected: 1 });
+
+  releaseFirst();
+  // Releasing twice must not free a second slot.
+  releaseFirst();
+
+  const releaseQueued = await queued;
+
+  assert.deepEqual(gate.snapshot(), { active: 2, queued: 0, rejected: 1 });
+
+  releaseSecond();
+  releaseQueued();
+  assert.deepEqual(gate.snapshot(), { active: 0, queued: 0, rejected: 1 });
+
+  assert.throws(() => new AdmissionGate(0, 1), RangeError);
+  assert.throws(() => new AdmissionGate(1, -1), RangeError);
+});
+
+test("AdmissionGate drops an aborted waiter at once and never grants it a slot", async () => {
+  const gate = new AdmissionGate(1, 4);
+  const never = new AbortController().signal;
+  const release = await gate.acquire(never);
+  const abandoned = new AbortController();
+  const waiting = gate.acquire(abandoned.signal);
+  const patient = gate.acquire(never);
+
+  assert.equal(gate.snapshot().queued, 2);
+
+  abandoned.abort();
+  await assert.rejects(waiting, (error: Error) => error instanceof AdmissionRejectedError && error.reason === "aborted");
+  assert.deepEqual(gate.snapshot(), { active: 1, queued: 1, rejected: 0 });
+
+  // The freed slot skips the abandoned caller and goes to the one still waiting.
+  release();
+  (await patient)();
+  assert.deepEqual(gate.snapshot(), { active: 0, queued: 0, rejected: 0 });
+
+  await assert.rejects(gate.acquire(abandoned.signal), AdmissionRejectedError);
+  assert.equal(gate.snapshot().active, 0, "an already-aborted caller takes no slot");
+});
+
+test("AdmissionGate passes on a slot handed to a waiter that aborts in the same turn", async () => {
+  const gate = new AdmissionGate(1, 4);
+  const never = new AbortController().signal;
+  const release = await gate.acquire(never);
+  const leaving = new AbortController();
+  const left = gate.acquire(leaving.signal);
+  const patient = gate.acquire(never);
+
+  // The hand-off happens first, so the abort finds no listener left on the waiter.
+  release();
+  leaving.abort();
+
+  await assert.rejects(left, (error: Error) => error instanceof AdmissionRejectedError && error.reason === "aborted");
+
+  const releasePatient = await patient;
+
+  assert.deepEqual(gate.snapshot(), { active: 1, queued: 0, rejected: 0 }, "the slot went to the caller still waiting");
+  releasePatient();
+  assert.deepEqual(gate.snapshot(), { active: 0, queued: 0, rejected: 0 });
+
+  // Control: with nobody behind it, the returned slot is simply freed.
+  const held = await gate.acquire(never);
+  const alone = new AbortController();
+  const lone = gate.acquire(alone.signal);
+
+  held();
+  alone.abort();
+  await assert.rejects(lone, AdmissionRejectedError);
+  assert.equal(gate.snapshot().active, 0);
 });
