@@ -13,8 +13,7 @@ import { toNodeHandler } from "@modelcontextprotocol/node";
 import express from "express";
 import type { NextFunction, Request, Response } from "express";
 import * as z from "zod/v4";
-import { CodeModeRegistry } from "./code-mode-registry.js";
-import { CodeModeExecutions } from "./code-mode-executions.js";
+import { createCodeModeRuntime, createCodeModeServices } from "./runtime/code-mode-runtime.js";
 import { FORK_REVISION } from "./fork-revision.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import {
@@ -161,16 +160,6 @@ export function createServer(
     completedSessionTtlMs: config.processes.completedSessionTtlMs,
   });
 
-  const codeModeExecutions = config.experimentalCodeMode
-    ? new CodeModeExecutions(processSessions, {
-        defaultExecYieldMs: config.processes.defaultExecYieldMs,
-        defaultPollYieldMs: config.processes.defaultPollYieldMs,
-        maxYieldMs: config.processes.maxYieldMs,
-        maxScriptMs: config.processes.maxScriptMs,
-        completedTtlMs: config.processes.completedSessionTtlMs,
-      })
-    : undefined;
-
   const toolActivities = new ToolActivityTracker();
 
   const workspaceActivity = config.uiEnabled || config.activity.enabled
@@ -195,9 +184,13 @@ export function createServer(
     getLocalAgentProviderAvailabilitySnapshot(process.env, config.subagents),
   );
 
+  const codeModeServices = config.experimentalCodeMode
+    ? createCodeModeServices(config, processSessions, resolveLocalAgentProviders)
+    : undefined;
+
   const compileModernSurface = (name: ToolSurfaceName) => {
     const toolSurface = getToolSurface(name);
-    const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
+    const codeMode = codeModeServices ? createCodeModeRuntime(codeModeServices) : undefined;
 
     const bind = compileMcpRegistrationSurface((target) => {
       registerMcpSurface(
@@ -210,8 +203,7 @@ export function createServer(
         resolveLocalAgentProviders,
         incomingArtifactAdapters,
         toolActivities.track,
-        codeModeRegistry,
-        codeModeExecutions,
+        codeMode,
         workspaceActivityJournal,
       );
     });
@@ -568,7 +560,7 @@ export function createServer(
         }
 
         await toolActivities.waitForIdle();
-        await codeModeExecutions?.shutdown();
+        await codeModeServices?.executions.shutdown();
         await processSessions.shutdown();
         workspaceActivity?.close();
         oauthProvider.close();

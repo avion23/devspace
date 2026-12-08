@@ -1,5 +1,5 @@
 {
-  "description": "Without DEVSPACE_EXPERIMENTAL_CODE_MODE the configured Codex surface is unchanged: apply_patch and exec_command are direct tools and open_workspace returns no Code Mode signatures. The transcript's tool list has no execute, poll_execution, or cancel_execution.",
+  "description": "Without DEVSPACE_EXPERIMENTAL_CODE_MODE the configured Codex surface is unchanged: apply_patch and exec_command are direct tools and open_workspace returns no Code Mode signatures. The transcript's tool list has no query, execute, wait, or cancel.",
   "host": {
     "clientName": "ChatGPT",
     "userAgent": "openai-mcp/1.0.0"

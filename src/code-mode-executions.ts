@@ -2,16 +2,15 @@ import { optionalFields } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { randomUUID } from "node:crypto";
 import type { CodemodeResult } from "@earendil-works/pi-codemode";
+import { codeModeCallGate, SANDBOX_MEMORY_LIMIT_BYTES } from "./core/concurrency.js";
+import { formatExecutionHandle } from "./core/handles.js";
+import type { JobStatus } from "./core/job-types.js";
+import { DEFAULT_YIELD_MS, MAX_YIELD_MS, resolveYieldMs, settleWithin } from "./core/wait-window.js";
 import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "./process-sessions.js";
-import type { CodeModeRegistry } from "./code-mode-registry.js";
+import type { CodeModeRegistry } from "./runtime/code-registry.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
 
-export const DEFAULT_CODE_MODE_YIELD_MS = 50_000;
-export const DEFAULT_CODE_MODE_POLL_MS = 50_000;
-export const MAX_CODE_MODE_YIELD_MS = 55_000;
 export const MAX_SCRIPT_MS = 60 * 60_000;
-export const MAX_CALLS = 128;
-export const MAX_CONCURRENT_CALLS = 8;
 
 // Each running script holds a worker with its own 256 MiB heap allowance.
 export const MAX_RUNNING_EXECUTIONS = 8;
@@ -26,8 +25,6 @@ export interface CodeModeExecutionsOptions {
   completedTtlMs?: number;
   maxCompletedExecutions?: number;
 }
-
-type Status = "running" | "completed" | "failed" | "cancelled";
 
 export type ExecutionState = "running" | "cancelling" | "completed" | "failed" | "cancelled";
 
@@ -69,41 +66,11 @@ interface Execution {
 export interface ExecutionSnapshot {
   execution_id: string;
   running: boolean;
-  status: Status;
+  status: JobStatus;
   result?: unknown;
   output?: string[];
   error?: string;
   calls?: CodemodeResult["calls"];
-}
-
-/** Runs at most `max` tasks at once; a finishing task hands its slot straight to the next waiter. */
-export function concurrencyLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
-  let active = 0;
-  const waiters: Array<() => void> = [];
-
-  return async (task) => {
-    if (active < max) active++;
-    else await new Promise<void>((resolve) => waiters.push(resolve));
-
-    try {
-      return await task();
-    } finally {
-      const next = waiters.shift();
-
-      if (next) next();
-      else active--;
-    }
-  };
-}
-
-function yieldWindow(ms: number | undefined, fallback: number, maximum: number): number {
-  if (ms === undefined) return fallback;
-
-  if (!Number.isFinite(ms) || ms < 0) {
-    throw new Error("Duration limits must be non-negative.");
-  }
-
-  return Math.min(Math.floor(ms), maximum);
 }
 
 export class CodeModeExecutions {
@@ -121,10 +88,10 @@ export class CodeModeExecutions {
     private readonly processes: ProcessSessionManager,
     options: CodeModeExecutionsOptions = {},
   ) {
-    this.maxYieldMs = options.maxYieldMs ?? MAX_CODE_MODE_YIELD_MS;
+    this.maxYieldMs = options.maxYieldMs ?? MAX_YIELD_MS;
     this.maxScriptMs = options.maxScriptMs ?? MAX_SCRIPT_MS;
-    this.defaultExecYieldMs = options.defaultExecYieldMs ?? Math.min(DEFAULT_CODE_MODE_YIELD_MS, this.maxYieldMs);
-    this.defaultPollYieldMs = options.defaultPollYieldMs ?? Math.min(DEFAULT_CODE_MODE_POLL_MS, this.maxYieldMs);
+    this.defaultExecYieldMs = options.defaultExecYieldMs ?? Math.min(DEFAULT_YIELD_MS, this.maxYieldMs);
+    this.defaultPollYieldMs = options.defaultPollYieldMs ?? Math.min(DEFAULT_YIELD_MS, this.maxYieldMs);
 
     if (
       !Number.isFinite(this.maxYieldMs) || this.maxYieldMs < 1
@@ -148,17 +115,19 @@ export class CodeModeExecutions {
   ): Promise<ExecutionSnapshot> {
     if (this.state !== "open") throw new Error("DevSpace is shutting down; Code Mode scripts can no longer start.");
 
-    const yieldMs = yieldWindow(yieldTimeMs, this.defaultExecYieldMs, this.maxYieldMs);
+    const yieldMs = resolveYieldMs(yieldTimeMs, this.defaultExecYieldMs, this.maxYieldMs);
 
-    const running = [...this.executions.values()].filter(
-      (execution) => execution.state === "running" || execution.state === "cancelling",
-    ).length;
+    let active = 0;
 
-    if (running >= MAX_RUNNING_EXECUTIONS) {
-      throw new Error(`DevSpace is already running ${MAX_RUNNING_EXECUTIONS} Code Mode scripts. Wait for one with poll_execution or stop one with cancel_execution, then retry.`);
+    for (const execution of this.executions.values()) {
+      if (isActive(execution.state)) active++;
     }
 
-    const id = randomUUID();
+    if (active >= MAX_RUNNING_EXECUTIONS) {
+      throw new Error(`DevSpace is already running ${MAX_RUNNING_EXECUTIONS} Code Mode scripts. Wait for one with wait or stop one with cancel, then retry.`);
+    }
+
+    const id = formatExecutionHandle(randomUUID());
 
     const execution: Execution = {
       id,
@@ -173,20 +142,41 @@ export class CodeModeExecutions {
 
     this.executions.set(id, execution);
     execution.done = this.run(execution, registry, code);
-    await this.wait(execution, yieldMs);
+    await settleWithin(execution.done, yieldMs);
 
     return this.snapshot(execution);
   }
 
-  async poll(
+  /** Lists active and retained execution snapshots owned by `callerId` in `workspaceId`. */
+  list(workspaceId: string, callerId = LOCAL_CALLER_ID): ExecutionSnapshot[] {
+    const snapshots: ExecutionSnapshot[] = [];
+
+    for (const execution of this.executions.values()) {
+      if (execution.workspaceId === workspaceId && execution.callerId === callerId) {
+        snapshots.push(this.snapshot(execution));
+      }
+    }
+
+    return snapshots;
+  }
+
+  /** Returns a read-only snapshot for one owned execution without mutating or advancing it. */
+  getSnapshot(workspaceId: string, id: string, callerId = LOCAL_CALLER_ID): ExecutionSnapshot {
+    return this.snapshot(this.get(workspaceId, id, callerId));
+  }
+
+  /** Waits for an execution to settle, timeout after `ms`, or stop waiting when `signal` aborts. */
+  async waitUntil(
     workspaceId: string,
     id: string,
-    yieldTimeMs?: number,
+    ms: number,
     callerId = LOCAL_CALLER_ID,
+    signal?: AbortSignal,
   ): Promise<ExecutionSnapshot> {
     const execution = this.get(workspaceId, id, callerId);
-    const yieldMs = yieldWindow(yieldTimeMs, this.defaultPollYieldMs, this.maxYieldMs);
-    await this.wait(execution, yieldMs);
+    const waitMs = resolveYieldMs(ms, this.defaultPollYieldMs, this.maxYieldMs);
+
+    if (isActive(execution.state)) await settleWithin(execution.done, waitMs, signal);
 
     return this.snapshot(execution);
   }
@@ -195,7 +185,7 @@ export class CodeModeExecutions {
   async cancel(workspaceId: string, id: string, callerId = LOCAL_CALLER_ID): Promise<ExecutionSnapshot> {
     const execution = this.get(workspaceId, id, callerId);
 
-    if (execution.state === "running" || execution.state === "cancelling") {
+    if (isActive(execution.state)) {
       await this.stop(execution, "Execution cancelled by user.");
     }
 
@@ -214,9 +204,7 @@ export class CodeModeExecutions {
     }
 
     await Promise.allSettled(executions.flatMap((execution) => (
-      execution.state === "running" || execution.state === "cancelling"
-        ? [this.stop(execution, "DevSpace shutting down.")]
-        : []
+      isActive(execution.state) ? [this.stop(execution, "DevSpace shutting down.")] : []
     )));
     this.completedIds.clear();
     this.executions.clear();
@@ -252,11 +240,12 @@ export class CodeModeExecutions {
 
   private snapshot(execution: Execution): ExecutionSnapshot {
     const result = execution.result;
-    const status: Status = execution.state === "cancelling" ? "running" : execution.state;
+    // A cancelling script is still running from the caller's point of view until it has stopped.
+    const status: JobStatus = execution.state === "cancelling" ? "running" : execution.state;
 
     return {
       execution_id: execution.id,
-      running: execution.state === "running" || execution.state === "cancelling",
+      running: isActive(execution.state),
       status,
       ...optionalFields(result?.ok ? { result: result.value } : undefined),
       ...optionalFields(result ? {
@@ -267,46 +256,24 @@ export class CodeModeExecutions {
     };
   }
 
-  private async wait(execution: Execution, ms: number): Promise<void> {
-    if (ms === 0) return;
-
-    let timer: NodeJS.Timeout | undefined;
-
-    try {
-      await Promise.race([
-        execution.done,
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, ms); }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-  }
-
   private async run(execution: Execution, registry: CodeModeRegistry, code: string): Promise<void> {
     try {
       // The worker and WASM runtime are loaded only when the experimental mode runs a script.
       const { CodemodeSandbox } = await import("@earendil-works/pi-codemode");
-      let calls = 0;
-      const limit = concurrencyLimiter(MAX_CONCURRENT_CALLS);
+      const gate = codeModeCallGate(execution.controller.signal);
 
-      const tools = registry.tools(execution.workspaceId)
+      const tools = registry.executeTools(execution.workspaceId, execution.callerId)
         .map((tool) => ({
           ...tool,
-          execute: async (args: WireInput, context: Parameters<typeof tool.execute>[1]) => {
-            if (++calls > MAX_CALLS) throw new Error(`Code Mode limit exceeded: ${MAX_CALLS} tool calls.`);
-
-            return limit(async () => {
-              if (execution.controller.signal.aborted) throw new Error("Code execution cancelled.");
-
-              return this.processes.runOwned(execution.processes, () => tool.execute(args, context));
-            });
-          },
+          execute: (args: WireInput, context: Parameters<typeof tool.execute>[1]) => gate(
+            async () => this.processes.runOwned(execution.processes, () => tool.execute(args, context)),
+          ),
         }));
 
       const sandbox = new CodemodeSandbox({
         tools,
         timeoutMs: this.maxScriptMs,
-        memoryLimitBytes: 256 * 1024 * 1024,
+        memoryLimitBytes: SANDBOX_MEMORY_LIMIT_BYTES,
       });
 
       try {
@@ -358,6 +325,18 @@ export class CodeModeExecutions {
         }
       }
     }
+  }
+}
+
+function isActive(state: ExecutionState): boolean {
+  switch (state) {
+    case "running":
+    case "cancelling":
+      return true;
+    case "completed":
+    case "failed":
+    case "cancelled":
+      return false;
   }
 }
 

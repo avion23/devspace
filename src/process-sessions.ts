@@ -3,8 +3,13 @@ import { unsafeNarrow } from "./unsafe-narrow.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { createWriteStream, mkdirSync, readdirSync, statSync, unlinkSync, type WriteStream } from "node:fs";
+import { open as openFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveShellCommand, terminateProcessTree, type KillableProcess } from "./process-platform.js";
+import { errorCode } from "./core/error-code.js";
+import type { JobStatus } from "./core/job-types.js";
+import { decodeUtf8FromOffset } from "./core/output-budget.js";
+import { settleWithin } from "./core/wait-window.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
 import { childProcessEnvironment } from "./child-environment.js";
 
@@ -57,6 +62,11 @@ const DEFAULT_ROWS = 24;
 const OWNER_TERMINATE_GRACE_MS = 2_000;
 const OWNER_KILL_WAIT_MS = 2_000;
 export const LOCAL_CALLER_ID = "devspace:local";
+
+/** Owner identity for jobs and process sessions: the OAuth client, or the local caller when unauthenticated. */
+export function resolveCallerId(authInfo: { clientId?: string } | undefined): string {
+  return authInfo?.clientId ?? LOCAL_CALLER_ID;
+}
 
 async function allExitWithin(sessions: ProcessSession[], ms: number): Promise<boolean> {
   let timer: NodeJS.Timeout | undefined;
@@ -118,6 +128,45 @@ export interface ProcessSnapshot {
   wallTimeMs: number;
 }
 
+export interface ProcessSessionSummary {
+  sessionId: number;
+  workspaceId: string;
+  status: JobStatus;
+  running: boolean;
+  exitCode?: number;
+  signal?: string;
+  timedOut: boolean;
+  timeoutSeconds?: number;
+  wallTimeMs: number;
+  logAvailable: boolean;
+}
+
+/** Tail of a process session's output as read by `readOwnedLog`. */
+export interface ProcessLogTail {
+  text: string;
+  /** UTF-8 size of the whole log, of which `text` is the end. */
+  totalBytes: number;
+  /** Whether output older than `text` exists but was not returned. */
+  truncated: boolean;
+}
+
+/** Default and largest tail window `readOwnedLog` reads, in bytes. */
+const DEFAULT_LOG_TAIL_BYTES = 64 * 1024;
+const MAX_LOG_TAIL_BYTES = 1024 * 1024;
+
+/** In-memory output kept per session after it has been drained to the caller, in UTF-16 code units. */
+const RETAINED_OUTPUT_CHARACTERS = 65_536;
+
+/** Keeps the last `maxCharacters` UTF-16 code units without leaving half of a surrogate pair at the cut. */
+function tailCharacters(text: string, maxCharacters: number): string {
+  if (text.length <= maxCharacters) return text;
+
+  const tail = text.slice(-maxCharacters);
+  const first = tail.charCodeAt(0);
+
+  return first >= 0xdc00 && first <= 0xdfff ? tail.slice(1) : tail;
+}
+
 interface ManagedProcess {
   write(data: string): void;
   kill(signal?: NodeJS.Signals): void;
@@ -148,6 +197,8 @@ interface ProcessSession {
   timeoutSeconds?: number;
   errorOnFailure?: boolean;
   timedOut: boolean;
+  cancelled?: boolean;
+  retainedOutput?: string;
   deadlineTimer?: NodeJS.Timeout;
   escalationTimer?: NodeJS.Timeout;
   terminationPromise?: Promise<void>;
@@ -181,6 +232,44 @@ function boundedInteger(value: number | undefined, fallback: number, maximum: nu
   }
 
   return Math.min(Math.floor(value), maximum);
+}
+
+/** Reads the last `windowBytes` of a session log; `undefined` when the file has already been reaped. */
+async function readLogFileTail(logPath: string, windowBytes: number): Promise<ProcessLogTail | undefined> {
+  let handle;
+
+  try {
+    handle = await openFile(logPath, "r");
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+
+    throw error;
+  }
+
+  try {
+    // fstat on the open descriptor: size and bytes come from the same file even if the path is replaced.
+    const { size } = await handle.stat();
+    const readLength = Math.min(size, windowBytes);
+    const offset = size - readLength;
+    const buffer = Buffer.allocUnsafe(readLength);
+    let filled = 0;
+
+    while (filled < readLength) {
+      const { bytesRead } = await handle.read(buffer, filled, readLength - filled, offset + filled);
+
+      if (bytesRead === 0) break;
+
+      filled += bytesRead;
+    }
+
+    return {
+      text: decodeUtf8FromOffset(buffer.subarray(0, filled), offset),
+      totalBytes: size,
+      truncated: offset > 0,
+    };
+  } finally {
+    await handle.close();
+  }
 }
 
 function terminalSize(value: number | undefined, fallback: number): number {
@@ -347,6 +436,25 @@ export class HeadTailBuffer {
 
   hasOutput(): boolean {
     return this.totalCharacters > 0;
+  }
+
+  peek(maxCharacters: number): TruncatedOutput {
+    if (!Number.isInteger(maxCharacters) || maxCharacters < 1) {
+      throw new Error("Output limit must be a positive integer.");
+    }
+
+    const head = this.headChunks.join("");
+    const tail = this.tailChunks.map((entry) => entry.text).join("");
+
+    const omittedByBuffer = Math.max(
+      0,
+      this.totalCharacters - this.headCharacters - this.tailCharacters,
+    );
+
+    const retained = formatHeadTail(head, tail, omittedByBuffer);
+    const output = truncateOutput(retained, maxCharacters);
+
+    return { output: output.output, truncated: omittedByBuffer > 0 || output.truncated };
   }
 
   drain(maxCharacters: number): TruncatedOutput {
@@ -675,7 +783,77 @@ export class ProcessSessionManager {
       this.owners.getStore()?.callerId ?? callerId,
     );
 
-    if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "stop")) this.stop(session, "SIGTERM");
+    if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "stop")) {
+      session.cancelled = true;
+      this.stop(session, "SIGTERM");
+    }
+  }
+
+  /** Lists active and recently retained process sessions owned by `callerId` in `workspaceId`. */
+  listOwned(workspaceId: string, callerId = LOCAL_CALLER_ID): ProcessSessionSummary[] {
+    const resolvedCaller = this.owners.getStore()?.callerId ?? callerId;
+    const summaries: ProcessSessionSummary[] = [];
+
+    for (const session of this.sessions.values()) {
+      if (session.workspaceId === workspaceId && session.callerId === resolvedCaller) {
+        summaries.push(this.summarizeSession(session));
+      }
+    }
+
+    return summaries;
+  }
+
+  /** Returns a read-only summary snapshot of one owned process session. */
+  getOwnedSnapshot(workspaceId: string, sessionId: number, callerId = LOCAL_CALLER_ID): ProcessSessionSummary {
+    const resolvedCaller = this.owners.getStore()?.callerId ?? callerId;
+
+    return this.summarizeSession(this.getOwnedSession(workspaceId, sessionId, resolvedCaller));
+  }
+
+  /**
+   * Reads the last `tailBytes` bytes of one owned session's output without mutating the session.
+   * Cost is O(`tailBytes`) regardless of log size: one open, one fstat, one positioned read on a
+   * descriptor that is closed before returning. Falls back to memory only when no log file exists.
+   */
+  async readOwnedLog(
+    workspaceId: string,
+    sessionId: number,
+    callerId = LOCAL_CALLER_ID,
+    tailBytes = DEFAULT_LOG_TAIL_BYTES,
+  ): Promise<ProcessLogTail> {
+    const resolvedCaller = this.owners.getStore()?.callerId ?? callerId;
+    const session = this.getOwnedSession(workspaceId, sessionId, resolvedCaller);
+    const windowBytes = Math.max(1, boundedInteger(tailBytes, DEFAULT_LOG_TAIL_BYTES, MAX_LOG_TAIL_BYTES));
+    const fromFile = session.logPath ? await readLogFileTail(session.logPath, windowBytes) : undefined;
+
+    if (fromFile && fromFile.totalBytes > 0) return fromFile;
+
+    const peeked = session.buffer.hasOutput()
+      ? session.buffer.peek(windowBytes)
+      : { output: session.retainedOutput ?? "", truncated: false };
+
+    return {
+      text: peeked.output,
+      totalBytes: Buffer.byteLength(peeked.output, "utf8"),
+      truncated: peeked.truncated,
+    };
+  }
+
+  /** Waits for one owned process session to finish, time out, or be aborted. */
+  async waitOwned(
+    workspaceId: string,
+    sessionId: number,
+    timeoutMs: number,
+    callerId = LOCAL_CALLER_ID,
+    signal?: AbortSignal,
+  ): Promise<ProcessSessionSummary> {
+    const resolvedCaller = this.owners.getStore()?.callerId ?? callerId;
+    const session = this.getOwnedSession(workspaceId, sessionId, resolvedCaller);
+    const waitMs = boundedInteger(timeoutMs, 0, this.codeModeMaxYieldMs);
+
+    if (isSessionActive(session.state)) await settleWithin(session.exitPromise, waitMs, signal);
+
+    return this.summarizeSession(session);
   }
 
   /** Stops every session and waits for its owned process group to be gone. */
@@ -1101,6 +1279,11 @@ export class ProcessSessionManager {
     const buffered = session.buffer.drain(maxCharacters);
     const running = isSessionActive(session.state);
 
+    if (buffered.output) {
+      const combined = session.retainedOutput ? `${session.retainedOutput}\n${buffered.output}` : buffered.output;
+      session.retainedOutput = tailCharacters(combined, RETAINED_OUTPUT_CHARACTERS);
+    }
+
     // The model gets head and tail; this note says where the rest is, so it
     // can rg/sed -n the log instead of rerunning the command.
     const logNote = !buffered.truncated
@@ -1137,6 +1320,31 @@ export class ProcessSessionManager {
     }
 
     return session;
+  }
+
+  private summarizeSession(session: ProcessSession): ProcessSessionSummary {
+    const running = isSessionActive(session.state);
+
+    const status: JobStatus = running
+      ? "running"
+      : session.cancelled && !session.timedOut
+        ? "cancelled"
+        : session.failure || session.timedOut || (session.exitCode !== undefined && session.exitCode !== 0) || session.signal !== undefined
+          ? "failed"
+          : "completed";
+
+    return {
+      sessionId: session.id,
+      workspaceId: session.workspaceId,
+      status,
+      running,
+      ...optionalFields(session.exitCode !== undefined ? { exitCode: session.exitCode } : undefined),
+      ...optionalFields(session.signal !== undefined ? { signal: session.signal } : undefined),
+      timedOut: session.timedOut,
+      ...optionalFields(session.timeoutSeconds !== undefined ? { timeoutSeconds: session.timeoutSeconds } : undefined),
+      wallTimeMs: Math.max(0, Math.round(performance.now() - session.startedAtMonotonic)),
+      logAvailable: Boolean(session.logPath) || session.buffer.hasOutput() || Boolean(session.retainedOutput),
+    };
   }
 
   private removeSession(sessionId: number): void {

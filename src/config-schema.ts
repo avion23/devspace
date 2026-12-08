@@ -31,7 +31,7 @@ const toolsConfigSchema = z.object({
       "Optional override. When unset, DevSpace picks the tool surface from the connecting MCP host.",
   }),
   codeMode: z.boolean().default(true).describe(
-    "Expose execute/poll_execution/cancel_execution Code Mode tools instead of individual file/shell MCP tools.",
+    "Expose query/execute/wait/cancel CQRS Code Mode tools instead of individual file/shell MCP tools.",
   ),
 }).strict().prefault({});
 
