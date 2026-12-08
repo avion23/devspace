@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { parsePatch } from "diff";
 import * as z from "zod/v4";
 import { logEvent, commandPreview } from "../logger.js";
@@ -37,7 +38,24 @@ export function workspaceAppDescriptorMeta(config: ServerConfig): ToolWidgetDesc
   };
 }
 
+/** One host tool call in flight; `logged` records whether its `tool_call` event has been emitted. */
+const hostToolCalls = new AsyncLocalStorage<{ logged: boolean }>();
+
+const MAX_LOGGED_ERROR_CHARS = 240;
+
+function errorPreview(text: string): string | undefined {
+  const normalized = text.replace(/\s+/g, " ").trim();
+
+  if (!normalized) return undefined;
+
+  return normalized.length > MAX_LOGGED_ERROR_CHARS ? `${normalized.slice(0, MAX_LOGGED_ERROR_CHARS - 3)}...` : normalized;
+}
+
 export function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
+  const hostCall = hostToolCalls.getStore();
+
+  if (hostCall) hostCall.logged = true;
+
   if (!config.logging.toolCalls) return;
 
   const { command, ...safeFields } = fields;
@@ -79,16 +97,56 @@ export async function runLoggedToolOperation<T>(
   }
 }
 
+/**
+ * Guarantees a `tool_call` event for a host tool call. A handler that logs its own outcome keeps
+ * its richer event; one that throws, or returns, before logging anything gets this one instead,
+ * so a failed call can no longer vanish from the log. `failed` classifies a returned result.
+ */
+export async function ensureToolCallLogged<T>(
+  config: ServerConfig,
+  fields: Pick<ToolLogFields, "tool" | "workspaceId">,
+  operation: () => Promise<T>,
+  failed: (result: T) => boolean,
+): Promise<T> {
+  const startedAt = performance.now();
+  const hostCall = { logged: false };
+
+  try {
+    const result = await hostToolCalls.run(hostCall, operation);
+
+    if (!hostCall.logged) {
+      logToolCall(config, { ...fields, success: !failed(result), durationMs: Math.round(performance.now() - startedAt) });
+    }
+
+    return result;
+  } catch (error) {
+    if (!hostCall.logged) {
+      logToolCall(config, {
+        ...fields,
+        success: false,
+        durationMs: Math.round(performance.now() - startedAt),
+        error: errorPreview(error instanceof Error ? error.message : String(error)),
+      });
+    }
+
+    throw error;
+  }
+}
+
+/**
+ * Logs a call the MCP SDK rejected before any handler ran because its arguments did not match the
+ * tool's input schema. `detail` names the offending fields and never carries argument values.
+ */
+export function logRejectedToolCall(config: ServerConfig, tool: string, detail: string): void {
+  logToolCall(config, { tool, success: false, durationMs: 0, error: errorPreview(`Invalid arguments: ${detail}`) });
+}
+
 export function contentText(content: ToolContent[]): string {
   return content.flatMap((item) => (item.type === "text" ? [item.text] : [])).join("\n");
 }
 
 function toolErrorPreview(content: ToolContent[]): string | undefined {
-  const text = contentText(content).replace(/\s+/g, " ").trim();
-
-  if (!text) return undefined;
-
-  return text.length > 240 ? `${text.slice(0, 237)}...` : text;
+  return errorPreview(contentText(content));
 }
 
 export function logFailedToolResponse(

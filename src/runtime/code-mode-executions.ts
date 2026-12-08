@@ -1,14 +1,13 @@
-import { optionalFields } from "./json-value.js";
-import type { WireInput } from "./json-value.js";
 import { randomUUID } from "node:crypto";
 import type { CodemodeResult } from "@earendil-works/pi-codemode";
-import { codeModeCallGate, SANDBOX_MEMORY_LIMIT_BYTES } from "./core/concurrency.js";
-import { formatExecutionHandle } from "./core/handles.js";
-import type { JobStatus } from "./core/job-types.js";
-import { DEFAULT_YIELD_MS, MAX_YIELD_MS, resolveYieldMs, settleWithin } from "./core/wait-window.js";
-import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "./process-sessions.js";
-import type { CodeModeRegistry } from "./runtime/code-registry.js";
-import { canTransition, transition, type TransitionTable } from "./fsm.js";
+import { codeModeCallGate, SANDBOX_MEMORY_LIMIT_BYTES } from "../core/concurrency.js";
+import { formatExecutionHandle } from "../core/handles.js";
+import type { JobStatus } from "../core/job-types.js";
+import { DEFAULT_YIELD_MS, MAX_YIELD_MS, resolveYieldMs, settleWithin } from "../core/wait-window.js";
+import { fsmStart, fsmStepOrStay, type FsmSnapshot, type TransitionTable } from "../fsm.js";
+import { optionalFields, type WireInput } from "../json-value.js";
+import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "../process-sessions.js";
+import type { CodeModeRegistry } from "./code-registry.js";
 
 export const MAX_SCRIPT_MS = 60 * 60_000;
 
@@ -51,15 +50,13 @@ interface Execution {
   id: string;
   workspaceId: string;
   callerId: string;
-  state: ExecutionState;
+  fsm: FsmSnapshot<ExecutionState, ExecutionEvent>;
   controller: AbortController;
   processes: ProcessOwner;
   done: Promise<void>;
   stopPromise?: Promise<void>;
   result?: CodemodeResult;
   error?: string;
-  startedAt: number;
-  finishedAt?: number;
   cleanupTimer?: NodeJS.Timeout;
 }
 
@@ -76,7 +73,7 @@ export interface ExecutionSnapshot {
 export class CodeModeExecutions {
   private readonly executions = new Map<string, Execution>();
   private readonly completedIds = new Set<string>();
-  private state: CodeModeManagerState = "open";
+  private fsm = fsmStart<CodeModeManagerState, CodeModeManagerEvent>("open");
   private readonly defaultExecYieldMs: number;
   private readonly defaultPollYieldMs: number;
   private readonly maxYieldMs: number;
@@ -106,21 +103,29 @@ export class CodeModeExecutions {
     this.maxCompletedExecutions = options.maxCompletedExecutions ?? DEFAULT_MAX_COMPLETED_EXECUTIONS;
   }
 
+  /**
+   * Starts a script and holds for the yield window. `signal` belongs to the request, not the
+   * script: aborting it ends the hold at once and leaves a started script running for `wait`.
+   */
   async start(
     registry: CodeModeRegistry,
     workspaceId: string,
     code: string,
     yieldTimeMs?: number,
     callerId = LOCAL_CALLER_ID,
+    signal?: AbortSignal,
   ): Promise<ExecutionSnapshot> {
-    if (this.state !== "open") throw new Error("DevSpace is shutting down; Code Mode scripts can no longer start.");
+    if (this.fsm.state !== "open") throw new Error("DevSpace is shutting down; Code Mode scripts can no longer start.");
+
+    // Nobody would receive the handle of a script started for an already-abandoned request.
+    if (signal?.aborted) throw new Error("Request aborted before the script started.");
 
     const yieldMs = resolveYieldMs(yieldTimeMs, this.defaultExecYieldMs, this.maxYieldMs);
 
     let active = 0;
 
     for (const execution of this.executions.values()) {
-      if (isActive(execution.state)) active++;
+      if (isActive(execution.fsm.state)) active++;
     }
 
     if (active >= MAX_RUNNING_EXECUTIONS) {
@@ -133,16 +138,15 @@ export class CodeModeExecutions {
       id,
       workspaceId,
       callerId,
-      state: "running",
+      fsm: fsmStart("running"),
       controller: new AbortController(),
       processes: new ProcessOwner(callerId),
       done: Promise.resolve(),
-      startedAt: performance.now(),
     };
 
     this.executions.set(id, execution);
     execution.done = this.run(execution, registry, code);
-    await settleWithin(execution.done, yieldMs);
+    await settleWithin(execution.done, yieldMs, signal);
 
     return this.snapshot(execution);
   }
@@ -165,6 +169,16 @@ export class CodeModeExecutions {
     return this.snapshot(this.get(workspaceId, id, callerId));
   }
 
+  /** Lifecycle of the manager itself: `open` until `shutdown` closes it. */
+  introspect(): FsmSnapshot<CodeModeManagerState, CodeModeManagerEvent> {
+    return this.fsm;
+  }
+
+  /** Lifecycle of one owned execution: current state, transition count and the event behind the latest transition. */
+  introspectExecution(workspaceId: string, id: string, callerId = LOCAL_CALLER_ID): FsmSnapshot<ExecutionState, ExecutionEvent> {
+    return this.get(workspaceId, id, callerId).fsm;
+  }
+
   /** Waits for an execution to settle, timeout after `ms`, or stop waiting when `signal` aborts. */
   async waitUntil(
     workspaceId: string,
@@ -176,7 +190,7 @@ export class CodeModeExecutions {
     const execution = this.get(workspaceId, id, callerId);
     const waitMs = resolveYieldMs(ms, this.defaultPollYieldMs, this.maxYieldMs);
 
-    if (isActive(execution.state)) await settleWithin(execution.done, waitMs, signal);
+    if (isActive(execution.fsm.state)) await settleWithin(execution.done, waitMs, signal);
 
     return this.snapshot(execution);
   }
@@ -185,7 +199,7 @@ export class CodeModeExecutions {
   async cancel(workspaceId: string, id: string, callerId = LOCAL_CALLER_ID): Promise<ExecutionSnapshot> {
     const execution = this.get(workspaceId, id, callerId);
 
-    if (isActive(execution.state)) {
+    if (isActive(execution.fsm.state)) {
       await this.stop(execution, "Execution cancelled by user.");
     }
 
@@ -193,9 +207,8 @@ export class CodeModeExecutions {
   }
 
   async shutdown(): Promise<void> {
-    if (canTransition(CODE_MODE_MANAGER_TRANSITIONS, this.state, "close")) {
-      this.state = transition(CODE_MODE_MANAGER_TRANSITIONS, this.state, "close", "CodeModeManager");
-    }
+    // A repeated shutdown is ignored explicitly: `closed` lists no event.
+    this.fsm = fsmStepOrStay(CODE_MODE_MANAGER_TRANSITIONS, this.fsm, "close");
 
     const executions = [...this.executions.values()];
 
@@ -204,7 +217,7 @@ export class CodeModeExecutions {
     }
 
     await Promise.allSettled(executions.flatMap((execution) => (
-      isActive(execution.state) ? [this.stop(execution, "DevSpace shutting down.")] : []
+      isActive(execution.fsm.state) ? [this.stop(execution, "DevSpace shutting down.")] : []
     )));
     this.completedIds.clear();
     this.executions.clear();
@@ -213,11 +226,12 @@ export class CodeModeExecutions {
   private stop(execution: Execution, reason: string): Promise<void> {
     if (execution.stopPromise) return execution.stopPromise;
 
-    if (!canTransition(EXECUTION_TRANSITIONS, execution.state, "cancel")) {
-      return Promise.resolve();
-    }
+    const cancelling = fsmStepOrStay(EXECUTION_TRANSITIONS, execution.fsm, "cancel");
 
-    execution.state = transition(EXECUTION_TRANSITIONS, execution.state, "cancel", "CodeModeExecution");
+    // Already settled: there is nothing left to stop.
+    if (cancelling === execution.fsm) return Promise.resolve();
+
+    execution.fsm = cancelling;
     execution.stopPromise = (async () => {
       execution.controller.abort(new Error(reason));
       const [, terminated] = await Promise.allSettled([execution.done, execution.processes.terminate()]);
@@ -241,11 +255,11 @@ export class CodeModeExecutions {
   private snapshot(execution: Execution): ExecutionSnapshot {
     const result = execution.result;
     // A cancelling script is still running from the caller's point of view until it has stopped.
-    const status: JobStatus = execution.state === "cancelling" ? "running" : execution.state;
+    const status: JobStatus = execution.fsm.state === "cancelling" ? "running" : execution.fsm.state;
 
     return {
       execution_id: execution.id,
-      running: isActive(execution.state),
+      running: isActive(execution.fsm.state),
       status,
       ...optionalFields(result?.ok ? { result: result.value } : undefined),
       ...optionalFields(result ? {
@@ -285,9 +299,7 @@ export class CodeModeExecutions {
             ? "complete"
             : "fail";
 
-        if (canTransition(EXECUTION_TRANSITIONS, execution.state, event)) {
-          execution.state = transition(EXECUTION_TRANSITIONS, execution.state, event, "CodeModeExecution");
-        }
+        execution.fsm = fsmStepOrStay(EXECUTION_TRANSITIONS, execution.fsm, event);
 
         if (!execution.result.ok) execution.error = execution.result.error.message;
       } finally {
@@ -297,14 +309,11 @@ export class CodeModeExecutions {
       execution.error = error instanceof Error ? error.message : String(error);
       const event: ExecutionEvent = execution.controller.signal.aborted ? "cancelled" : "fail";
 
-      if (canTransition(EXECUTION_TRANSITIONS, execution.state, event)) {
-        execution.state = transition(EXECUTION_TRANSITIONS, execution.state, event, "CodeModeExecution");
-      }
+      execution.fsm = fsmStepOrStay(EXECUTION_TRANSITIONS, execution.fsm, event);
     } finally {
-      if (execution.state !== "completed") recordUnconfirmedExits(execution, await execution.processes.terminate());
-      execution.finishedAt = performance.now();
+      if (execution.fsm.state !== "completed") recordUnconfirmedExits(execution, await execution.processes.terminate());
 
-      if (this.state === "open") {
+      if (this.fsm.state === "open") {
         this.completedIds.add(execution.id);
 
         execution.cleanupTimer = setTimeout(() => {

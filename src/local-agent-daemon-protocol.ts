@@ -724,18 +724,17 @@ function decodeListScope(value: WireInput): LocalAgentWorkspaceScope {
   return decodeWorkspaceScope(value);
 }
 
+const SANDBOX_PROBE_OUTCOMES = ["ok", "denied", "indeterminate", "unknown"] as const;
+
 function decodeSandboxStatus(record: JsonObject | undefined): Pick<LocalAgentDaemonStatus, "sandboxFallback" | "sandboxProbe"> {
   const fallback = record?.sandboxFallback;
   const probe = asRecord(record?.sandboxProbe);
-  const outcome = probe?.outcome;
+  const outcome = SANDBOX_PROBE_OUTCOMES.find((candidate) => candidate === probe?.outcome);
   const at = optionalString(probe?.at);
 
   return {
     ...optionalFields(fallback === "fail" || fallback === "worktree-embedded" ? { sandboxFallback: fallback } : undefined),
-    ...optionalFields(outcome === "ok" || outcome === "denied" || outcome === "indeterminate" || outcome === "unknown"
-      // SAFETY: narrowed by the comparison above.
-      ? { sandboxProbe: { outcome: outcome as "ok" | "denied" | "indeterminate" | "unknown", ...optionalFields(at ? { at } : undefined) } }
-      : undefined),
+    ...optionalFields(outcome ? { sandboxProbe: { outcome, ...optionalFields(at ? { at } : undefined) } } : undefined),
   };
 }
 

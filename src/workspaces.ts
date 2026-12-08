@@ -381,7 +381,7 @@ export class WorkspaceRegistry {
             }
           : undefined,
       ...this.loadSkillsForWorkspace(root),
-      agentProfiles: [],
+      agentProfiles: await loadLocalAgentProfiles(this.config, canonicalRoot),
     };
 
     this.rememberWorkspace(restoredWorkspace);
@@ -466,7 +466,6 @@ export class WorkspaceRegistry {
   async resolvePath(workspace: Workspace, inputPath: string): Promise<string> {
     return resolvePathInsideCanonicalRoot(
       inputPath,
-      workspace.root,
       workspace.root,
       workspace.canonicalRoot,
     );

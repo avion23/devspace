@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { Result } from "better-result";
 import * as z from "zod/v4";
-import { CodeModeExecutions } from "../code-mode-executions.js";
+import { CodeModeExecutions } from "./code-mode-executions.js";
 import { loadConfig } from "../config.js";
 import type { LocalAgentTurnEvents, LocalAgentWaitResult } from "../local-agent-manager.js";
 import type { LocalAgentRecord, LocalAgentWorkspaceScope } from "../local-agent-store.js";
@@ -19,7 +19,7 @@ import { registerWritePlaneTools } from "../write-plane/register.js";
 import { AgentBridge, type AgentClientLike } from "./agent-bridge.js";
 import { CodeModeRegistry } from "./code-registry.js";
 import { JobCoordinator } from "./job-coordinator.js";
-import { QueryRunner } from "./query-runner.js";
+import { MAX_QUEUED_QUERIES, MAX_RUNNING_QUERIES, QueryRunner } from "./query-runner.js";
 
 function testWorkspace(root: string): Workspace {
   return {
@@ -159,6 +159,88 @@ test("QueryRunner runs read-only scripts synchronously and blocks access to muta
 
   assert.equal(blocked.status, "failed");
   assert.equal(mutatorCalled, false);
+});
+
+test("QueryRunner admits a bounded number of sandboxes; queued queries leave on abort or timeout without leaking a slot", async () => {
+  const registry = new CodeModeRegistry();
+  let holding = 0;
+  let release = (): void => undefined;
+  let markAllHolding = (): void => undefined;
+
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+
+  const allHolding = new Promise<void>((resolve) => {
+    markAllHolding = resolve;
+  });
+
+  registry.registrationTarget.registerTool(
+    "hold",
+    {
+      description: "Blocks until the test releases it.",
+      inputSchema: { workspace_id: z.string() },
+      outputSchema: { result: z.string() },
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      if (++holding === MAX_RUNNING_QUERIES) markAllHolding();
+
+      await held;
+
+      return { content: [textBlock("released")], structuredContent: { result: "released" } };
+    },
+  );
+
+  const runner = new QueryRunner({ defaultYieldMs: 30_000, maxYieldMs: 30_000 });
+  const holdScript = "return (await tools.hold({})).result;";
+  const running = Array.from({ length: MAX_RUNNING_QUERIES }, () => runner.run(registry, "ws", holdScript));
+
+  await allHolding;
+  assert.deepEqual(runner.admissionSnapshot(), { active: MAX_RUNNING_QUERIES, queued: 0, rejected: 0 });
+
+  // A queued query whose caller goes away leaves the queue at once.
+  const abandoned = new AbortController();
+  const abandonedQuery = runner.run(registry, "ws", holdScript, { signal: abandoned.signal });
+
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(runner.admissionSnapshot().queued, 1);
+  abandoned.abort();
+  assert.deepEqual(await abandonedQuery, { status: "failed", error: "Query execution aborted." });
+  assert.equal(runner.admissionSnapshot().queued, 0);
+
+  // The timeout covers the wait for a sandbox: a queued query fails at its deadline without ever running.
+  const startedAt = performance.now();
+  const timedOut = await runner.run(registry, "ws", holdScript, { yieldTimeMs: 50 });
+
+  assert.equal(timedOut.status, "failed");
+  assert.match(timedOut.error ?? "", /timed out after 50 ms waiting/);
+  assert.ok(performance.now() - startedAt < 10_000);
+  assert.equal(runner.admissionSnapshot().queued, 0);
+
+  // A full queue is backpressure: the next caller is told to retry instead of waiting unboundedly.
+  const crowd = new AbortController();
+  const crowded = Array.from({ length: MAX_QUEUED_QUERIES }, () => runner.run(registry, "ws", holdScript, { signal: crowd.signal }));
+
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(runner.admissionSnapshot().queued, MAX_QUEUED_QUERIES);
+
+  const overflow = await runner.run(registry, "ws", holdScript);
+
+  assert.equal(overflow.status, "failed");
+  assert.match(overflow.error ?? "", /Retry shortly/);
+  assert.equal(runner.admissionSnapshot().rejected, 1);
+  crowd.abort();
+  assert.ok((await Promise.all(crowded)).every((outcome) => outcome.status === "failed"));
+  assert.equal(holding, MAX_RUNNING_QUERIES, "no queued query ever reached a tool");
+
+  release();
+  assert.ok((await Promise.all(running)).every((outcome) => outcome.status === "completed" && outcome.result === "released"));
+  assert.deepEqual(runner.admissionSnapshot(), { active: 0, queued: 0, rejected: 1 });
+
+  const afterwards = await runner.run(registry, "ws", "return 7;");
+
+  assert.equal(afterwards.result, 7, "every slot was returned");
 });
 
 test("JobCoordinator unifies executions, processes, and lazy agents across list, readLog, wait(any/all), and cancel", async (t) => {

@@ -27,7 +27,7 @@ import {
 import {
   CODE_MODE_MANAGER_TRANSITIONS,
   EXECUTION_TRANSITIONS,
-} from "./code-mode-executions.js";
+} from "./runtime/code-mode-executions.js";
 import { WORKFLOW_RUNNER_TRANSITIONS } from "./workflow-runner.js";
 import { AcpRuntime, CONNECTION_TRANSITIONS as ACP_CONNECTION_TRANSITIONS } from "./local-agent-acp.js";
 import {

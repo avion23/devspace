@@ -163,7 +163,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
     {
       title: "Execute command",
       description: inCodeMode
-        ? "Run a shell command in a workspace with the user's local permissions. Inside execute(), waits synchronously until exit when yield_time_ms is omitted; pass yield_time_ms (e.g. 0) only for background/interactive processes."
+        ? "Run a shell command in a workspace with the user's local permissions. It blocks until the command exits unless yield_time_ms is set. Pass yield_time_ms (for example 0) only for a background or interactive process: it returns a session_id, so return the handle proc_<session_id> from the script, then block on it with wait and read its output with tools.job_log from query, neither of which needs approval."
         : "Run a shell command in a workspace with the user's local permissions. Returns the result when it exits during the yield window, otherwise returns a session_id for write_stdin.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
@@ -274,8 +274,9 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
     "write_stdin",
     {
       title: "Write to process",
-      description:
-        "Poll or write characters to a process returned by exec_command or bash. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C; the process group is killed if it outlives a short grace.",
+      description: inCodeMode
+        ? "Write characters to a process returned by exec_command or bash, or poll it from the same script by omitting chars. Pass \\u0003 to send Ctrl-C; the process group is killed if it outlives a short grace. From a later call, block on proc_<session_id> with wait and read its output with tools.job_log from query instead of polling here through another execute."
+        : "Poll or write characters to a process returned by exec_command or bash. Omit chars or pass an empty string to poll. Pass \\u0003 to send Ctrl-C; the process group is killed if it outlives a short grace.",
       inputSchema: {
         workspace_id: z
           .string()

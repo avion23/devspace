@@ -187,8 +187,20 @@ test("persisted checkout and worktree sessions restore after recreating the regi
   const firstStore = new SqliteWorkspaceStore(stateDir);
   const firstRegistry = new WorkspaceRegistry(context.config, firstStore);
 
+  await mkdir(join(context.root, ".devspace", "agents"), { recursive: true });
+  await writeFile(join(context.root, ".devspace", "agents", "reviewer.md"), [
+    "---",
+    "name: reviewer",
+    "description: Reviews project changes.",
+    "provider: codex",
+    "---",
+    "Review changes.",
+  ].join("\n"));
+
   const checkout = await firstRegistry.openWorkspace(context.root);
   const worktree = await firstRegistry.openWorkspace({ path: gitRoot, mode: "worktree" });
+
+  assert.deepEqual(checkout.workspace.agentProfiles.map((profile) => profile.name), ["reviewer"]);
   firstStore.close();
 
   const secondStore = new SqliteWorkspaceStore(stateDir);
@@ -199,6 +211,11 @@ test("persisted checkout and worktree sessions restore after recreating the regi
     const restoredWorktree = await restoredRegistry.getWorkspace(worktree.workspace.id);
 
     assert.equal(restoredCheckout.root, context.root);
+    assert.deepEqual(
+      restoredCheckout.agentProfiles.map((profile) => profile.name),
+      ["reviewer"],
+      "a workspace restored from the store keeps the project's agent profiles",
+    );
     assert.equal(restoredCheckout.mode, "checkout");
     assert.equal(restoredWorktree.root, worktree.workspace.root);
     assert.equal(restoredWorktree.mode, "worktree");

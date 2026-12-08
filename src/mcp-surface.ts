@@ -45,6 +45,7 @@ import {
 } from "./tool-surfaces/index.js";
 import {
   contentText,
+  ensureToolCallLogged,
   logFailedToolResponse,
   logToolCall,
   resultOutputSchema,
@@ -398,9 +399,7 @@ export function registerMcpSurface(
   codeMode?: CodeModeRuntime,
   workspaceActivityJournal?: WorkspaceActivityJournal,
 ): void {
-  const registrationTarget = trackToolActivity || workspaceActivityJournal
-    ? withObservedToolHandlers(server, { trackToolActivity, workspaceActivityJournal })
-    : server;
+  const registrationTarget = withObservedToolHandlers(server, config, { trackToolActivity, workspaceActivityJournal });
 
   // In Code Mode the workspace tools are collected for scripts instead of being exposed to the host.
   const internalTarget = codeMode?.registry.registrationTarget ?? registrationTarget;
@@ -899,8 +898,18 @@ export function registerMcpSurface(
   }
 }
 
+const workspaceScopedArgumentsSchema = z.object({ workspace_id: z.string() }).passthrough();
+
+const toolErrorResultSchema = z.object({ isError: z.literal(true) }).passthrough();
+
+/**
+ * Wraps every host-facing tool handler so that each call is tracked for shutdown, journaled when
+ * activity capture is on, and always leaves a `tool_call` log event, whether or not the handler
+ * got far enough to log one itself.
+ */
 function withObservedToolHandlers(
   server: McpRegistrationTarget,
+  config: ServerConfig,
   options: {
     trackToolActivity?: TrackToolActivity;
     workspaceActivityJournal?: WorkspaceActivityJournal;
@@ -928,9 +937,14 @@ function withObservedToolHandlers(
               })
             : operation;
 
-          return options.trackToolActivity
-            ? options.trackToolActivity(observedOperation)
-            : observedOperation();
+          const scoped = workspaceScopedArgumentsSchema.safeParse(handlerArgs[0]);
+
+          return ensureToolCallLogged(
+            config,
+            { tool: toolName, ...optionalFields(scoped.success ? { workspaceId: scoped.data.workspace_id } : undefined) },
+            () => (options.trackToolActivity ? options.trackToolActivity(observedOperation) : observedOperation()),
+            (result) => toolErrorResultSchema.safeParse(result).success,
+          );
         },
       );
     }) as McpRegistrationTarget["registerTool"],

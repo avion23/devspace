@@ -1,4 +1,4 @@
-import { CodeModeExecutions } from "../code-mode-executions.js";
+import { CodeModeExecutions } from "./code-mode-executions.js";
 import type { ServerConfig } from "../config.js";
 import type { LocalAgentProviderStatus } from "../local-agent-catalog.js";
 import type { ProcessSessionManager } from "../process-sessions.js";

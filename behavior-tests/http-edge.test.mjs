@@ -50,12 +50,12 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   const healthBody = await health.json();
   assert.equal(healthBody.ok, true);
   assert.equal(healthBody.name, "devspace");
-  assert.equal(typeof healthBody.version, "string");
-  assert.ok(healthBody.version.length > 0);
-  assert.equal(typeof healthBody.revision, "string");
-  assert.ok(healthBody.revision.length > 0);
+  // assert.match rejects anything but a string, so these also prove the type.
+  assert.match(healthBody.version, /\S/);
+  assert.match(healthBody.revision, /\S/);
 
   const discoveryOffset = server.output.length;
+
   const discovery = await fetch(`${server.url}/.well-known/oauth-authorization-server`, {
     headers: { Referer: "https://a.example/x?code=secret" },
   });
@@ -65,10 +65,12 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   await discovery.json();
   await waitForOutput(server, discoveryOffset, '"path":"/.well-known/oauth-authorization-server"');
   assert.doesNotMatch(server.output.slice(healthOffset), /"path":"\/healthz"/);
+
   const discoveryLogLine = server.output
     .slice(discoveryOffset)
     .split("\n")
     .find((line) => line.includes('"event":"http_request"') && line.includes('"path":"/.well-known/oauth-authorization-server"'));
+
   assert.ok(discoveryLogLine);
   const discoveryLog = JSON.parse(discoveryLogLine);
   assert.equal(discoveryLog.level, "info");
@@ -130,6 +132,7 @@ test("HTTP edge limits, errors, headers, UI routing and request logs are hardene
   assertSecurityHeaders(oversizedInvalidBearer);
 
   const oversizedRegisterPayload = JSON.stringify({ client_name: "x".repeat(32 * 1024) });
+
   const oversizedRegister = await new Promise((resolve, reject) => {
     const req = request(`${server.url}/register`, {
       method: "POST",
@@ -426,7 +429,6 @@ async function getAccessToken(server) {
     resource,
     state: "http-edge-test",
     scope: "devspace",
-    state: "http-edge-test",
   });
   const authorizationPage = await fetch(authorizationPageUrl);
   assert.equal(authorizationPage.status, 200);
@@ -468,6 +470,7 @@ async function getAccessToken(server) {
     },
     body: new URLSearchParams(baseAuthorizeFields),
   });
+
   assert.equal(missingNonceAuthorization.status, 400);
   assertSecurityHeaders(missingNonceAuthorization);
 
@@ -483,6 +486,7 @@ async function getAccessToken(server) {
       consent_nonce: "wrong-consent-nonce",
     }),
   });
+
   assert.equal(wrongNonceAuthorization.status, 400);
   assertSecurityHeaders(wrongNonceAuthorization);
 
@@ -498,6 +502,7 @@ async function getAccessToken(server) {
       consent_nonce: consentNonce,
     }),
   });
+
   assert.equal(crossOriginAuthorization.status, 403);
   assertSecurityHeaders(crossOriginAuthorization);
 
@@ -559,7 +564,7 @@ async function waitForOutput(server, offset, needle) {
 }
 
 function assertSecurityHeaders(response) {
-  const getHeader = (name) => typeof response.headers.get === "function"
+  const getHeader = (name) => response.headers instanceof Headers
     ? response.headers.get(name)
     : response.headers[name.toLowerCase()];
 

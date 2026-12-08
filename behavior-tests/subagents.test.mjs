@@ -20,15 +20,18 @@ import { blockedModelReason, CODEX_DEFAULT_EFFORT, CODEX_DEFAULT_MODEL } from ".
 async function tempDir(t, prefix = "devspace-subagents-") {
   const dir = await mkdtemp(join(tmpdir(), prefix));
   t.after(() => rm(dir, { recursive: true, force: true }));
+
   return dir;
 }
 
 function managerFixture(t, root, providers = [{ id: "codex", driver: "codex", enabled: true }]) {
   const inputs = [];
+
   const runtime = {
     provider: "codex",
     async run(input, callbacks) {
       inputs.push(input);
+
       if (input.prompt.includes("unsandboxed")) {
         await callbacks?.onSandboxFallback?.({
           provider: "codex",
@@ -36,12 +39,14 @@ function managerFixture(t, root, providers = [{ id: "codex", driver: "codex", en
           metadata: { sandbox: "full-access", warnings: ["Codex is running WITHOUT an OS sandbox."] },
         });
       }
+
       return Result.ok({ provider: "codex", providerSessionId: "thread_1", finalResponse: "done", items: [] });
     },
     releaseSession: async () => undefined,
     isAlive: () => true,
     close: async () => undefined,
   };
+
   const driver = {
     providerInstanceId: "codex",
     provider: "codex",
@@ -55,6 +60,7 @@ function managerFixture(t, root, providers = [{ id: "codex", driver: "codex", en
     },
     createRuntime: async () => Result.ok(runtime),
   };
+
   const manager = new LocalAgentManager({
     store: new LocalAgentStore(join(root, "state")),
     drivers: [driver],
@@ -63,13 +69,17 @@ function managerFixture(t, root, providers = [{ id: "codex", driver: "codex", en
     allowedRoots: [root],
     subagents: { enabled: true, instructions: "on-demand", providers },
   });
+
   t.after(() => manager.close());
+
   return { manager, inputs, scope: { workspaceId: "ws_1", workspaceRoot: root } };
 }
 
 test("model policy refuses Terra and gpt below 5.6", () => {
   assert.equal(blockedModelReason("gpt-5.6-terra"), "blocked");
+
   for (const model of ["gpt-5.5", "gpt-5", "openai/gpt-4.1"]) assert.equal(blockedModelReason(model), "below-minimum", model);
+
   for (const model of ["gpt-5.6-luna", "gpt-6.1-sol", "o3", "claude-opus"]) assert.equal(blockedModelReason(model), undefined, model);
 });
 
@@ -115,9 +125,11 @@ test("Codex sandbox resolution: full-access mode, probe, fallback and confinemen
   await mkdir(join(worktreeRoot, "wt"), { recursive: true });
   const denied = async () => ({ outcome: "denied", code: 1, stderr: "unshare: write failed: Operation not permitted" });
   const write = { workspaceRoot: join(worktreeRoot, "wt"), writeMode: "allowed" };
+
   const outcome = async (input, options) => {
     try {
       const resolved = await resolveCodexSandbox(input, options);
+
       return `${resolved.sandbox}${resolved.metadata ? `/${resolved.metadata.sandbox}` : ""}`;
     } catch (error) {
       return `${error.code}/${error.stage}/fallback=${error.fallbackAvailable}/retryable=${error.retryable}`;
@@ -126,6 +138,7 @@ test("Codex sandbox resolution: full-access mode, probe, fallback and confinemen
 
   assert.equal(await outcome(write, { mode: "full-access" }), "danger-full-access/full-access");
   assert.equal(await outcome(write, { probe: async () => ({ outcome: "ok" }) }), "workspace-write");
+
   if (process.platform !== "linux") return;
   assert.equal(await outcome(write, { probe: denied }), "SANDBOX_UNAVAILABLE/probe/fallback=true/retryable=false");
   assert.equal(await outcome(write, { probe: async () => ({ outcome: "indeterminate", reason: "timeout" }) }), "SANDBOX_UNAVAILABLE/probe/fallback=false/retryable=true");
@@ -140,6 +153,7 @@ test("sandbox settings are codex-only config", () => {
     sandboxFallback: "worktree-embedded",
     providers: [{ id: "codex", enabled: true, sandboxMode: "full-access" }],
   });
+
   assert.equal(parsed.sandboxFallback, "worktree-embedded");
   assert.equal(parsed.providers[0].sandboxMode, "full-access");
   assert.throws(() => parseSubagentsConfig({ enabled: true, providers: [{ id: "claude", enabled: true, sandboxMode: "full-access" }] }), /codex providers only/);
@@ -170,9 +184,11 @@ test("a fork r22 database (sandbox migrations recorded as 7 and 8) opens and kee
       '{"sandbox":"full-access","warnings":["w"]}', null, null, null, null, 'true', '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z', '2026-10-01T00:00:00.000Z');
   `);
   const names = ["workspace-state", "oauth-state", "local-agent-sessions", "workspace-conversation-bindings", "local-agent-structured-errors", "local-agent-effort-rename", "local-agent-sandbox-metadata", "local-agent-sandbox-exposure"];
+
   for (const [index, name] of names.entries()) {
     sqlite.prepare("insert into devspace_schema_migrations values (?, ?, ?)").run(index + 1, name, "2026-10-01T00:00:00.000Z");
   }
+
   sqlite.close();
 
   const store = new LocalAgentStore(legacyDir);

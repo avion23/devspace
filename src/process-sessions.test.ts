@@ -630,3 +630,47 @@ function createManager(t: TestContext): ProcessSessionManager {
 
   return manager;
 }
+
+test("a command that cannot be spawned leaves no session and no log file behind", async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), "devspace-process-spawn-failure-"));
+  const manager = new ProcessSessionManager({ logDir });
+
+  t.after(async () => {
+    await manager.shutdown();
+    rmSync(logDir, { recursive: true, force: true });
+  });
+
+  // A NUL byte makes spawn itself throw, after the session log stream has been created.
+  await assert.rejects(manager.start({ workspaceId: "ws", command: "echo \0", cwd: logDir }));
+
+  // The log stream opens its file asynchronously; give it time to finish before looking.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.deepEqual(readdirSync(logDir), []);
+  assert.deepEqual(manager.listOwned("ws"), []);
+});
+
+test("a session that received its command on stdin rejects input without being killed", { skip: process.platform === "win32" }, async (t) => {
+  const manager = new ProcessSessionManager();
+
+  t.after(async () => manager.shutdown());
+
+  const started = await manager.start({
+    workspaceId: "ws",
+    command: "sleep 0.5; echo survived",
+    cwd: tmpdir(),
+    yieldTimeMs: 0,
+    shellConfig: { shell: "/bin/sh", args: ["-s"], commandTransport: "stdin" },
+  });
+
+  assert.equal(started.running, true);
+
+  await assert.rejects(
+    manager.write({ workspaceId: "ws", sessionId: started.sessionId!, chars: "y\n", yieldTimeMs: 0 }),
+    /received its command on stdin.*cannot take input/,
+  );
+
+  const finished = await manager.write({ workspaceId: "ws", sessionId: started.sessionId!, yieldTimeMs: 10_000 });
+
+  assert.equal(finished.exitCode, 0);
+  assert.match(finished.output, /survived/);
+});

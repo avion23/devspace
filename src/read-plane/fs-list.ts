@@ -43,7 +43,8 @@ interface PendingDir {
  *
  * Traversal is breadth-first, so a truncated listing still shows every shallow entry
  * before any deeper one instead of exhausting the budget inside the first subtree.
- * Work is bounded by `maxEntries` plus the size of the directories actually read.
+ * Work is bounded by `maxEntries` plus the size of the directories actually read, and
+ * stops before the next directory read once `signal` aborts.
  *
  * Returned `root` is relative to the workspace root (`"."` when listing the root),
  * and `entries` are lexicographically sorted POSIX paths relative to `root` with
@@ -53,7 +54,10 @@ export async function listFilesTool(
   workspace: Workspace,
   workspaces: WorkspaceRegistry,
   input?: ListFilesInput,
+  signal?: AbortSignal,
 ): Promise<ListFilesResult> {
+  if (signal?.aborted) throw listAbortedError();
+
   const requestedPath = input?.path ?? ".";
   const maxDepth = resolveBoundedInt(input?.maxDepth, "max_depth", LIST_DEPTH_BOUNDS);
   const maxEntries = resolveBoundedInt(input?.maxEntries, "max_entries", LIST_ENTRY_BOUNDS);
@@ -77,6 +81,8 @@ export async function listFilesTool(
     const nextLevel: PendingDir[] = [];
 
     for (const dir of level) {
+      if (signal?.aborted) throw listAbortedError();
+
       const children = await readListedDir(dir.canonicalPath, workspace.canonicalRoot, includeName, depth === 1);
 
       for (const child of children) {
@@ -114,6 +120,10 @@ export async function listFilesTool(
     entries,
     truncated,
   };
+}
+
+function listAbortedError(): Error {
+  return new Error("Listing aborted.");
 }
 
 /** The requested directory must be readable; an unreadable or vanished subdirectory is listed but not descended. */

@@ -67,6 +67,7 @@ import {
   getToolSurface,
   type ToolSurfaceName,
 } from "./tool-surfaces/index.js";
+import { logRejectedToolCall } from "./tool-surfaces/shared.js";
 
 export { createMcpServer };
 
@@ -237,6 +238,7 @@ export function createServer(
     const adapter = createModernMcpServerAdapter(
       mcpServerInfo(),
       { instructions: serverInstructions(config, toolSurface) },
+      (toolName, detail) => logRejectedToolCall(config, toolName, detail),
     );
 
     bind(adapter.registrationTarget);

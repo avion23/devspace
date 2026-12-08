@@ -25,7 +25,6 @@ import type {
   LocalAgentRunResult,
   LocalAgentRuntime,
   LocalAgentRuntimeContext,
-  LocalAgentSandboxFallbackEvent,
   LocalAgentSandboxMetadata,
   LocalAgentWriteMode,
   LocalAgentModel,

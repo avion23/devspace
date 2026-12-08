@@ -200,7 +200,7 @@ function registerShellTool(context: ToolRegistrationContext): void {
   const maxTimeoutSeconds = config.processes.maxCommandTimeoutSeconds;
 
   const description = inCodeMode
-    ? "Run a bash command in a workspace with the user's local permissions. Inside execute(), runs synchronously until exit (up to timeout) unless yield_time_ms is set. Pass yield_time_ms (e.g. 0) only for background/interactive processes, then poll with write_stdin."
+    ? "Run a bash command in a workspace with the user's local permissions. It blocks until the command exits (up to timeout) unless yield_time_ms is set. Pass yield_time_ms (for example 0) only for a background or interactive process: it returns a session_id, so return the handle proc_<session_id> from the script, then block on it with wait and read its output with tools.job_log from query, neither of which needs approval."
     : `Run a bash command in a workspace with the user's local permissions. Returns within ${defaultExecSeconds} seconds by default (max ${maxYieldSeconds} seconds via yield_time_ms) with the output and exit status, or running=true and a session_id: poll it with write_stdin (send \\u0003 to cancel) instead of rerunning the command. The timeout is the execution deadline across all polls, not an HTTP wait.`;
 
   server.registerTool(

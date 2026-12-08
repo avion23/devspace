@@ -31,6 +31,98 @@ export function concurrencyLimiter(max: number): <T>(task: () => Promise<T>) => 
   };
 }
 
+/** Why an `AdmissionGate` turned a caller away instead of admitting it. */
+export class AdmissionRejectedError extends Error {
+  constructor(readonly reason: "queue_full" | "aborted", message: string) {
+    super(message);
+    this.name = "AdmissionRejectedError";
+  }
+}
+
+/** Occupancy of an `AdmissionGate`, plus how many callers it has turned away because its queue was full. */
+export interface AdmissionSnapshot {
+  readonly active: number;
+  readonly queued: number;
+  readonly rejected: number;
+}
+
+/**
+ * Bounded admission for a scarce resource: at most `maxActive` holders, at most `maxQueued`
+ * waiters in arrival order. A full queue is backpressure, not buffering: the caller is rejected
+ * at once and counted. A waiter whose `signal` aborts leaves the queue immediately, so an
+ * abandoned caller can neither hold nor later receive a slot.
+ */
+export class AdmissionGate {
+  private active = 0;
+  private rejected = 0;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(private readonly maxActive: number, private readonly maxQueued: number) {
+    if (!Number.isSafeInteger(maxActive) || maxActive < 1 || !Number.isSafeInteger(maxQueued) || maxQueued < 0) {
+      throw new RangeError(`Admission bounds must be integers with maxActive >= 1 and maxQueued >= 0; received ${maxActive}, ${maxQueued}.`);
+    }
+  }
+
+  snapshot(): AdmissionSnapshot {
+    return { active: this.active, queued: this.waiters.length, rejected: this.rejected };
+  }
+
+  /**
+   * Resolves with the slot's release function, which is idempotent and hands the slot straight
+   * to the next waiter. Rejects with `AdmissionRejectedError` when the queue is full or `signal`
+   * aborts before a slot is free.
+   */
+  async acquire(signal: AbortSignal): Promise<() => void> {
+    if (signal.aborted) throw new AdmissionRejectedError("aborted", "Aborted before a slot was free.");
+
+    if (this.active < this.maxActive) {
+      this.active++;
+
+      return this.releaser();
+    }
+
+    if (this.waiters.length >= this.maxQueued) {
+      this.rejected++;
+
+      throw new AdmissionRejectedError("queue_full", `All ${this.maxActive} slots are busy and ${this.maxQueued} callers are already waiting.`);
+    }
+
+    return new Promise<() => void>((resolve, reject) => {
+      const onAbort = (): void => {
+        const position = this.waiters.indexOf(admit);
+
+        if (position >= 0) this.waiters.splice(position, 1);
+
+        reject(new AdmissionRejectedError("aborted", "Aborted before a slot was free."));
+      };
+
+      // The releasing holder transfers its slot: `active` stays unchanged across the hand-off.
+      const admit = (): void => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(this.releaser());
+      };
+
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.waiters.push(admit);
+    });
+  }
+
+  private releaser(): () => void {
+    let held = true;
+
+    return () => {
+      if (!held) return;
+
+      held = false;
+
+      const next = this.waiters.shift();
+
+      if (next) next();
+      else this.active--;
+    };
+  }
+}
+
 /**
  * Per-script admission gate shared by `query` and `execute`: rejects the call that would
  * exceed `MAX_CODE_MODE_CALLS`, queues beyond `MAX_CODE_MODE_CONCURRENT_CALLS`, and refuses

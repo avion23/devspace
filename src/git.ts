@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import * as z from "zod/v4";
 import { childProcessEnvironment, GIT_AMBIENT_ENVIRONMENT_KEYS } from "./child-environment.js";
-import type { WireInput } from "./json-value.js";
+import { optionalFields, type WireInput } from "./json-value.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -59,11 +59,15 @@ export function validateGitRefInput(value: string, label: string): void {
   }
 }
 
+/** Runs one bounded git command. Aborting `options.signal` terminates the git process at once. */
 export async function git(
   cwd: string,
   args: string[],
-  options: { env?: NodeJS.ProcessEnv; maxBuffer?: number; timeoutMs?: number } = {},
+  options: { env?: NodeJS.ProcessEnv; maxBuffer?: number; timeoutMs?: number; signal?: AbortSignal } = {},
 ): Promise<GitCommandResult> {
+  // Checked here so an already-abandoned call never spawns a process.
+  if (options.signal?.aborted) throw new Error(`git ${args.join(" ")} aborted`);
+
   const timeoutMs = options.timeoutMs ?? gitCommandTimeoutMs(args[0]);
   const baseEnv = options.env ? { ...process.env, ...options.env } : process.env;
 
@@ -80,10 +84,13 @@ export async function git(
       maxBuffer: options.maxBuffer ?? 10 * 1024 * 1024,
       timeout: timeoutMs,
       killSignal: "SIGTERM",
+      ...optionalFields(options.signal ? { signal: options.signal } : undefined),
     });
 
     return { stdout, stderr };
   } catch (error) {
+    if (options.signal?.aborted) throw new Error(`git ${args.join(" ")} aborted`, { cause: error });
+
     const parsed = execErrorSchema.safeParse(error);
 
     if (parsed.success && parsed.data.killed === true) {

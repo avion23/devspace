@@ -44,12 +44,18 @@ export function blockedModelMessage(model: string | undefined): string {
   return `Model '${model}' is blocked by DevSpace policy. Use gpt-5.6 or newer models, e.g. ${CODEX_DEFAULT_MODEL} with ${CODEX_DEFAULT_EFFORT} effort.`;
 }
 
+/** Model and effort passed to a driver; a field left unset keeps that driver's own default. */
+export interface LocalAgentSettings {
+  model?: string;
+  effort?: string;
+}
+
 /** Fills Codex's unset model and effort with the DevSpace defaults; other drivers keep their own defaults. */
 export function resolveLocalAgentSettings(
   driver: LocalAgentDriverKind,
   model: string | undefined,
   effort: string | undefined,
-): { model?: string; effort?: string } {
+): LocalAgentSettings {
   if (driver !== "codex") return { ...optionalFields(model ? { model } : undefined), ...optionalFields(effort ? { effort } : undefined) };
 
   return { model: model ?? CODEX_DEFAULT_MODEL, effort: effort ?? CODEX_DEFAULT_EFFORT };

@@ -11,7 +11,6 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import * as z from "zod/v4";
-import { CodeModeExecutions } from "./code-mode-executions.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import {
   canonicalHandleKey,
@@ -26,14 +25,27 @@ import {
   type JobKind,
 } from "./core/handles.js";
 import { budgetTextOutput, decodeUtf8FromOffset, truncateChars } from "./core/output-budget.js";
+import {
+  fsmReplay,
+  fsmStart,
+  fsmStep,
+  fsmStepOrStay,
+  InvalidTransitionError,
+  type TransitionTable,
+} from "./fsm.js";
 import { git } from "./git.js";
 import type { JsonObject } from "./json-value.js";
 import { codeModeServerInstructions, codeModeWorkspaceGuidance } from "./mcp-surface.js";
 import type { McpRegistrationTarget } from "./mcp-modern-server.js";
 import { registerCqrsTools } from "./mcp/cqrs-tools.js";
-import { ProcessSessionManager } from "./process-sessions.js";
+import { PROCESS_SESSION_TRANSITIONS, ProcessSessionManager, type ProcessSessionEvent } from "./process-sessions.js";
 import { registerReadPlaneTools } from "./read-plane/register.js";
 import { AgentBridge } from "./runtime/agent-bridge.js";
+import {
+  CODE_MODE_MANAGER_TRANSITIONS,
+  CodeModeExecutions,
+  EXECUTION_TRANSITIONS,
+} from "./runtime/code-mode-executions.js";
 import { CodeModeRegistry } from "./runtime/code-registry.js";
 import { JobCoordinator } from "./runtime/job-coordinator.js";
 import { QueryRunner } from "./runtime/query-runner.js";
@@ -56,7 +68,7 @@ const LAYER_RANK = new Map([
 ]);
 
 /** Root-level modules that belong to the runtime layer's dependency graph. */
-const RUNTIME_ROOT_MODULES = ["code-mode-executions.ts", "process-sessions.ts"];
+const RUNTIME_ROOT_MODULES = ["process-sessions.ts"];
 
 /** Host edges: only the composition root may know them. */
 const EDGE_MODULES = ["mcp-surface.ts", "server.ts"];
@@ -190,6 +202,47 @@ test("law: core stays a leaf — its run-time dependencies outside core are a fi
   }
 
   assert.deepEqual([...valueDependencies].sort(), [...CORE_VALUE_DEPENDENCIES].sort());
+});
+
+test("law: no layer reaches back into itself through a root-level module", () => {
+  // A root-level module sits below every layer but core. If one imported runtime, a plane or mcp,
+  // a layer importing it would depend upward through it — the inversion the layer ranks forbid.
+  const rootModules = new Set<string>();
+  const pending = LAYERED_FILES.map((file) => file);
+  const seen = new Set<string>();
+  const violations: string[] = [];
+
+  while (pending.length > 0) {
+    const file = pending.pop()!;
+
+    if (seen.has(file)) continue;
+
+    seen.add(file);
+
+    const fromId = relative(SRC_DIR, file).split(sep).join("/");
+    const fromRoot = layerOf(fromId) === undefined;
+
+    for (const { specifier } of importsOf(file)) {
+      if (!specifier.startsWith(".")) continue;
+
+      const targetId = moduleId(file, specifier);
+      const targetLayer = layerOf(targetId);
+
+      if (fromRoot && targetLayer !== undefined && targetLayer !== "core") {
+        violations.push(`${fromId} is imported by a layer but imports ${targetId} (${targetLayer})`);
+      }
+
+      // Follow root-level TypeScript modules only; layers are covered by the rank law above.
+      if (targetLayer === undefined && targetId.endsWith(".ts") && !targetId.includes("/")) {
+        rootModules.add(targetId);
+        pending.push(join(SRC_DIR, targetId));
+      }
+    }
+  }
+
+  assert.deepEqual(violations, []);
+  assert.ok(rootModules.has("process-sessions.ts") && rootModules.has("json-value.ts"), "the scan followed root-level modules");
+  assert.ok(!rootModules.has("code-mode-executions.ts"), "script executions live in the runtime layer");
 });
 
 test("law: the module graph of the Code Mode layers has no import cycle", () => {
@@ -665,4 +718,135 @@ test("law: model-facing guidance defaults to query, batches mutations into one e
     + codeModeWorkspaceGuidance(withoutAgents.config, { query: "", executeOnly: "" });
 
   assert.doesNotMatch(plainText, /agent_run|workflow_run|subagent/);
+});
+
+// --- Law 6: module lifecycles are deterministic, replayable state machines that fail closed -----
+
+/**
+ * Certifies one transition table against the FSM contract. `events` must be the table's whole
+ * event alphabet; the law checks that against the table so a new event cannot go untested.
+ */
+function assertFsmLaws<S extends string, E extends string>(
+  machine: string,
+  table: TransitionTable<S, E>,
+  initial: S,
+  events: readonly E[],
+): void {
+  const states = Object.keys(table);
+  const listedEvents = new Set(Object.values<Readonly<Partial<Record<E, S>>>>(table).flatMap((row) => Object.keys(row)));
+
+  assert.deepEqual([...listedEvents].sort(), [...events].sort(), `${machine}: the law covers the whole event alphabet`);
+
+  // 1. Fail closed and pure: every (state, event) pair either is listed or throws, and never mutates its input.
+  for (const [state, row] of Object.entries<Readonly<Partial<Record<E, S>>>>(table)) {
+    for (const event of events) {
+      // SAFETY: `state` is a key of `table`, whose keys are exactly S.
+      const before = fsmStart<S, E>(state as S);
+      const next = row[event];
+
+      if (next === undefined) {
+        assert.throws(() => fsmStep(table, before, event, machine), InvalidTransitionError, `${machine}: ${state} + ${event} is illegal`);
+        assert.equal(fsmStepOrStay(table, before, event), before, `${machine}: ${state} ignores ${event} explicitly`);
+      } else {
+        assert.deepEqual(fsmStep(table, before, event, machine), { state: next, transitions: 1, lastEvent: event });
+        assert.ok(states.includes(next), `${machine}: ${state} + ${event} leads to a declared state`);
+      }
+
+      assert.deepEqual(before, { state, transitions: 0, lastEvent: undefined }, "a step never mutates the snapshot it was given");
+      assert.ok(Object.isFrozen(before));
+    }
+  }
+
+  // 2. Replay determinism: the same event log yields the identical snapshot sequence, and the
+  //    transition counter is monotonic, advancing by exactly one per applied event.
+  const random = prng(0xf5a + machine.length);
+
+  for (let round = 0; round < 200; round++) {
+    const log = Array.from({ length: 1 + Math.floor(random() * 12) }, () => events[Math.floor(random() * events.length)]!);
+    const trace = fsmReplay(table, initial, log);
+
+    assert.deepEqual(fsmReplay(table, initial, log), trace, `${machine}: replaying ${log.join(",")} is deterministic`);
+    assert.equal(trace.length, log.length + 1);
+
+    for (let index = 0; index < log.length; index++) {
+      const before = trace[index]!;
+      const after = trace[index + 1]!;
+      const applied = table[before.state][log[index]!] !== undefined;
+
+      assert.equal(after.transitions, before.transitions + (applied ? 1 : 0));
+      assert.equal(after === before, !applied, "an ignored event leaves the published snapshot untouched");
+
+      if (applied) assert.equal(after.lastEvent, log[index]);
+    }
+  }
+
+  // 3. No dead state and no trap: every state is reachable from the initial one, and every state can reach a terminal one.
+  const reachable = new Set<string>([initial]);
+  const frontier: string[] = [initial];
+
+  while (frontier.length > 0) {
+    // SAFETY: only keys of `table` are ever pushed onto the frontier.
+    for (const next of Object.values<S | undefined>(table[frontier.pop() as S])) {
+      if (next !== undefined && !reachable.has(next)) {
+        reachable.add(next);
+        frontier.push(next);
+      }
+    }
+  }
+
+  assert.deepEqual([...reachable].sort(), [...states].sort(), `${machine}: every state is reachable`);
+
+  const canFinish = new Set(Object.entries<Readonly<Partial<Record<E, S>>>>(table).flatMap(([state, row]) => (Object.keys(row).length === 0 ? [state] : [])));
+
+  assert.ok(canFinish.size > 0, `${machine}: has a terminal state`);
+
+  for (let pass = 0; pass < states.length; pass++) {
+    for (const [state, row] of Object.entries<Readonly<Partial<Record<E, S>>>>(table)) {
+      if (Object.values<S | undefined>(row).some((next) => next !== undefined && canFinish.has(next))) canFinish.add(state);
+    }
+  }
+
+  assert.deepEqual([...canFinish].sort(), [...states].sort(), `${machine}: every state can reach a terminal state`);
+}
+
+test("law: every lifecycle table replays deterministically, counts transitions monotonically and fails closed", () => {
+  assertFsmLaws("ProcessSession", PROCESS_SESSION_TRANSITIONS, "spawning", ["spawned", "stop", "exited", "fail", "log_flushed", "spawn_failed"]);
+  assertFsmLaws("CodeModeExecution", EXECUTION_TRANSITIONS, "running", ["cancel", "complete", "fail", "cancelled"]);
+  assertFsmLaws("CodeModeManager", CODE_MODE_MANAGER_TRANSITIONS, "open", ["close"]);
+
+  // Controls: the law itself must reject a table with an unreachable state, a trap, or an untested event.
+  assert.throws(() => assertFsmLaws<"idle" | "orphan" | "done", "go">("Unreachable", { idle: { go: "done" }, orphan: { go: "done" }, done: {} }, "idle", ["go"]), /every state is reachable/);
+  assert.throws(() => assertFsmLaws("Trap", { idle: { go: "stuck" }, stuck: { go: "stuck" } }, "idle", ["go"]), /terminal state/);
+  assert.throws(() => assertFsmLaws<"idle" | "done", "go" | "halt">("Untested", { idle: { go: "done", halt: "done" }, done: {} }, "idle", ["go"]), /whole event alphabet/);
+});
+
+test("law: a live process session publishes exactly the snapshot its event log replays to", async (t) => {
+  const logDir = await mkdtemp(join(tmpdir(), "devspace-laws-fsm-"));
+  const processes = new ProcessSessionManager({ logDir });
+
+  t.after(async () => {
+    await processes.shutdown();
+    await rm(logDir, { recursive: true, force: true });
+  });
+
+  const replayed = (events: readonly ProcessSessionEvent[]) => fsmReplay(PROCESS_SESSION_TRANSITIONS, "spawning", events).at(-1);
+
+  const finishing = await processes.start({ workspaceId: "ws", command: "sleep 0.2", cwd: logDir, yieldTimeMs: 0 });
+
+  assert.deepEqual(processes.introspect("ws", finishing.sessionId!), replayed(["spawned"]));
+  assert.equal((await processes.waitOwned("ws", finishing.sessionId!, 20_000)).status, "completed");
+  assert.deepEqual(processes.introspect("ws", finishing.sessionId!), replayed(["spawned", "exited", "log_flushed"]));
+
+  const stopped = await processes.start({ workspaceId: "ws", command: "sleep 30", cwd: logDir, yieldTimeMs: 0 });
+
+  processes.terminate("ws", stopped.sessionId!);
+  assert.deepEqual(processes.introspect("ws", stopped.sessionId!), replayed(["spawned", "stop"]));
+  assert.equal((await processes.waitOwned("ws", stopped.sessionId!, 20_000)).status, "cancelled");
+  assert.deepEqual(processes.introspect("ws", stopped.sessionId!), replayed(["spawned", "stop", "exited", "log_flushed"]));
+
+  const timedOut = await processes.start({ workspaceId: "ws", command: "sleep 30", cwd: logDir, yieldTimeMs: 0, timeoutSeconds: 0.2 });
+  const summary = await processes.waitOwned("ws", timedOut.sessionId!, 20_000);
+
+  assert.deepEqual([summary.status, summary.timedOut], ["failed", true], "a deadline stop is reported as a timeout, not a cancellation");
+  assert.throws(() => processes.introspect("ws", timedOut.sessionId!, "someone-else"), /does not exist for this caller/);
 });

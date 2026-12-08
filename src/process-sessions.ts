@@ -10,7 +10,7 @@ import { errorCode } from "./core/error-code.js";
 import type { JobStatus } from "./core/job-types.js";
 import { decodeUtf8FromOffset } from "./core/output-budget.js";
 import { settleWithin } from "./core/wait-window.js";
-import { canTransition, transition, type TransitionTable } from "./fsm.js";
+import { canTransition, fsmStart, fsmStep, fsmStepOrStay, type FsmSnapshot, type TransitionTable } from "./fsm.js";
 import { childProcessEnvironment } from "./child-environment.js";
 
 export type ProcessSessionState =
@@ -168,7 +168,8 @@ function tailCharacters(text: string, maxCharacters: number): string {
 }
 
 interface ManagedProcess {
-  write(data: string): void;
+  /** Absent when the process cannot take input: its stdin was closed after delivering the command. */
+  write?(data: string): void;
   kill(signal?: NodeJS.Signals): void;
   resize?(columns: number, rows: number): void;
   /** Destroys our pipe ends; descendants that escaped the group may still hold them. */
@@ -189,21 +190,19 @@ interface ProcessSession {
   logTruncated: boolean;
   logStream?: WriteStream;
   logPath?: string;
-  state: ProcessSessionState;
-  exitRecorded: boolean;
+  fsm: FsmSnapshot<ProcessSessionState, ProcessSessionEvent>;
   exitCode?: number;
   signal?: string;
   failure?: Error;
   timeoutSeconds?: number;
   errorOnFailure?: boolean;
-  timedOut: boolean;
-  cancelled?: boolean;
+  /** Why a stop was requested, when the reason changes the reported outcome; a plain stop records none. */
+  stopCause?: "cancelled" | "timed_out";
   retainedOutput?: string;
   deadlineTimer?: NodeJS.Timeout;
   escalationTimer?: NodeJS.Timeout;
   terminationPromise?: Promise<void>;
   resolveTermination?: () => void;
-  terminationComplete: boolean;
   exitPromise: Promise<void>;
   resolveExit: () => void;
   cleanupTimer?: NodeJS.Timeout;
@@ -561,7 +560,7 @@ export class ProcessOwner {
     this.sessions.set(session, stopper);
     void session.exitPromise.then(() => this.sessions.delete(session));
 
-    if (this.terminated && isSessionActive(session.state)) stopper("SIGTERM");
+    if (this.terminated && isSessionActive(session.fsm.state)) stopper("SIGTERM");
   }
 
   /**
@@ -572,7 +571,7 @@ export class ProcessOwner {
    */
   async terminate(): Promise<number> {
     this.terminated = true;
-    const running = [...this.sessions.entries()].filter(([session]) => isSessionActive(session.state));
+    const running = [...this.sessions.entries()].filter(([session]) => isSessionActive(session.fsm.state));
 
     for (const [, stopSession] of running) stopSession("SIGTERM");
 
@@ -581,7 +580,7 @@ export class ProcessOwner {
     if (await allExitWithin(sessions, OWNER_TERMINATE_GRACE_MS)) return 0;
 
     for (const [session] of running) {
-      if (isSessionActive(session.state)) {
+      if (isSessionActive(session.fsm.state)) {
         session.process?.kill("SIGKILL");
         session.process?.closeStdio?.();
       }
@@ -589,7 +588,7 @@ export class ProcessOwner {
 
     await allExitWithin(sessions, OWNER_KILL_WAIT_MS);
 
-    return sessions.filter((session) => isSessionActive(session.state)).length;
+    return sessions.filter((session) => isSessionActive(session.fsm.state)).length;
   }
 }
 
@@ -661,7 +660,7 @@ export class ProcessSessionManager {
       throw new Error("Execution timeout must be positive and finite.");
     }
 
-    const activeCount = [...this.sessions.values()].filter((entry) => isSessionActive(entry.state)).length;
+    const activeCount = [...this.sessions.values()].filter((entry) => isSessionActive(entry.fsm.state)).length;
 
     if (activeCount >= this.maxConcurrentSessions) {
       throw new Error(`Maximum concurrent process sessions reached (${this.maxConcurrentSessions}).`);
@@ -674,28 +673,26 @@ export class ProcessSessionManager {
       if (input.tty && process.platform !== "win32") await this.startPty(session, input);
       else this.startPipe(session, input);
     } catch (error) {
-      if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "spawn_failed")) {
-        session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, "spawn_failed", "ProcessSession");
-      }
+      // A child that failed asynchronously has already left `spawning`; the event is then ignored.
+      session.fsm = fsmStepOrStay(PROCESS_SESSION_TRANSITIONS, session.fsm, "spawn_failed");
 
       this.discardLog(session);
       this.sessions.delete(session.id);
       throw error;
     }
 
-    if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "spawned")) {
-      session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, "spawned", "ProcessSession");
-    }
+    // A command that exited before spawn returned is already flushing or done; the event is then ignored.
+    session.fsm = fsmStepOrStay(PROCESS_SESSION_TRANSITIONS, session.fsm, "spawned");
 
     owner?.adopt(session, (signal) => this.stop(session, signal));
 
     if (input.timeoutSeconds !== undefined) {
       session.timeoutSeconds = input.timeoutSeconds;
 
-      if (session.state === "running") {
+      if (session.fsm.state === "running") {
         session.deadlineTimer = setTimeout(() => {
-          if (session.state !== "running") return;
-          session.timedOut = true;
+          if (session.fsm.state !== "running") return;
+          session.stopCause = "timed_out";
           this.stop(session, "SIGTERM");
         }, Math.max(0, input.timeoutSeconds * 1_000 - (performance.now() - session.startedAtMonotonic)));
       }
@@ -705,7 +702,7 @@ export class ProcessSessionManager {
 
     const snapshot = this.consume(session, input.maxOutputTokens);
 
-    if (!isSessionActive(session.state)) this.removeSession(session.id);
+    if (!isSessionActive(session.fsm.state)) this.removeSession(session.id);
     this.throwIfFailed(session, snapshot.output);
 
     return snapshot;
@@ -725,7 +722,7 @@ export class ProcessSessionManager {
     const interactionRequested =
       chars.length > 0 || input.columns !== undefined || input.rows !== undefined;
 
-    if (session.state === "running" && !session.failure && (input.columns !== undefined || input.rows !== undefined)) {
+    if (session.fsm.state === "running" && !session.failure && (input.columns !== undefined || input.rows !== undefined)) {
       session.columns = terminalSize(input.columns, session.columns);
       session.rows = terminalSize(input.rows, session.rows);
 
@@ -736,7 +733,7 @@ export class ProcessSessionManager {
       session.process.resize(session.columns, session.rows);
     }
 
-    const interruptRequested = chars.includes("\u0003") && session.state === "running" && !session.failure;
+    const interruptRequested = chars.includes("\u0003") && session.fsm.state === "running" && !session.failure;
 
     if (interruptRequested) {
       this.stop(session, "SIGINT");
@@ -744,15 +741,21 @@ export class ProcessSessionManager {
 
     const writableChars = chars.replaceAll("\u0003", "");
 
-    if (writableChars && session.state === "running" && !session.failure) {
+    if (writableChars && session.fsm.state === "running" && !session.failure) {
+      const writeInput = session.process?.write;
+
+      if (!writeInput) {
+        throw new Error(`Process session ${session.id} received its command on stdin, which is now closed, and cannot take input.`);
+      }
+
       try {
-        session.process?.write(writableChars);
+        writeInput(writableChars);
       } catch (error) {
         this.fail(session, error);
       }
     }
 
-    if (!session.failure && isSessionActive(session.state)) {
+    if (!session.failure && isSessionActive(session.fsm.state)) {
       const yieldTimeMs = owner !== undefined
         ? (interactionRequested
           ? boundedInteger(input.yieldTimeMs, DEFAULT_INTERACTIVE_YIELD_MS, this.codeModeMaxYieldMs)
@@ -770,7 +773,7 @@ export class ProcessSessionManager {
 
     const snapshot = this.consume(session, input.maxOutputTokens);
 
-    if (!isSessionActive(session.state)) this.removeSession(session.id);
+    if (!isSessionActive(session.fsm.state)) this.removeSession(session.id);
     this.throwIfFailed(session, snapshot.output);
 
     return snapshot;
@@ -783,8 +786,8 @@ export class ProcessSessionManager {
       this.owners.getStore()?.callerId ?? callerId,
     );
 
-    if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "stop")) {
-      session.cancelled = true;
+    if (canTransition(PROCESS_SESSION_TRANSITIONS, session.fsm.state, "stop")) {
+      session.stopCause = "cancelled";
       this.stop(session, "SIGTERM");
     }
   }
@@ -801,6 +804,11 @@ export class ProcessSessionManager {
     }
 
     return summaries;
+  }
+
+  /** Lifecycle of one owned process session: current state, transition count and the event behind the latest transition. */
+  introspect(workspaceId: string, sessionId: number, callerId = LOCAL_CALLER_ID): FsmSnapshot<ProcessSessionState, ProcessSessionEvent> {
+    return this.getOwnedSession(workspaceId, sessionId, this.owners.getStore()?.callerId ?? callerId).fsm;
   }
 
   /** Returns a read-only summary snapshot of one owned process session. */
@@ -851,7 +859,7 @@ export class ProcessSessionManager {
     const session = this.getOwnedSession(workspaceId, sessionId, resolvedCaller);
     const waitMs = boundedInteger(timeoutMs, 0, this.codeModeMaxYieldMs);
 
-    if (isSessionActive(session.state)) await settleWithin(session.exitPromise, waitMs, signal);
+    if (isSessionActive(session.fsm.state)) await settleWithin(session.exitPromise, waitMs, signal);
 
     return this.summarizeSession(session);
   }
@@ -861,7 +869,7 @@ export class ProcessSessionManager {
     const sessions = [...this.sessions.values()];
 
     for (const session of sessions) {
-      if (canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "stop")) this.stop(session, "SIGTERM");
+      if (canTransition(PROCESS_SESSION_TRANSITIONS, session.fsm.state, "stop")) this.stop(session, "SIGTERM");
     }
 
     await Promise.all(sessions.map(async (session) => {
@@ -876,8 +884,8 @@ export class ProcessSessionManager {
   }
 
   private stop(session: ProcessSession, signal: NodeJS.Signals): void {
-    if (!canTransition(PROCESS_SESSION_TRANSITIONS, session.state, "stop")) return;
-    session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, "stop", "ProcessSession");
+    if (!canTransition(PROCESS_SESSION_TRANSITIONS, session.fsm.state, "stop")) return;
+    session.fsm = fsmStep(PROCESS_SESSION_TRANSITIONS, session.fsm, "stop", "ProcessSession");
 
     if (session.deadlineTimer) {
       clearTimeout(session.deadlineTimer);
@@ -893,10 +901,8 @@ export class ProcessSessionManager {
         session.escalationTimer = undefined;
         session.process?.kill("SIGKILL");
         session.process?.closeStdio?.();
-        session.terminationComplete = true;
         session.resolveTermination = undefined;
         resolve();
-        this.maybeBeginLogFlush(session);
       }, STOP_ESCALATION_MS);
     });
   }
@@ -907,11 +913,8 @@ export class ProcessSessionManager {
       session.escalationTimer = undefined;
     }
 
-    if (!session.terminationComplete) {
-      session.terminationComplete = true;
-      session.resolveTermination?.();
-      session.resolveTermination = undefined;
-    }
+    session.resolveTermination?.();
+    session.resolveTermination = undefined;
   }
 
   private reapStaleLogs(): void {
@@ -965,16 +968,32 @@ export class ProcessSessionManager {
   }
 
   private discardLog(session: ProcessSession): void {
-    session.logStream?.end();
+    const logStream = session.logStream;
+    const logPath = session.logPath;
+
     session.logStream = undefined;
+    session.logPath = undefined;
 
-    if (!session.logPath) return;
+    if (!logPath) return;
 
-    try {
-      unlinkSync(session.logPath);
-    } catch {
-      // Never created or already removed.
+    const removeLog = (): void => {
+      try {
+        unlinkSync(logPath);
+      } catch {
+        // Never created or already removed.
+      }
+    };
+
+    if (!logStream) {
+      removeLog();
+
+      return;
     }
+
+    // The stream opens its file asynchronously: removing the path before the stream has closed
+    // would find nothing, and the pending open would then create a file nobody reaps.
+    logStream.once("close", removeLog);
+    logStream.end();
   }
 
   private async waitForExit(session: ProcessSession, yieldTimeMs?: number): Promise<void> {
@@ -1020,12 +1039,9 @@ export class ProcessSessionManager {
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
       loggedBytes: 0,
       logTruncated: false,
-      state: "spawning",
-      exitRecorded: false,
+      fsm: fsmStart("spawning"),
       timeoutSeconds: input.timeoutSeconds,
       errorOnFailure: input.errorOnFailure,
-      timedOut: false,
-      terminationComplete: false,
       exitPromise,
       resolveExit,
     };
@@ -1070,7 +1086,7 @@ export class ProcessSessionManager {
     };
 
     session.process = {
-      write: (data) => child.stdin.write(data),
+      ...optionalFields(commandFromStdin ? undefined : { write: (data: string) => child.stdin.write(data) }),
       kill: (signal = "SIGTERM") => terminateProcessTree(child, signal, detached),
       resize: input.tty ? () => undefined : undefined,
       closeStdio,
@@ -1136,28 +1152,18 @@ export class ProcessSessionManager {
     };
     pty.onData((data) => this.append(session, data));
     pty.onExit(({ exitCode, signal }) => {
-      this.finish(session, exitCode, signal === 0 ? undefined : String(signal));
+      this.finish(session, exitCode, signal ? String(signal) : undefined);
     });
   }
 
+  /** Records the exit once: a second report (a close after an error) finds the session already flushing or done. */
   private finish(session: ProcessSession, exitCode?: number, signal?: string): void {
-    if (session.exitRecorded || session.state === "flushing_log" || !isSessionActive(session.state)) return;
-    session.exitRecorded = true;
+    if (session.fsm.state === "flushing_log" || !isSessionActive(session.fsm.state)) return;
+
+    session.fsm = fsmStep(PROCESS_SESSION_TRANSITIONS, session.fsm, session.failure ? "fail" : "exited", "ProcessSession");
     session.exitCode = exitCode;
     session.signal = signal;
     this.clearEscalationTimer(session);
-    this.maybeBeginLogFlush(session);
-  }
-
-  private maybeBeginLogFlush(session: ProcessSession): void {
-    if (!session.exitRecorded) return;
-
-    if (session.state === "stopping" && !session.terminationComplete) return;
-
-    const event: ProcessSessionEvent = session.failure ? "fail" : "exited";
-
-    if (!canTransition(PROCESS_SESSION_TRANSITIONS, session.state, event)) return;
-    session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, event, "ProcessSession");
 
     if (session.deadlineTimer) {
       clearTimeout(session.deadlineTimer);
@@ -1183,10 +1189,12 @@ export class ProcessSessionManager {
   }
 
   private complete(session: ProcessSession): void {
-    const event: ProcessSessionEvent = session.failure ? "fail" : "log_flushed";
+    const flushed = fsmStepOrStay(PROCESS_SESSION_TRANSITIONS, session.fsm, session.failure ? "fail" : "log_flushed");
 
-    if (!canTransition(PROCESS_SESSION_TRANSITIONS, session.state, event)) return;
-    session.state = transition(PROCESS_SESSION_TRANSITIONS, session.state, event, "ProcessSession");
+    // The log stream reports both `error` and `close`; the second report finds the session already done.
+    if (flushed === session.fsm) return;
+
+    session.fsm = flushed;
 
     if (session.deadlineTimer) clearTimeout(session.deadlineTimer);
     session.deadlineTimer = undefined;
@@ -1222,7 +1230,7 @@ export class ProcessSessionManager {
   }
 
   private fail(session: ProcessSession, error: WireInput): void {
-    if (session.state === "flushing_log" || !isSessionActive(session.state) || session.failure) return;
+    if (session.fsm.state === "flushing_log" || !isSessionActive(session.fsm.state) || session.failure) return;
     session.failure = error instanceof Error ? error : new Error(String(error));
     this.append(session, `${session.failure.message}\n`);
 
@@ -1265,6 +1273,7 @@ export class ProcessSessionManager {
       // Drop excess log-file writes under extreme disk backpressure rather than starving heap;
       // the in-memory HeadTailBuffer continues retaining head and tail output for the caller.
       session.logTruncated = true;
+      session.logStream.write("\n... session log stopped here: the disk could not keep up with the output ...\n");
 
       return;
     }
@@ -1277,19 +1286,24 @@ export class ProcessSessionManager {
     const limit = boundedInteger(maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
     const maxCharacters = Math.max(256, limit * 4);
     const buffered = session.buffer.drain(maxCharacters);
-    const running = isSessionActive(session.state);
+    const running = isSessionActive(session.fsm.state);
 
     if (buffered.output) {
       const combined = session.retainedOutput ? `${session.retainedOutput}\n${buffered.output}` : buffered.output;
       session.retainedOutput = tailCharacters(combined, RETAINED_OUTPUT_CHARACTERS);
     }
 
+    // A log that hit its size limit or was outrun by the output holds only the beginning.
+    const loggedExtent = session.logTruncated
+      ? `the first ${session.loggedBytes} bytes of output are`
+      : `full output (${session.loggedBytes} bytes)`;
+
     // The model gets head and tail; this note says where the rest is, so it
     // can rg/sed -n the log instead of rerunning the command.
     const logNote = !buffered.truncated
       ? ""
       : session.logPath
-        ? `\n... full output (${session.loggedBytes} bytes) logged at ${session.logPath}; use rg or sed -n on that path to inspect the omitted part ...`
+        ? `\n... ${loggedExtent} logged at ${session.logPath}; use rg or sed -n on that path to inspect the omitted part ...`
         : "\n... full output was not retained on disk ...";
 
     return {
@@ -1299,7 +1313,7 @@ export class ProcessSessionManager {
       running,
       exitCode: session.exitCode,
       signal: session.signal,
-      timedOut: session.timedOut,
+      timedOut: session.stopCause === "timed_out",
       ...optionalFields(session.timeoutSeconds === undefined ? undefined : { timeoutSeconds: session.timeoutSeconds }),
       ...optionalFields(session.errorOnFailure ? { errorOnFailure: true } : undefined),
       wallTimeMs: Math.max(0, Math.round(performance.now() - session.startedAtMonotonic)),
@@ -1323,13 +1337,15 @@ export class ProcessSessionManager {
   }
 
   private summarizeSession(session: ProcessSession): ProcessSessionSummary {
-    const running = isSessionActive(session.state);
+    const running = isSessionActive(session.fsm.state);
+
+    const timedOut = session.stopCause === "timed_out";
 
     const status: JobStatus = running
       ? "running"
-      : session.cancelled && !session.timedOut
+      : session.stopCause === "cancelled"
         ? "cancelled"
-        : session.failure || session.timedOut || (session.exitCode !== undefined && session.exitCode !== 0) || session.signal !== undefined
+        : session.failure || timedOut || (session.exitCode !== undefined && session.exitCode !== 0) || session.signal !== undefined
           ? "failed"
           : "completed";
 
@@ -1340,7 +1356,7 @@ export class ProcessSessionManager {
       running,
       ...optionalFields(session.exitCode !== undefined ? { exitCode: session.exitCode } : undefined),
       ...optionalFields(session.signal !== undefined ? { signal: session.signal } : undefined),
-      timedOut: session.timedOut,
+      timedOut,
       ...optionalFields(session.timeoutSeconds !== undefined ? { timeoutSeconds: session.timeoutSeconds } : undefined),
       wallTimeMs: Math.max(0, Math.round(performance.now() - session.startedAtMonotonic)),
       logAvailable: Boolean(session.logPath) || session.buffer.hasOutput() || Boolean(session.retainedOutput),
@@ -1355,7 +1371,7 @@ export class ProcessSessionManager {
     if (session?.cleanupTimer) clearTimeout(session.cleanupTimer);
 
     // Keep the session visible to shutdown until its kill escalation ends.
-    if (session?.terminationPromise && isSessionActive(session.state)) {
+    if (session?.terminationPromise && isSessionActive(session.fsm.state)) {
       void session.terminationPromise.then(() => this.sessions.delete(sessionId));
     } else {
       this.sessions.delete(sessionId);

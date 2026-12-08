@@ -134,7 +134,7 @@ test("canonical resolution rejects symlink escapes and broken symlinks", { skip:
   const canonicalRoot = await canonicalizePath(root);
 
   await assert.rejects(
-    () => resolvePathInsideCanonicalRoot(join(dirEscape, "secret.txt"), root, root, canonicalRoot),
+    () => resolvePathInsideCanonicalRoot(join(dirEscape, "secret.txt"), root, canonicalRoot),
     AccessDeniedError,
   );
 

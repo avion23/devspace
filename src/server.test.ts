@@ -11,7 +11,7 @@ import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { MAX_RUNNING_EXECUTIONS } from "./code-mode-executions.js";
+import { MAX_RUNNING_EXECUTIONS } from "./runtime/code-mode-executions.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import type { LocalAgentProviderAvailability } from "./local-agent-availability.js";
 import { buildLocalAgentProviderStatuses } from "./local-agent-catalog.js";
@@ -254,6 +254,20 @@ test("law: Code Mode guidance names only tools that exist, in the plane it assig
       }
 
       if (subagentsEnabled) assert.ok(referenced.has("agent_run"), "guidance teaches batched agent_run dispatch");
+
+      // Read-only follow-up on a background command is steered to wait and job_log, never to another execute.
+      for (const shellTool of ["bash", "exec_command", "write_stdin"].filter((name) => executeOnlyNames.has(name))) {
+        const declaration = new RegExp(`/\\*\\*([^\\n]*)\\*/\\n\\s*${shellTool}\\(args:`).exec(codeMode.execute_only_signatures)?.[1] ?? "";
+
+        assert.match(declaration, /proc_<session_id>[^.]*\bwait\b[^.]*tools\.job_log[^.]*query/, `${shellTool} names the approval-free way to follow a background command`);
+        assert.doesNotMatch(declaration, /then poll with write_stdin/);
+      }
+
+      // git_read says what each operation compares and how to read a file at a commit, so neither needs a shell.
+      const gitRead = /\/\*\*[^\n]*\*\/\n\s*git_read\(args: \{[\s\S]*?\n\}\)/.exec(codeMode.query_signatures)?.[0] ?? "";
+
+      assert.match(gitRead, /diff \(unstaged changes; with ref/);
+      assert.match(gitRead, /<commit>:<path>/);
     });
   }
 });
@@ -717,6 +731,15 @@ test("Code Mode honors configured command timeouts and emits tool_call logs for 
 
   assert.equal(finished.status, "completed");
 
+  // A call that fails before its handler logs anything still leaves a tool_call event.
+  const deniedOpen = await callOpen(context.client, join(context.project, "..", "..", "outside-allowed-roots"));
+
+  assert.equal(deniedOpen.isError, true);
+
+  const unknownWorkspace = await context.client.callTool({ name: "show_changes", arguments: { workspace_id: "ws_missing" } });
+
+  assert.equal(unknownWorkspace.isError, true);
+
   const toolCalls = loggedLines
     .flatMap((line) => {
       try {
@@ -733,6 +756,16 @@ test("Code Mode honors configured command timeouts and emits tool_call logs for 
   assert.ok(toolCalls.some((entry) => entry.tool === "cancel" && entry.executionId === executionId && entry.status === "cancelled"));
   assert.ok(toolCalls.some((entry) => entry.tool === "wait" && entry.executionId === executionId && entry.status === "completed"));
   assert.ok(toolCalls.some((entry) => entry.tool === "execute" && entry.executionId === finished.execution_id && entry.status === "completed"));
+  assert.ok(toolCalls.some((entry) => entry.tool === "open_workspace" && entry.success === true && entry.workspaceId === workspaceId));
+  assert.ok(toolCalls.some((entry) => entry.tool === "open_workspace" && entry.success === false && isJsonString(entry.error)));
+  assert.ok(toolCalls.some((entry) => entry.tool === "show_changes" && entry.success === false && entry.workspaceId === "ws_missing"));
+
+  // Exactly one event per host call: a handler that logs its own outcome is not logged twice.
+  for (const tool of ["query", "wait", "cancel"]) {
+    assert.equal(toolCalls.filter((entry) => entry.tool === tool).length, 1, `${tool} is logged once`);
+  }
+
+  assert.equal(toolCalls.filter((entry) => entry.tool === "open_workspace").length, 2);
 });
 
 test("Claude edit and bash tools accept snake_case runtime inputs", async (t) => {
