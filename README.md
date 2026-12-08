@@ -31,12 +31,12 @@ do the same by hand: clone the tag, `npm ci --ignore-scripts`, `npm pack`,
 ## Command and read behavior
 
 Code Mode (`tools.codeMode: true`) is enabled by default so remote MCP hosts can
-batch reads, edits, and shell commands inside `execute` (with `poll_execution`
-and `cancel_execution`). Inside `execute`, `tools.bash` and
-`tools.exec_command` wait synchronously until completion unless `yield_time_ms`
-is passed.
+batch read-only inspections in `query`, run writes/shell/subagent dispatches in
+`execute`, wait on handles in `wait`, and cancel handles in `cancel`. Inside
+`execute`, `tools.bash` and `tools.exec_command` wait synchronously until
+completion unless `yield_time_ms` is passed.
 
-On direct MCP calls (`tools.codeMode: false`) or outer `execute`/`poll_execution`,
+On direct MCP calls (`tools.codeMode: false`) or outer CQRS `query`/`execute`/`wait`,
 defaults are configurable under `processes` (`defaultExecYieldMs`: 50 s,
 `defaultPollYieldMs`: 50 s, `maxYieldMs`: 55 s,
 `defaultCommandTimeoutSeconds`: 900 s, `maxCommandTimeoutSeconds`: 3600 s,

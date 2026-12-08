@@ -86,6 +86,24 @@ function sliceBufferEndUtf8(buffer: Buffer, maxBytes: number): string {
   return buffer.subarray(start).toString("utf8");
 }
 
+/**
+ * Decodes `buffer` read at file offset `offset`, skipping any leading partial UTF-8
+ * continuation bytes when `offset > 0` so multi-byte characters are never corrupted.
+ */
+export function decodeUtf8FromOffset(buffer: Buffer, offset: number): string {
+  if (buffer.length === 0) return "";
+
+  let start = 0;
+
+  if (offset > 0) {
+    while (start < buffer.length && isUtf8ContinuationByte(buffer[start]!)) {
+      start += 1;
+    }
+  }
+
+  return buffer.subarray(start).toString("utf8");
+}
+
 function formatTruncationMarker(omittedBytes: number): string {
   return `\n... [truncated ${omittedBytes} bytes] ...\n`;
 }

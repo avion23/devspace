@@ -17,7 +17,7 @@ import { CodeModeRegistry } from "./runtime/code-registry.js";
 import { CodeModeExecutions } from "./code-mode-executions.js";
 import { JobCoordinator } from "./runtime/job-coordinator.js";
 import { QueryRunner } from "./runtime/query-runner.js";
-import { AgentBridge } from "./write-plane/agent-bridge.js";
+import { AgentBridge } from "./runtime/agent-bridge.js";
 import { FORK_REVISION } from "./fork-revision.js";
 import { loadConfig, type ServerConfig } from "./config.js";
 import {

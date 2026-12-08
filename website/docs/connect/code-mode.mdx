@@ -19,9 +19,10 @@ This replaces the model-facing coding tools with:
 | Tool | Purpose |
 | --- | --- |
 | `open_workspace` | Open a workspace and return JavaScript tool signatures. |
-| `execute` | Run a script against that workspace's coding primitives. |
-| `poll_execution` | Wait for an existing script without rerunning it. |
-| `cancel_execution` | Cancel a running script and stop its owned commands. |
+| `query` | Run a strictly read-only script without triggering write permission prompts. |
+| `execute` | Run a script against read, write, shell, and subagent primitives. |
+| `wait` | Wait (read-only) for any or all async job handles (`exec_`, `proc_`, `agt_`, `wf_`). |
+| `cancel` | Cancel running job handles and stop owned commands. |
 | `show_changes` | Review the combined changes after the final related edit. |
 
 When `artifacts.enabled` is true, `download_artifact` stays a separate tool.
@@ -52,9 +53,9 @@ normal DevSpace tool handlers.
 running after its yield window, it returns an `execution_id`. The default
 window is 10 seconds; `yield_time_ms` can be at most 12 seconds.
 
-Pass the ID and the same `workspace_id` to `poll_execution` until the script
+Pass the handle and the same `workspace_id` to `wait` until the job
 finishes. **Do not rerun `execute` to wait** — that starts another script and
-can repeat side effects. Use `cancel_execution` when the script is no longer
+can repeat side effects. Use `cancel` when a handle is no longer
 needed.
 
 A long-running nested `tools.exec_command` can return a `session_id` before the

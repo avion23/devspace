@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   budgetTextOutput,
+  canonicalHandleKey,
+  decodeUtf8FromOffset,
   DEFAULT_OUTPUT_MAX_BYTES,
   DEFAULT_OUTPUT_TAIL_LINES,
   formatAgentHandle,
@@ -44,7 +46,7 @@ test("validateCustomAgentRequestId validates shape and rejects reserved prefixes
   assert.throws(() => validateCustomAgentRequestId(""), /Request id/);
   assert.throws(() => validateCustomAgentRequestId("-bad"), /Request id/);
 
-  for (const reserved of ["exec_1", "proc_1", "wfl_1", "agent:foo"]) {
+  for (const reserved of ["exec_1", "proc_1", "wf_1", "wfl_1", "agent:foo"]) {
     assert.throws(() => validateCustomAgentRequestId(reserved), /reserved prefix/);
   }
 });
@@ -65,6 +67,11 @@ test("parseJobHandle parses valid handles across all four job kinds", () => {
     id: "proc_42",
     sessionId: 42,
   });
+  assert.deepEqual(parseJobHandle("wf_run_99"), {
+    kind: "workflow",
+    id: "wf_run_99",
+    rawId: "wf_run_99",
+  });
   assert.deepEqual(parseJobHandle("wfl_run_99"), {
     kind: "workflow",
     id: "wfl_run_99",
@@ -80,6 +87,9 @@ test("parseJobHandle parses valid handles across all four job kinds", () => {
     id: "agent:my-id",
     rawId: "my-id",
   });
+
+  assert.equal(canonicalHandleKey(parseJobHandle("agt_1")), "agent:agt_1");
+  assert.equal(canonicalHandleKey(parseJobHandle("proc_42")), "process:42");
 });
 
 test("parseJobHandle rejects malformed, empty, and non-canonical handles", () => {
@@ -93,9 +103,11 @@ test("parseJobHandle rejects malformed, empty, and non-canonical handles", () =>
     "proc_1a",
     "proc_1.5",
     "proc_9007199254740992",
+    "wf_",
     "wfl_",
     "agt_",
     "agent:",
+    "agent:agt_123",
     "agent:-invalid",
     "unknown_123",
     "123",
@@ -104,6 +116,15 @@ test("parseJobHandle rejects malformed, empty, and non-canonical handles", () =>
   for (const handle of invalidHandles) {
     assert.throws(() => parseJobHandle(handle), Error, `Expected handle "${handle}" to be rejected`);
   }
+});
+
+test("decodeUtf8FromOffset skips leading continuation bytes when offset > 0", () => {
+  const raw = Buffer.from("éclair-end", "utf8");
+  const sliceMidChar = raw.subarray(1);
+  const decoded = decodeUtf8FromOffset(sliceMidChar, 1);
+
+  assert.equal(decoded, "clair-end");
+  assert.equal(decoded.includes("\ufffd"), false);
 });
 
 test("isTerminalJobStatus classifies running vs terminal statuses", () => {

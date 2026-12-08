@@ -1,13 +1,12 @@
 import * as z from "zod/v4";
 import { jobSnapshotSchema } from "../core/job-types.js";
+import type { AgentReadPort, JobReadPort } from "../core/ports.js";
 import { jsonValueSchema, optionalFields, type JsonObject } from "../json-value.js";
 import type { McpRegistrationTarget } from "../mcp-modern-server.js";
 import { LOCAL_CALLER_ID } from "../process-sessions.js";
-import type { JobCoordinator } from "../runtime/job-coordinator.js";
 import { resultOutputSchema, textBlock } from "../tool-surfaces/shared.js";
 import { workspaceIdDescription } from "../tool-surfaces/types.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
-import { normalizeAgentRecord, type AgentBridge } from "../write-plane/agent-bridge.js";
 import { listFilesTool } from "./fs-list.js";
 import { searchFilesTool } from "./fs-search.js";
 import { GIT_READ_OPERATIONS, gitReadTool } from "./git-read.js";
@@ -23,8 +22,8 @@ const READ_ONLY_TOOL_ANNOTATIONS = {
 export interface RegisterReadPlaneOptions {
   target: McpRegistrationTarget;
   workspaces: WorkspaceRegistry;
-  jobs: JobCoordinator;
-  agents?: AgentBridge;
+  jobs: JobReadPort;
+  agents?: AgentReadPort;
 }
 
 function structuredToolResult(payload: JsonObject) {
@@ -319,10 +318,10 @@ export function registerReadPlaneTools({
     },
     async ({ workspace_id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
-      const listed = await agents.list(workspace);
+      const listed = await agents.listNormalized(workspace);
 
       return structuredToolResult({
-        agents: listed.map((record) => ({ ...normalizeAgentRecord(record) })),
+        agents: listed.map((record) => ({ ...record })),
       });
     },
   );
@@ -343,10 +342,10 @@ export function registerReadPlaneTools({
     },
     async ({ workspace_id, id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
-      const record = await agents.show(workspace, id);
+      const record = await agents.showNormalized(workspace, id);
 
       return structuredToolResult({
-        agent: { ...normalizeAgentRecord(record) },
+        agent: { ...record },
       });
     },
   );

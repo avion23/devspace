@@ -1,4 +1,4 @@
-import { isObjectValue, isFunctionValue, isJsonString, isJsonObject, optionalFields } from "./json-value.js";
+import { isObjectValue, isFunctionValue, isJsonNumber, isJsonString, isJsonObject, optionalFields } from "./json-value.js";
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import type { JsonObject, WireInput } from "./json-value.js";
 import assert from "node:assert/strict";
@@ -222,13 +222,99 @@ test("experimental Code Mode waits for a long-running script via wait without re
   }));
 
   assert.equal(waited.done, true);
-  // SAFETY: The surrounding checks or construction already match this type.
-  const end = (waited.jobs as Array<{ status: string; result: unknown; calls: Array<{ tool: string }> }>)[0]!;
-  assert.equal(end.status, "completed");
-  assert.equal(end.result, 0);
-  assert.deepEqual(end.calls.map((call) => call.tool).slice(0, 2), [
+  // SAFETY: WaitResult always contains jobs matching the requested ids.
+  const finished = (waited.jobs as Array<{ status: string; result: WireInput; calls: Array<{ tool: string }> }>)[0]!;
+  assert.equal(finished.status, "completed");
+  assert.equal(finished.result, 0);
+  assert.deepEqual(endTools(finished), [
     "exec_command", "write_stdin",
   ]);
+});
+
+function endTools(snapshot: { calls: Array<{ tool: string }> }): string[] {
+  return snapshot.calls.map((call) => call.tool).slice(0, 2);
+}
+
+test("experimental Code Mode wait(mode: 'any') handles heterogeneous handles and query reads job_status and job_log over MCP", async (t) => {
+  const context = await fixture(t, { experimentalCodeMode: true, uiEnabled: false });
+  // SAFETY: The surrounding checks or construction already match this type.
+  const workspaceId = structuredContent(await callOpen(context.client, context.project)).workspace_id as string;
+
+  const slowExec = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: {
+      workspace_id: workspaceId,
+      code: "while (true) {}",
+      yield_time_ms: 0,
+    },
+  }));
+
+  const procExec = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: {
+      workspace_id: workspaceId,
+      code: `const s = await tools.exec_command({ cmd: "node -e \\"console.log('proc-log-ok')\\"" });
+        return s.session_id;`,
+    },
+  }));
+
+  assert.equal(slowExec.running, true);
+  assert.equal(procExec.status, "completed");
+
+  const queriedStatus = structuredContent(await context.client.callTool({
+    name: "query",
+    arguments: {
+      workspace_id: workspaceId,
+      code: `const st = await tools.job_status({ id: ${JSON.stringify(slowExec.execution_id)} });
+        const log = await tools.job_log({ id: ${JSON.stringify(procExec.execution_id)} });
+        return { running: st.job.running, logTotalBytes: log.total_bytes };`,
+    },
+  }));
+
+  assert.equal(queriedStatus.status, "completed");
+  // SAFETY: The surrounding checks or construction already match this type.
+  const qVal = queriedStatus.value as { running: boolean; logTotalBytes: number };
+  assert.equal(qVal.running, true);
+  assert.equal(isJsonNumber(qVal.logTotalBytes), true);
+
+  const fastFinish = structuredContent(await context.client.callTool({
+    name: "execute",
+    arguments: {
+      workspace_id: workspaceId,
+      yield_time_ms: 0,
+      code: `await tools.exec_command({ cmd: "node -e \\"setTimeout(() => console.log('fast'), 30)\\"" });
+        return "fast-done";`,
+    },
+  }));
+
+  const anyWait = structuredContent(await context.client.callTool({
+    name: "wait",
+    arguments: {
+      workspace_id: workspaceId,
+      ids: [
+        // SAFETY: Both execute calls above return string execution_id handles.
+        slowExec.execution_id as string,
+        // SAFETY: Both execute calls above return string execution_id handles.
+        fastFinish.execution_id as string,
+      ],
+      mode: "any",
+      yield_time_ms: 5_000,
+    },
+  }));
+
+  assert.equal(anyWait.done, true);
+  assert.equal(anyWait.mode, "any");
+  assert.deepEqual(anyWait.completed_ids, [fastFinish.execution_id]);
+  assert.deepEqual(anyWait.running_ids, [slowExec.execution_id]);
+
+  await context.client.callTool({
+    name: "cancel",
+    arguments: {
+      workspace_id: workspaceId,
+      // SAFETY: Slow execution handle is returned by execute.
+      ids: [slowExec.execution_id as string],
+    },
+  });
 });
 
 test("experimental Code Mode rejects invalid tool inputs and interrupts runaway scripts via cancel and wait", async (t) => {

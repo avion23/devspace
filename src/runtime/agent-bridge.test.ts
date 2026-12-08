@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Result } from "better-result";
 import type { ServerConfig } from "../config.js";
+import { validateCustomAgentRequestId } from "../core/handles.js";
 import type { LocalAgentProviderStatus } from "../local-agent-catalog.js";
 import { AgentScopeError, AgentTargetError } from "../local-agent-errors.js";
 import type {
@@ -21,8 +22,6 @@ import {
   normalizeWorkflowRun,
   toAgentConfig,
   unwrapAgentResult,
-  validateAgentRequestId,
-  workflowFailureToError,
   type AgentClientLike,
 } from "./agent-bridge.js";
 
@@ -518,9 +517,9 @@ test("AgentBridge rejects reserved requestId prefixes and invalid agent ids", as
     clientFactory: () => client,
   });
 
-  for (const reserved of ["exec_foo", "proc_1", "wfl_1", "agent:foo"]) {
+  for (const reserved of ["exec_foo", "proc_1", "wf_1", "wfl_1", "agent:foo"]) {
     assert.throws(
-      () => validateAgentRequestId(reserved),
+      () => validateCustomAgentRequestId(reserved),
       /cannot start with reserved prefix/,
     );
 
@@ -675,17 +674,6 @@ test("pure helper functions extract config, convert workflow failures, unwrap re
       return true;
     },
   );
-
-  const workflowError = workflowFailureToError({
-    code: "WORKFLOW_TIMEOUT",
-    message: "Timed out",
-    retryable: true,
-  });
-
-  assert.ok(workflowError instanceof WorkflowError);
-  assert.equal(workflowError.code, "WORKFLOW_TIMEOUT");
-  assert.equal(workflowError.message, "Timed out");
-  assert.equal(workflowError.retryable, true);
 
   const normalizedAgent = normalizeAgentRecord(
     createAgentRecord({

@@ -96,8 +96,8 @@ from a git tag) and is not committed.
 - Inside Code Mode (`ProcessOwner` scope), omitted `yield_time_ms` runs
   `tools.bash`, `tools.exec_command`, and poll-mode `tools.write_stdin`
   synchronously until exit (up to the command's `timeout` / 60-minute script
-  cap) while the outer `execute`/`poll_execution` boundary enforces the HTTP
-  yield window cleanly.
+  cap) while the outer CQRS `query`/`execute`/`wait` boundary enforces the
+  HTTP yield window cleanly.
 - `write_stdin` polls (`!interactionRequested`) always honor their wait window
   while the session is active, fixing the `!session.buffer.hasOutput()` bug
   that returned in `<1 ms` whenever background output was buffered.

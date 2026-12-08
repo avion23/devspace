@@ -71,11 +71,6 @@ export class CodeModeRegistry {
     return this.renderForEntries([...this.entries.values()]);
   }
 
-  /** Alias preserved for callers inspecting the full `execute` tool surface. */
-  signatures(): string {
-    return this.executeSignatures();
-  }
-
   /** Returns callable handles strictly for `readOnlyHint: true` tools. */
   queryTools(workspaceId: string, callerId?: string): CodemodeTool[] {
     return this.buildTools(this.filterEntries(true), workspaceId, callerId);
@@ -84,11 +79,6 @@ export class CodeModeRegistry {
   /** Returns callable handles for all tools available to `execute` scripts. */
   executeTools(workspaceId: string, callerId?: string): CodemodeTool[] {
     return this.buildTools([...this.entries.values()], workspaceId, callerId);
-  }
-
-  /** Alias preserved for legacy callers requesting full tool bindings. */
-  tools(workspaceId: string, callerId?: string): CodemodeTool[] {
-    return this.executeTools(workspaceId, callerId);
   }
 
   private filterEntries(readOnly: boolean): Entry[] {

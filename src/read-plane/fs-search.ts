@@ -1,12 +1,13 @@
 import { execFile } from "node:child_process";
-import type { Dirent } from "node:fs";
-import { lstat, readdir, readFile, realpath, stat } from "node:fs/promises";
-import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { constants as fsConstants } from "node:fs";
+import { lstat, open as openFile, readdir, realpath, stat } from "node:fs/promises";
+import { basename, isAbsolute, join, relative, resolve } from "node:path";
 import { promisify } from "node:util";
 import * as z from "zod/v4";
 import { isJsonString } from "../json-value.js";
 import { AccessDeniedError, isPathInsideRoot } from "../roots.js";
 import type { Workspace, WorkspaceRegistry } from "../workspaces.js";
+import { ALWAYS_SKIPPED_DIRS, clampInt, sortDirents, toPosixPath } from "./shared.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -17,9 +18,9 @@ const MAX_MAX_MATCHES = 500;
 const MAX_LINE_TEXT_CHARS = 300;
 const RG_TIMEOUT_MS = 10_000;
 const RG_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
+const MAX_NODE_SEARCH_FILE_BYTES = 2 * 1024 * 1024;
 const BINARY_CHECK_BYTES = 8192;
-
-const ALWAYS_SKIPPED_DIRS = new Set([".git", "node_modules"]);
+const NOFOLLOW_OPEN_FLAGS = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
 
 const execErrorSchema = z.object({
   killed: z.boolean().nullish(),
@@ -50,34 +51,6 @@ export interface SearchFilesResult {
   matches: SearchMatch[];
   truncated: boolean;
   engine: "rg" | "node";
-}
-
-function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
-  if (value === undefined || !Number.isFinite(value)) return fallback;
-
-  const truncated = Math.trunc(value);
-
-  if (truncated < min) return min;
-
-  if (truncated > max) return max;
-
-  return truncated;
-}
-
-function toPosixPath(pathValue: string): string {
-  return sep === "/" ? pathValue : pathValue.split(sep).join("/");
-}
-
-function compareLexicographically(a: string, b: string): number {
-  if (a < b) return -1;
-
-  if (a > b) return 1;
-
-  return 0;
-}
-
-function sortDirents(entries: Dirent[]): Dirent[] {
-  return [...entries].sort((a, b) => compareLexicographically(a.name, b.name));
 }
 
 function validateSearchInput(input: SearchFilesInput): void {
@@ -174,7 +147,7 @@ function parseRgStdout(
   return { matches, truncated };
 }
 
-function globPatternToRegExp(pattern: string): RegExp {
+function globFragmentToRegExpSource(pattern: string): string {
   let regexSource = "";
   let index = 0;
 
@@ -212,7 +185,7 @@ function globPatternToRegExp(pattern: string): RegExp {
         const alternatives = pattern
           .slice(index + 1, closeIndex)
           .split(",")
-          .map((alt) => escapeRegexLiteral(alt));
+          .map((alt) => globFragmentToRegExpSource(alt));
 
         regexSource += `(?:${alternatives.join("|")})`;
         index = closeIndex + 1;
@@ -227,7 +200,11 @@ function globPatternToRegExp(pattern: string): RegExp {
     index += 1;
   }
 
-  return new RegExp(`^${regexSource}$`);
+  return regexSource;
+}
+
+function globPatternToRegExp(pattern: string): RegExp {
+  return new RegExp(`^${globFragmentToRegExpSource(pattern)}$`);
 }
 
 function escapeRegexLiteral(value: string): string {
@@ -382,7 +359,30 @@ async function searchFilesWithNode(
     let content: Buffer;
 
     try {
-      content = await readFile(canonicalFilePath);
+      const fileHandle = await openFile(canonicalFilePath, NOFOLLOW_OPEN_FLAGS);
+
+      try {
+        const fileStat = await fileHandle.stat();
+
+        if (!fileStat.isFile() || fileStat.size > MAX_NODE_SEARCH_FILE_BYTES) {
+          return;
+        }
+
+        const buffer = Buffer.allocUnsafe(fileStat.size);
+        let offset = 0;
+
+        while (offset < fileStat.size) {
+          const { bytesRead } = await fileHandle.read(buffer, offset, fileStat.size - offset, offset);
+
+          if (bytesRead === 0) break;
+
+          offset += bytesRead;
+        }
+
+        content = buffer.subarray(0, offset);
+      } finally {
+        await fileHandle.close();
+      }
     } catch {
       return;
     }

@@ -18,7 +18,7 @@ import { JobCoordinator } from "./runtime/job-coordinator.js";
 import { QueryRunner } from "./runtime/query-runner.js";
 import { registerCqrsTools } from "./mcp/cqrs-tools.js";
 import { registerReadPlaneTools } from "./read-plane/register.js";
-import { AgentBridge } from "./write-plane/agent-bridge.js";
+import { AgentBridge } from "./runtime/agent-bridge.js";
 import { registerWritePlaneTools } from "./write-plane/register.js";
 import {
   isArtifactDownloadSupportedPlatform,

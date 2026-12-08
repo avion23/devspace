@@ -6,6 +6,7 @@ import { createWriteStream, mkdirSync, readdirSync, statSync, unlinkSync, type W
 import { open as openFile, stat as statFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveShellCommand, terminateProcessTree, type KillableProcess } from "./process-platform.js";
+import { decodeUtf8FromOffset } from "./core/output-budget.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
 import { childProcessEnvironment } from "./child-environment.js";
 
@@ -763,7 +764,7 @@ export class ProcessSessionManager {
             const buffer = Buffer.allocUnsafe(readLength);
             const { bytesRead } = await handle.read(buffer, 0, readLength, offset);
 
-            return buffer.subarray(0, bytesRead).toString("utf8");
+            return decodeUtf8FromOffset(buffer.subarray(0, bytesRead), offset);
           } finally {
             await handle.close();
           }

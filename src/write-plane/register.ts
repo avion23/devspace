@@ -1,15 +1,11 @@
 import * as z from "zod/v4";
 import { formatAgentHandle } from "../core/handles.js";
+import type { AgentWritePort } from "../core/ports.js";
 import { isJsonValue, jsonValueSchema, optionalFields, type JsonObject } from "../json-value.js";
 import type { McpRegistrationTarget } from "../mcp-modern-server.js";
 import { resultOutputSchema, textBlock } from "../tool-surfaces/shared.js";
 import { workspaceIdDescription } from "../tool-surfaces/types.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
-import {
-  AgentBridge,
-  normalizeAgentRecord,
-  normalizeWorkflowRun,
-} from "./agent-bridge.js";
 
 const WRITE_AGENT_ANNOTATIONS = {
   readOnlyHint: false,
@@ -22,7 +18,7 @@ const WRITE_AGENT_ANNOTATIONS = {
 export interface RegisterWritePlaneOptions {
   target: McpRegistrationTarget;
   workspaces: WorkspaceRegistry;
-  agents?: AgentBridge;
+  agents?: AgentWritePort;
 }
 
 function structuredWriteResult(payload: JsonObject) {
@@ -75,7 +71,7 @@ export function registerWritePlaneTools({
     async ({ workspace_id, target: agentTarget, prompt, model, effort, write_mode, request_id, worktree }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
-      const record = await agents.run(workspace, {
+      const record = await agents.runNormalized(workspace, {
         target: agentTarget,
         prompt,
         ...optionalFields(model !== undefined ? { model } : undefined),
@@ -87,7 +83,7 @@ export function registerWritePlaneTools({
 
       return structuredWriteResult({
         handle: formatAgentHandle(record.id),
-        agent: { ...normalizeAgentRecord(record) },
+        agent: { ...record },
       });
     },
   );
@@ -114,7 +110,7 @@ export function registerWritePlaneTools({
     async ({ workspace_id, id, prompt, model, effort, write_mode }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
-      const record = await agents.continue(workspace, {
+      const record = await agents.continueNormalized(workspace, {
         agentId: id,
         prompt,
         ...optionalFields(model !== undefined ? { model } : undefined),
@@ -124,7 +120,7 @@ export function registerWritePlaneTools({
 
       return structuredWriteResult({
         handle: formatAgentHandle(record.id),
-        agent: { ...normalizeAgentRecord(record) },
+        agent: { ...record },
       });
     },
   );
@@ -146,11 +142,11 @@ export function registerWritePlaneTools({
     },
     async ({ workspace_id, id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
-      const record = await agents.stop(workspace, id);
+      const record = await agents.stopNormalized(workspace, id);
 
       return structuredWriteResult({
         handle: formatAgentHandle(record.id),
-        agent: { ...normalizeAgentRecord(record) },
+        agent: { ...record },
       });
     },
   );
@@ -177,7 +173,7 @@ export function registerWritePlaneTools({
     async ({ workspace_id, source, name, args, resume, write_mode }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
-      const run = await agents.runWorkflow(workspace, {
+      const run = await agents.runWorkflowNormalized(workspace, {
         ...optionalFields(source !== undefined ? { source } : undefined),
         ...optionalFields(name !== undefined ? { name } : undefined),
         ...optionalFields(args !== undefined && isJsonValue(args) ? { args } : undefined),
@@ -187,7 +183,7 @@ export function registerWritePlaneTools({
 
       return structuredWriteResult({
         handle: run.id,
-        workflow: { ...normalizeWorkflowRun(run) },
+        workflow: { ...run },
       });
     },
   );
@@ -209,11 +205,11 @@ export function registerWritePlaneTools({
     },
     async ({ workspace_id, id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
-      const run = await agents.cancelWorkflow(workspace, id);
+      const run = await agents.cancelWorkflowNormalized(workspace, id);
 
       return structuredWriteResult({
         handle: run.id,
-        workflow: { ...normalizeWorkflowRun(run) },
+        workflow: { ...run },
       });
     },
   );

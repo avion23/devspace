@@ -1,8 +1,9 @@
-import { relative, sep } from "node:path";
+import { relative } from "node:path";
 import { budgetTextOutput } from "../core/output-budget.js";
 import { git, gitCommandTimeoutMs, validateGitRefInput } from "../git.js";
 import { AccessDeniedError, isPathInsideRoot } from "../roots.js";
 import type { Workspace, WorkspaceRegistry } from "../workspaces.js";
+import { clampInt, toPosixPath } from "./shared.js";
 
 const MAX_OUTPUT_BYTES = 16 * 1024;
 const DEFAULT_LOG_LIMIT = 25;
@@ -11,6 +12,7 @@ const MAX_LOG_LIMIT = 200;
 
 const GIT_SAFETY_PREFIX_ARGS = [
   "--no-pager",
+  "--no-optional-locks",
   "-c",
   "diff.external=",
   "-c",
@@ -46,22 +48,6 @@ export interface GitReadResult {
   output: string;
   truncated: boolean;
   totalBytes: number;
-}
-
-function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
-  if (value === undefined || !Number.isFinite(value)) return fallback;
-
-  const truncated = Math.trunc(value);
-
-  if (truncated < min) return min;
-
-  if (truncated > max) return max;
-
-  return truncated;
-}
-
-function toPosixPath(pathValue: string): string {
-  return sep === "/" ? pathValue : pathValue.split(sep).join("/");
 }
 
 interface GitSubcommandArgs {
@@ -127,7 +113,7 @@ function buildGitSubcommandArgs(
 
     case "log": {
       const limit = clampInt(input.limit, DEFAULT_LOG_LIMIT, MIN_LOG_LIMIT, MAX_LOG_LIMIT);
-      const args = ["log", "--oneline", "--no-decorate", "-n", String(limit)];
+      const args = ["log", "--no-ext-diff", "--no-textconv", "--oneline", "--no-decorate", "-n", String(limit)];
 
       if (input.statOnly) {
         args.push("--stat");

@@ -13,10 +13,30 @@ export type ParsedJobHandle =
 const EXECUTION_PREFIX = "exec_";
 const PROCESS_PREFIX = "proc_";
 const WORKFLOW_PREFIX = "wfl_";
+const RUNTIME_WORKFLOW_PREFIX = "wf_";
 const GENERATED_AGENT_PREFIX = "agt_";
 const CUSTOM_AGENT_PREFIX = "agent:";
 const POSITIVE_CANONICAL_INTEGER = /^[1-9]\d*$/;
-const RESERVED_REQUEST_ID_PREFIXES = [EXECUTION_PREFIX, PROCESS_PREFIX, WORKFLOW_PREFIX, CUSTOM_AGENT_PREFIX] as const;
+
+const RESERVED_REQUEST_ID_PREFIXES = [
+  EXECUTION_PREFIX,
+  PROCESS_PREFIX,
+  WORKFLOW_PREFIX,
+  RUNTIME_WORKFLOW_PREFIX,
+  CUSTOM_AGENT_PREFIX,
+] as const;
+
+/** Canonical deduplication key unifying equivalent handles (such as agent aliases). */
+export function canonicalHandleKey(parsed: ParsedJobHandle): string {
+  switch (parsed.kind) {
+    case "execution":
+    case "workflow":
+    case "agent":
+      return `${parsed.kind}:${parsed.rawId}`;
+    case "process":
+      return `${parsed.kind}:${parsed.sessionId}`;
+  }
+}
 
 /** Format an execution ID as an `exec_`-prefixed job handle. */
 export function formatExecutionHandle(uuidOrId: string): string {
@@ -96,11 +116,12 @@ export function parseJobHandle(handle: string): ParsedJobHandle {
     return { kind: "process", id: handle, sessionId };
   }
 
-  if (handle.startsWith(WORKFLOW_PREFIX)) {
-    const suffix = handle.slice(WORKFLOW_PREFIX.length);
+  if (handle.startsWith(WORKFLOW_PREFIX) || handle.startsWith(RUNTIME_WORKFLOW_PREFIX)) {
+    const prefix = handle.startsWith(WORKFLOW_PREFIX) ? WORKFLOW_PREFIX : RUNTIME_WORKFLOW_PREFIX;
+    const suffix = handle.slice(prefix.length);
 
     if (suffix.length === 0) {
-      throw new Error(`Malformed workflow handle "${handle}": missing identifier after "${WORKFLOW_PREFIX}".`);
+      throw new Error(`Malformed workflow handle "${handle}": missing identifier after "${prefix}".`);
     }
 
     return { kind: "workflow", id: handle, rawId: handle };
@@ -118,12 +139,17 @@ export function parseJobHandle(handle: string): ParsedJobHandle {
 
   if (handle.startsWith(CUSTOM_AGENT_PREFIX)) {
     const rawId = handle.slice(CUSTOM_AGENT_PREFIX.length);
+
+    if (rawId.startsWith(GENERATED_AGENT_PREFIX)) {
+      throw new Error(`Malformed agent handle "${handle}": use "${rawId}" directly without "${CUSTOM_AGENT_PREFIX}".`);
+    }
+
     validateAgentId(rawId);
 
     return { kind: "agent", id: handle, rawId };
   }
 
   throw new Error(
-    `Invalid job handle "${handle}": expected prefix "${EXECUTION_PREFIX}", "${PROCESS_PREFIX}", "${WORKFLOW_PREFIX}", "${GENERATED_AGENT_PREFIX}", or "${CUSTOM_AGENT_PREFIX}".`,
+    `Invalid job handle "${handle}": expected prefix "${EXECUTION_PREFIX}", "${PROCESS_PREFIX}", "${RUNTIME_WORKFLOW_PREFIX}", "${WORKFLOW_PREFIX}", "${GENERATED_AGENT_PREFIX}", or "${CUSTOM_AGENT_PREFIX}".`,
   );
 }

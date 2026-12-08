@@ -1,6 +1,18 @@
 import type { AgentConfig, ServerConfig } from "../config.js";
+import { validateCustomAgentRequestId } from "../core/handles.js";
+import type {
+  AgentContinueBridgeInput,
+  AgentReadPort,
+  AgentRunBridgeInput,
+  AgentTargetSnapshotEntry,
+  AgentTargetsSnapshot,
+  AgentWritePort,
+  NormalizedAgentRecord,
+  NormalizedWorkflowRun,
+  UnavailableAgentTarget,
+  WorkflowRunBridgeInput,
+} from "../core/ports.js";
 import { optionalFields } from "../json-value.js";
-import type { JsonValue, WireInput } from "../json-value.js";
 import { getLocalAgentProviderAvailabilitySnapshot } from "../local-agent-availability.js";
 import {
   buildLocalAgentCatalog,
@@ -10,28 +22,27 @@ import {
 import { createLocalAgentClient, type LocalAgentClient } from "../local-agent-client.js";
 import { validateAgentId } from "../local-agent-id.js";
 import type { LocalAgentTurnEvents, LocalAgentTurnEventsQuery, LocalAgentWaitResult } from "../local-agent-manager.js";
-import type { LocalAgentDriverKind } from "../local-agent-provider.js";
-import type { LocalAgentWriteMode } from "../local-agent-runtime.js";
 import {
   sandboxExposure,
   type LocalAgentRecord,
-  type LocalAgentStatus,
   type LocalAgentWorkspaceScope,
 } from "../local-agent-store.js";
-import {
-  WorkflowError,
-  workflowFailure,
-  type WorkflowFailure,
-  type WorkflowRun,
-  type WorkflowStatus,
-  type WorkflowWriteMode,
-} from "../workflow-types.js";
+import type { WorkflowRun } from "../workflow-types.js";
 import type { Workspace } from "../workspaces.js";
 import type { Result as BetterResult } from "better-result";
 
 const AGENT_HANDLE_PREFIX = "agent:";
 
-const RESERVED_REQUEST_ID_PREFIXES = ["exec_", "proc_", "wfl_", "agent:"] as const;
+export type {
+  AgentContinueBridgeInput,
+  AgentRunBridgeInput,
+  AgentTargetSnapshotEntry,
+  AgentTargetsSnapshot,
+  NormalizedAgentRecord,
+  NormalizedWorkflowRun,
+  UnavailableAgentTarget,
+  WorkflowRunBridgeInput,
+};
 
 /** Structural client interface matching the subagent and workflow operations of `LocalAgentClient`. */
 export interface AgentClientLike extends Pick<
@@ -77,104 +88,6 @@ export class AgentBridgeError extends Error {
   }
 }
 
-/** One usable profile or provider entry returned by `AgentBridge.targets`. */
-export interface AgentTargetSnapshotEntry {
-  name: string;
-  kind: "profile" | "provider";
-  provider: string;
-  model?: string;
-  effort?: string;
-  description?: string;
-  note?: string;
-}
-
-/** One enabled provider that failed preflight or is unusable under current settings. */
-export interface UnavailableAgentTarget {
-  id: string;
-  reason: string;
-}
-
-/** Available and unavailable subagent targets for a workspace. */
-export interface AgentTargetsSnapshot {
-  enabled: boolean;
-  targets: AgentTargetSnapshotEntry[];
-  unavailable: UnavailableAgentTarget[];
-}
-
-/** Input payload for launching a new subagent run via `AgentBridge.run`. */
-export interface AgentRunBridgeInput {
-  target: string;
-  prompt: string;
-  model?: string;
-  effort?: string;
-  writeMode?: LocalAgentWriteMode;
-  requestId?: string;
-  worktree?: boolean | { branch?: string };
-}
-
-/** Input payload for continuing an existing subagent via `AgentBridge.continue`. */
-export interface AgentContinueBridgeInput {
-  agentId: string;
-  prompt: string;
-  model?: string;
-  effort?: string;
-  writeMode?: LocalAgentWriteMode;
-}
-
-/** Input payload for starting or resuming a workflow run via `AgentBridge.runWorkflow`. */
-export interface WorkflowRunBridgeInput {
-  source?: string;
-  name?: string;
-  args?: JsonValue;
-  resume?: string;
-  writeMode?: WorkflowWriteMode;
-}
-
-/** Normalized snapshot of a `LocalAgentRecord` suitable for downstream projection. */
-export interface NormalizedAgentRecord {
-  id: string;
-  workspaceId?: string;
-  workspaceRoot: string;
-  worktreePath?: string;
-  branch?: string;
-  profile: string;
-  provider: string;
-  driver: LocalAgentDriverKind;
-  model?: string;
-  effort?: string;
-  writeMode: LocalAgentWriteMode;
-  status: LocalAgentStatus;
-  latestTurnId?: string;
-  latestResponse?: string;
-  error?: string;
-  errorCode?: string;
-  errorRetryable?: boolean;
-  errorDetail?: string;
-  sandbox?: "full-access" | "worktree-embedded";
-  warnings?: string[];
-  previouslyUnsandboxed?: true;
-  lastUnsandboxedAt?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-/** Normalized snapshot of a `WorkflowRun` suitable for downstream projection. */
-export interface NormalizedWorkflowRun {
-  id: string;
-  name: string;
-  workspaceId?: string;
-  workspaceRoot: string;
-  status: WorkflowStatus;
-  writeMode: WorkflowWriteMode;
-  concurrency: number;
-  callCount: number;
-  resumeOf?: string;
-  result?: JsonValue;
-  error?: WorkflowFailure;
-  createdAt: string;
-  updatedAt: string;
-}
-
 /** Extracts the minimal `AgentConfig` slice from a `ServerConfig`. */
 export function toAgentConfig(config: ServerConfig): AgentConfig {
   return {
@@ -199,13 +112,6 @@ export function unwrapAgentResult<T, E extends AgentBridgeErrorLike>(
   return result.value;
 }
 
-/** Converts an untyped daemon/workflow failure payload into a typed `WorkflowError`. */
-export function workflowFailureToError(error: WireInput): WorkflowError {
-  const failure = workflowFailure(error);
-
-  return new WorkflowError(failure.code, failure.message, failure.retryable);
-}
-
 /** Normalizes a raw agent handle or ID, stripping a leading `agent:` prefix if present and validating syntax. */
 export function normalizeAgentId(rawAgentId: string): string {
   const candidate = rawAgentId.startsWith(AGENT_HANDLE_PREFIX)
@@ -213,19 +119,6 @@ export function normalizeAgentId(rawAgentId: string): string {
     : rawAgentId;
 
   return validateAgentId(candidate);
-}
-
-/** Validates a caller-supplied `requestId`, rejecting reserved handle prefixes. */
-export function validateAgentRequestId(requestId: string): string {
-  const validated = validateAgentId(requestId, "Request id");
-
-  for (const prefix of RESERVED_REQUEST_ID_PREFIXES) {
-    if (validated.startsWith(prefix)) {
-      throw new Error(`Request id '${validated}' cannot start with reserved prefix '${prefix}'.`);
-    }
-  }
-
-  return validated;
 }
 
 /** Maps a `LocalAgentRecord` into a normalized read-only projection. */
@@ -282,7 +175,7 @@ export function normalizeWorkflowRun(run: WorkflowRun): NormalizedWorkflowRun {
  * Construction and `targets()` never instantiate the daemon client; daemon-backed methods
  * enforce `config.subagents.enabled` and memoize a single client on first use.
  */
-export class AgentBridge {
+export class AgentBridge implements AgentReadPort, AgentWritePort {
   private client?: AgentClientLike;
 
   constructor(private readonly options: AgentBridgeOptions) {}
@@ -352,12 +245,24 @@ export class AgentBridge {
     return unwrapAgentResult(await this.getClient().list(this.scope(workspace)));
   }
 
+  /** Lists subagents in normalized read-only projection form. */
+  async listNormalized(workspace: Workspace): Promise<NormalizedAgentRecord[]> {
+    const records = await this.list(workspace);
+
+    return records.map(normalizeAgentRecord);
+  }
+
   /** Fetches the latest state for one subagent in the given workspace. */
   async show(workspace: Workspace, rawAgentId: string): Promise<LocalAgentRecord> {
     const client = this.getClient();
     const agentId = normalizeAgentId(rawAgentId);
 
     return unwrapAgentResult(await client.get(agentId, this.scope(workspace)));
+  }
+
+  /** Fetches one normalized subagent projection in the given workspace. */
+  async showNormalized(workspace: Workspace, rawAgentId: string): Promise<NormalizedAgentRecord> {
+    return normalizeAgentRecord(await this.show(workspace, rawAgentId));
   }
 
   /** Fetches persisted turn events for one subagent in the given workspace. */
@@ -418,7 +323,7 @@ export class AgentBridge {
   /** Launches a new subagent run scoped to the given workspace. */
   async run(workspace: Workspace, input: AgentRunBridgeInput): Promise<LocalAgentRecord> {
     const client = this.getClient();
-    const agentId = input.requestId !== undefined ? validateAgentRequestId(input.requestId) : undefined;
+    const agentId = input.requestId !== undefined ? validateCustomAgentRequestId(input.requestId) : undefined;
     const worktree = normalizeWorktreeOption(input.worktree);
     const scope = this.scope(workspace);
 
@@ -435,6 +340,11 @@ export class AgentBridge {
         ...optionalFields(worktree !== undefined ? { worktree } : undefined),
       }),
     );
+  }
+
+  /** Launches a subagent and returns its normalized snapshot. */
+  async runNormalized(workspace: Workspace, input: AgentRunBridgeInput): Promise<NormalizedAgentRecord> {
+    return normalizeAgentRecord(await this.run(workspace, input));
   }
 
   /** Continues an existing subagent in the given workspace with a follow-up prompt. */
@@ -456,12 +366,22 @@ export class AgentBridge {
     );
   }
 
+  /** Continues an existing subagent and returns its normalized snapshot. */
+  async continueNormalized(workspace: Workspace, input: AgentContinueBridgeInput): Promise<NormalizedAgentRecord> {
+    return normalizeAgentRecord(await this.continue(workspace, input));
+  }
+
   /** Stops an active subagent in the given workspace. */
   async stop(workspace: Workspace, rawAgentId: string): Promise<LocalAgentRecord> {
     const client = this.getClient();
     const agentId = normalizeAgentId(rawAgentId);
 
     return unwrapAgentResult(await client.stopAgent(agentId, this.scope(workspace)));
+  }
+
+  /** Stops an active subagent and returns its normalized snapshot. */
+  async stopNormalized(workspace: Workspace, rawAgentId: string): Promise<NormalizedAgentRecord> {
+    return normalizeAgentRecord(await this.stop(workspace, rawAgentId));
   }
 
   /** Starts or resumes a workflow run scoped to the given workspace. */
@@ -482,9 +402,19 @@ export class AgentBridge {
     );
   }
 
+  /** Starts or resumes a workflow run and returns its normalized snapshot. */
+  async runWorkflowNormalized(workspace: Workspace, input: WorkflowRunBridgeInput): Promise<NormalizedWorkflowRun> {
+    return normalizeWorkflowRun(await this.runWorkflow(workspace, input));
+  }
+
   /** Cancels a workflow run in the given workspace. */
   async cancelWorkflow(workspace: Workspace, workflowId: string): Promise<WorkflowRun> {
     return unwrapAgentResult(await this.getClient().cancelWorkflow(workflowId, this.scope(workspace)));
+  }
+
+  /** Cancels a workflow run and returns its normalized snapshot. */
+  async cancelWorkflowNormalized(workspace: Workspace, workflowId: string): Promise<NormalizedWorkflowRun> {
+    return normalizeWorkflowRun(await this.cancelWorkflow(workspace, workflowId));
   }
 
   private assertEnabled(): void {

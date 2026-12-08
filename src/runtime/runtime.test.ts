@@ -13,8 +13,10 @@ import { ProcessSessionManager } from "../process-sessions.js";
 import { writeTestDevspaceConfig } from "../test-support/config.js";
 import { textBlock } from "../tool-surfaces/shared.js";
 import type { WorkflowRun } from "../workflow-types.js";
-import type { Workspace } from "../workspaces.js";
-import { AgentBridge, type AgentClientLike } from "../write-plane/agent-bridge.js";
+import { WorkspaceRegistry, type Workspace } from "../workspaces.js";
+import { registerReadPlaneTools } from "../read-plane/register.js";
+import { registerWritePlaneTools } from "../write-plane/register.js";
+import { AgentBridge, type AgentClientLike } from "./agent-bridge.js";
 import { CodeModeRegistry } from "./code-registry.js";
 import { JobCoordinator } from "./job-coordinator.js";
 import { QueryRunner } from "./query-runner.js";
@@ -360,4 +362,189 @@ test("JobCoordinator unifies executions, processes, and lazy agents across list,
   assert.equal(cancelled[0]!.status, "cancelled");
   assert.equal(cancelled[1]!.status, "cancelled");
   assert.equal(cancelledAgentId, "agt_mock1234");
+});
+
+test("ProcessSessionManager.readOwnedLog handles > 2 * maxBytes UTF-8 multi-byte logs without replacement chars", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-utf8-log-"));
+  t.after(async () => rm(workDir, { recursive: true, force: true }));
+
+  const processes = new ProcessSessionManager({
+    logDir: join(workDir, "logs"),
+    defaultExecYieldMs: 2_000,
+    defaultPollYieldMs: 2_000,
+    maxYieldMs: 5_000,
+  });
+
+  t.after(async () => processes.shutdown());
+
+  // 2000 copies of "é🚀" -> ~12KB log, yield immediately so session stays retained for waitOwned/readOwnedLog with maxBytes=2048.
+  const started = await processes.start({
+    workspaceId: "ws_utf8",
+    callerId: "owner_utf8",
+    cwd: workDir,
+    command: "node -e \"setTimeout(() => process.stdout.write('é🚀'.repeat(2000) + '\\\\nTAIL_OK\\\\n'), 30)\"",
+    yieldTimeMs: 0,
+  });
+
+  assert.equal(started.running, true);
+  assert.ok(started.sessionId);
+
+  const waited = await processes.waitOwned("ws_utf8", started.sessionId, 5_000, "owner_utf8");
+  assert.equal(waited.running, false);
+
+  const log = await processes.readOwnedLog("ws_utf8", started.sessionId, "owner_utf8", 2048);
+  assert.match(log, /TAIL_OK/);
+  assert.equal(log.includes("\ufffd"), false);
+});
+
+test("JobCoordinator handles wf_ workflow handles, wait(any) sibling rejection resilience, and caller AbortSignal", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-wf-wait-"));
+  t.after(async () => rm(workDir, { recursive: true, force: true }));
+
+  const workspace = testWorkspace(workDir);
+
+  const env = writeTestDevspaceConfig(join(workDir, "config"), {
+    storage: { stateDir: join(workDir, "state") },
+    workspaces: { allowedRoots: [workDir] },
+    subagents: {
+      enabled: true,
+      instructions: "on-demand",
+      providers: [],
+      sandboxFallback: "fail",
+    },
+  });
+
+  const config = loadConfig(env);
+
+  const processes = new ProcessSessionManager({
+    logDir: join(workDir, "logs"),
+    defaultExecYieldMs: 1_000,
+    defaultPollYieldMs: 1_000,
+    maxYieldMs: 10_000,
+  });
+
+  const executions = new CodeModeExecutions(processes, {
+    defaultExecYieldMs: 1_000,
+    defaultPollYieldMs: 1_000,
+    maxYieldMs: 10_000,
+  });
+
+  t.after(async () => {
+    await executions.shutdown();
+    await processes.shutdown();
+  });
+
+  const mockWorkflow: WorkflowRun = {
+    id: "wf_runtime_1",
+    name: "verify",
+    workspaceRoot: workspace.root,
+    workspaceId: workspace.id,
+    status: "interrupted",
+    writeMode: "read_only",
+    concurrency: 1,
+    callCount: 2,
+    error: { code: "INTERRUPTED", message: "workflow interrupted", retryable: false },
+    createdAt: "2026-12-08T00:00:00Z",
+    updatedAt: "2026-12-08T00:00:01Z",
+  };
+
+  let waitAgentCalls = 0;
+
+  const mockClient: AgentClientLike = {
+    // SAFETY: Mock returns an empty unused LocalAgentRecord when start/continue are not exercised.
+    start: async () => Result.ok({} as LocalAgentRecord),
+    // SAFETY: Mock returns an empty unused LocalAgentRecord when start/continue are not exercised.
+    continue: async () => Result.ok({} as LocalAgentRecord),
+    get: async (id: string) => Result.ok({
+      id,
+      workspaceId: workspace.id,
+      workspaceRoot: workspace.root,
+      profileName: "reviewer",
+      providerInstanceId: "codex",
+      driver: "codex",
+      writeMode: "read_only",
+      status: "running",
+      createdAt: "2026-12-08T00:00:00Z",
+      updatedAt: "2026-12-08T00:00:00Z",
+    }),
+    list: async () => Result.ok([]),
+    wait: async () => {
+      waitAgentCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      throw new Error("transient agentd wait failure");
+    },
+    stopAgent: async (id: string) => Result.ok({
+      id,
+      workspaceId: workspace.id,
+      workspaceRoot: workspace.root,
+      profileName: "reviewer",
+      providerInstanceId: "codex",
+      driver: "codex",
+      writeMode: "read_only",
+      status: "stopped",
+      createdAt: "2026-12-08T00:00:00Z",
+      updatedAt: "2026-12-08T00:00:00Z",
+    }),
+    events: async (agentId: string) => Result.ok({ agentId, turnId: "trn_1", status: "completed", events: [] }),
+    runWorkflow: async () => Result.ok(mockWorkflow),
+    getWorkflow: async () => Result.ok(mockWorkflow),
+    listWorkflows: async () => Result.ok([mockWorkflow]),
+    waitWorkflow: async () => Result.ok(mockWorkflow),
+    cancelWorkflow: async () => Result.ok({ ...mockWorkflow, status: "cancelled" }),
+  };
+
+  const agents = new AgentBridge({ config, clientFactory: () => mockClient });
+
+  const coordinator = new JobCoordinator({
+    executions,
+    processes,
+    agents,
+    defaultWaitYieldMs: 2_000,
+    maxWaitYieldMs: 5_000,
+  });
+
+  // `wf_` interrupted workflow maps to failed terminal snapshot.
+  const wfWait = await coordinator.wait(workspace, ["wf_runtime_1"], "owner_1");
+  assert.equal(wfWait.done, true);
+  assert.equal(wfWait.jobs[0]!.status, "failed");
+  assert.equal(wfWait.jobs[0]!.error, "workflow interrupted");
+
+  const fastProc = await processes.start({
+    workspaceId: workspace.id,
+    callerId: "owner_1",
+    cwd: workspace.root,
+    command: "node -e \"setTimeout(() => console.log('win'), 20)\"",
+    yieldTimeMs: 0,
+  });
+
+  const procHandle = `proc_${fastProc.sessionId}`;
+
+  // `wait(mode: "any")` succeeds when proc completes even though sibling agent waiter fails transiently.
+  const resilientAny = await coordinator.wait(workspace, ["agt_flaky", procHandle], "owner_1", {
+    mode: "any",
+    yieldTimeMs: 2_000,
+  });
+
+  assert.equal(resilientAny.done, true);
+  assert.equal(waitAgentCalls, 1);
+  assert.deepEqual(resilientAny.completed_ids, [procHandle]);
+  assert.deepEqual(resilientAny.running_ids, ["agt_flaky"]);
+
+  // Caller AbortSignal cancels QueryRunner cleanly without waiting for timeout.
+  const registry = new CodeModeRegistry();
+  const wsRegistry = new WorkspaceRegistry(config);
+  registerReadPlaneTools({ target: registry.registrationTarget, workspaces: wsRegistry, jobs: coordinator, agents });
+  registerWritePlaneTools({ target: registry.registrationTarget, workspaces: wsRegistry, agents });
+
+  assert.ok(registry.queryTools(workspace.id).some((tool) => tool.name === "agent_targets"));
+  assert.equal(registry.queryTools(workspace.id).some((tool) => tool.name === "agent_run"), false);
+  assert.ok(registry.executeTools(workspace.id).some((tool) => tool.name === "agent_run"));
+  assert.ok(registry.executeTools(workspace.id).some((tool) => tool.name === "workflow_run"));
+
+  const runner = new QueryRunner({ defaultYieldMs: 5_000, maxYieldMs: 10_000 });
+  const abortController = new AbortController();
+  abortController.abort();
+  const abortedQuery = await runner.run(registry, workspace.id, "return 1;", { signal: abortController.signal });
+  assert.equal(abortedQuery.status, "failed");
+  assert.match(abortedQuery.error ?? "", /aborted/i);
 });

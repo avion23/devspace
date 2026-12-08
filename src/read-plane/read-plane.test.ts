@@ -205,6 +205,8 @@ test("searchFilesTool falls back cleanly to node engine when rg is missing", {
   await mkdir(join(repoDir, "node_modules", "dep"), { recursive: true });
   await writeFile(join(repoDir, "node_modules", "dep", "mod.ts"), "TargetToken\n");
   await writeFile(join(repoDir, "src", "code.ts"), `const value = "TargetToken";\n${"x".repeat(350)}\n`);
+  await writeFile(join(repoDir, "src", "doc.md"), "TargetToken in markdown\n");
+  await writeFile(join(repoDir, "src", "oversized.ts"), `${"TargetToken ".repeat(200_000)}\n`);
   await writeFile(join(repoDir, "src", "binary.dat"), Buffer.from([0x54, 0x61, 0x72, 0x00, 0x67]));
   await writeFile(join(outsideDir, "secret.ts"), "TargetToken\n");
   await symlink(join(outsideDir, "secret.ts"), join(repoDir, "src", "link.ts"));
@@ -216,7 +218,7 @@ test("searchFilesTool falls back cleanly to node engine when rg is missing", {
     const result = await searchFilesTool(workspace, registry, {
       pattern: "targettoken",
       caseSensitive: false,
-      glob: "*.ts",
+      glob: "{*.ts,*.md}",
       literal: true,
     });
 
@@ -224,6 +226,7 @@ test("searchFilesTool falls back cleanly to node engine when rg is missing", {
     assert.equal(result.truncated, false);
     assert.deepEqual(result.matches, [
       { path: "src/code.ts", line: 1, text: 'const value = "TargetToken";' },
+      { path: "src/doc.md", line: 1, text: "TargetToken in markdown" },
     ]);
 
     const longLineResult = await searchFilesTool(workspace, registry, {

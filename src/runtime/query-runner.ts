@@ -1,16 +1,17 @@
 import type { CodemodeResult } from "@earendil-works/pi-codemode";
 import {
-  concurrencyLimiter,
   DEFAULT_CODE_MODE_YIELD_MS,
-  MAX_CALLS,
   MAX_CODE_MODE_YIELD_MS,
-  MAX_CONCURRENT_CALLS,
 } from "../code-mode-executions.js";
+import {
+  concurrencyLimiter,
+  MAX_CODE_MODE_CALLS,
+  MAX_CODE_MODE_CONCURRENT_CALLS,
+  SANDBOX_MEMORY_LIMIT_BYTES,
+} from "../core/concurrency.js";
 import { optionalFields, type WireInput } from "../json-value.js";
 import { LOCAL_CALLER_ID } from "../process-sessions.js";
 import type { CodeModeRegistry } from "./code-registry.js";
-
-const SANDBOX_MEMORY_LIMIT_BYTES = 256 * 1024 * 1024;
 
 /** Options configuring bounded execution timeouts for `QueryRunner`. */
 export interface QueryRunnerOptions {
@@ -66,21 +67,32 @@ export class QueryRunner {
     registry: CodeModeRegistry,
     workspaceId: string,
     code: string,
-    options: { yieldTimeMs?: number; callerId?: string } = {},
+    options: { yieldTimeMs?: number; callerId?: string; signal?: AbortSignal } = {},
   ): Promise<QueryResult> {
     const callerId = options.callerId ?? LOCAL_CALLER_ID;
     const timeoutMs = clampQueryTimeout(options.yieldTimeMs, this.defaultYieldMs, this.maxYieldMs);
     const controller = new AbortController();
+
+    if (options.signal?.aborted) {
+      return {
+        status: "failed",
+        error: "Query execution aborted.",
+      };
+    }
+
+    const onCallerAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+
     const { CodemodeSandbox } = await import("@earendil-works/pi-codemode");
 
     let calls = 0;
-    const limit = concurrencyLimiter(MAX_CONCURRENT_CALLS);
+    const limit = concurrencyLimiter(MAX_CODE_MODE_CONCURRENT_CALLS);
 
     const tools = registry.queryTools(workspaceId, callerId).map((tool) => ({
       ...tool,
       execute: async (args: WireInput, context: Parameters<typeof tool.execute>[1]) => {
-        if (++calls > MAX_CALLS) {
-          throw new Error(`Query call limit exceeded: ${MAX_CALLS} tool calls.`);
+        if (++calls > MAX_CODE_MODE_CALLS) {
+          throw new Error(`Query call limit exceeded: ${MAX_CODE_MODE_CALLS} tool calls.`);
         }
 
         return limit(async () => {
@@ -130,6 +142,7 @@ export class QueryRunner {
         error: error instanceof Error ? error.message : String(error),
       };
     } finally {
+      options.signal?.removeEventListener("abort", onCallerAbort);
       controller.abort();
       await sandbox.close();
     }

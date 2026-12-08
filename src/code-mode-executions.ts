@@ -2,17 +2,25 @@ import { optionalFields } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { randomUUID } from "node:crypto";
 import type { CodemodeResult } from "@earendil-works/pi-codemode";
-import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "./process-sessions.js";
+import {
+  concurrencyLimiter,
+  MAX_CODE_MODE_CALLS,
+  MAX_CODE_MODE_CONCURRENT_CALLS,
+  SANDBOX_MEMORY_LIMIT_BYTES,
+} from "./core/concurrency.js";
 import { formatExecutionHandle } from "./core/handles.js";
+import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "./process-sessions.js";
 import type { CodeModeRegistry } from "./runtime/code-registry.js";
 import { canTransition, transition, type TransitionTable } from "./fsm.js";
+
+export { concurrencyLimiter };
 
 export const DEFAULT_CODE_MODE_YIELD_MS = 50_000;
 export const DEFAULT_CODE_MODE_POLL_MS = 50_000;
 export const MAX_CODE_MODE_YIELD_MS = 55_000;
 export const MAX_SCRIPT_MS = 60 * 60_000;
-export const MAX_CALLS = 128;
-export const MAX_CONCURRENT_CALLS = 8;
+export const MAX_CALLS = MAX_CODE_MODE_CALLS;
+export const MAX_CONCURRENT_CALLS = MAX_CODE_MODE_CONCURRENT_CALLS;
 
 // Each running script holds a worker with its own 256 MiB heap allowance.
 export const MAX_RUNNING_EXECUTIONS = 8;
@@ -75,26 +83,6 @@ export interface ExecutionSnapshot {
   output?: string[];
   error?: string;
   calls?: CodemodeResult["calls"];
-}
-
-/** Runs at most `max` tasks at once; a finishing task hands its slot straight to the next waiter. */
-export function concurrencyLimiter(max: number): <T>(task: () => Promise<T>) => Promise<T> {
-  let active = 0;
-  const waiters: Array<() => void> = [];
-
-  return async (task) => {
-    if (active < max) active++;
-    else await new Promise<void>((resolve) => waiters.push(resolve));
-
-    try {
-      return await task();
-    } finally {
-      const next = waiters.shift();
-
-      if (next) next();
-      else active--;
-    }
-  };
 }
 
 function yieldWindow(ms: number | undefined, fallback: number, maximum: number): number {
@@ -174,19 +162,6 @@ export class CodeModeExecutions {
 
     this.executions.set(id, execution);
     execution.done = this.run(execution, registry, code);
-    await this.wait(execution, yieldMs);
-
-    return this.snapshot(execution);
-  }
-
-  async poll(
-    workspaceId: string,
-    id: string,
-    yieldTimeMs?: number,
-    callerId = LOCAL_CALLER_ID,
-  ): Promise<ExecutionSnapshot> {
-    const execution = this.get(workspaceId, id, callerId);
-    const yieldMs = yieldWindow(yieldTimeMs, this.defaultPollYieldMs, this.maxYieldMs);
     await this.wait(execution, yieldMs);
 
     return this.snapshot(execution);
@@ -366,7 +341,7 @@ export class CodeModeExecutions {
       const sandbox = new CodemodeSandbox({
         tools,
         timeoutMs: this.maxScriptMs,
-        memoryLimitBytes: 256 * 1024 * 1024,
+        memoryLimitBytes: SANDBOX_MEMORY_LIMIT_BYTES,
       });
 
       try {

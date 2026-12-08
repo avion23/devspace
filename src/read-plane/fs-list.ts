@@ -1,8 +1,15 @@
 import type { Dirent } from "node:fs";
 import { lstat, readdir, realpath, stat } from "node:fs/promises";
-import { join, relative, sep } from "node:path";
+import { join, relative } from "node:path";
 import { AccessDeniedError, isPathInsideRoot } from "../roots.js";
 import type { Workspace, WorkspaceRegistry } from "../workspaces.js";
+import {
+  ALWAYS_SKIPPED_DIRS,
+  clampInt,
+  compareLexicographically,
+  sortDirents,
+  toPosixPath,
+} from "./shared.js";
 
 const DEFAULT_MAX_DEPTH = 4;
 const MIN_MAX_DEPTH = 1;
@@ -11,8 +18,6 @@ const MAX_MAX_DEPTH = 10;
 const DEFAULT_MAX_ENTRIES = 300;
 const MIN_MAX_ENTRIES = 1;
 const MAX_MAX_ENTRIES = 2000;
-
-const ALWAYS_SKIPPED_DIRS = new Set([".git", "node_modules"]);
 
 /** Input options for listing workspace files and directories. */
 export interface ListFilesInput {
@@ -27,34 +32,6 @@ export interface ListFilesResult {
   root: string;
   entries: string[];
   truncated: boolean;
-}
-
-function clampInt(value: number | undefined, fallback: number, min: number, max: number): number {
-  if (value === undefined || !Number.isFinite(value)) return fallback;
-
-  const truncated = Math.trunc(value);
-
-  if (truncated < min) return min;
-
-  if (truncated > max) return max;
-
-  return truncated;
-}
-
-function toPosixPath(pathValue: string): string {
-  return sep === "/" ? pathValue : pathValue.split(sep).join("/");
-}
-
-function compareLexicographically(a: string, b: string): number {
-  if (a < b) return -1;
-
-  if (a > b) return 1;
-
-  return 0;
-}
-
-function sortDirents(entries: Dirent[]): Dirent[] {
-  return [...entries].sort((a, b) => compareLexicographically(a.name, b.name));
 }
 
 interface ClassifiedEntry {

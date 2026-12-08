@@ -173,7 +173,7 @@ export function registerCqrsTools({
       }),
       annotations: READ_ONLY_MCP_ANNOTATIONS,
     },
-    async ({ workspace_id, code, yield_time_ms }, { authInfo }) => {
+    async ({ workspace_id, code, yield_time_ms }, { authInfo, signal }) => {
       const startedAt = performance.now();
 
       return queryResponse(await runLoggedToolOperation(
@@ -186,6 +186,7 @@ export function registerCqrsTools({
           return queries.run(registry, workspace_id, code, {
             yieldTimeMs: yield_time_ms,
             callerId: authInfo?.clientId ?? LOCAL_CALLER_ID,
+            signal,
           });
         },
         (result) => ({
@@ -258,7 +259,7 @@ export function registerCqrsTools({
       outputSchema: resultOutputSchema(waitResultFields),
       annotations: READ_ONLY_MCP_ANNOTATIONS,
     },
-    async ({ workspace_id, ids, mode, yield_time_ms }, { authInfo }) => {
+    async ({ workspace_id, ids, mode, yield_time_ms }, { authInfo, signal }) => {
       const startedAt = performance.now();
       const firstId = ids[0];
 
@@ -276,6 +277,7 @@ export function registerCqrsTools({
           return jobs.wait(workspace, ids, authInfo?.clientId ?? LOCAL_CALLER_ID, {
             ...optionalFields(mode !== undefined ? { mode } : undefined),
             ...optionalFields(yield_time_ms !== undefined ? { yieldTimeMs: yield_time_ms } : undefined),
+            signal,
           });
         },
         (result) => ({

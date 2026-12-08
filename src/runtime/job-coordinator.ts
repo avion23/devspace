@@ -1,4 +1,5 @@
 import {
+  canonicalHandleKey,
   formatAgentHandle,
   formatProcessHandle,
   parseJobHandle,
@@ -13,6 +14,7 @@ import {
   type WaitResult,
 } from "../core/job-types.js";
 import { budgetTextOutput, type BudgetedOutput } from "../core/output-budget.js";
+import type { JobReadPort } from "../core/ports.js";
 import type { CodeModeExecutions, ExecutionSnapshot } from "../code-mode-executions.js";
 import { isJsonValue, optionalFields, type JsonValue, type WireInput } from "../json-value.js";
 import type { LocalAgentTurnEvent } from "../local-agent-events.js";
@@ -21,7 +23,7 @@ import type { LocalAgentRecord } from "../local-agent-store.js";
 import type { ProcessSessionManager, ProcessSessionSummary } from "../process-sessions.js";
 import type { WorkflowRun, WorkflowStatus } from "../workflow-types.js";
 import type { Workspace } from "../workspaces.js";
-import type { AgentBridge } from "../write-plane/agent-bridge.js";
+import type { AgentBridge } from "./agent-bridge.js";
 
 const DEFAULT_WAIT_YIELD_MS = 50_000;
 const MAX_WAIT_YIELD_MS = 55_000;
@@ -50,6 +52,7 @@ export interface JobLogOptions {
 export interface JobWaitOptions {
   mode?: WaitMode;
   yieldTimeMs?: number;
+  signal?: AbortSignal;
 }
 
 function toJsonResultValue(value: WireInput): JsonValue | undefined {
@@ -244,10 +247,11 @@ function uniqueParsedHandles(ids: readonly string[]): ParsedJobHandle[] {
 
   for (const id of ids) {
     const entry = parseJobHandle(id);
+    const dedupeKey = canonicalHandleKey(entry);
 
-    if (seen.has(entry.id)) continue;
+    if (seen.has(dedupeKey)) continue;
 
-    seen.add(entry.id);
+    seen.add(dedupeKey);
     parsed.push(entry);
   }
 
@@ -258,7 +262,7 @@ function uniqueParsedHandles(ids: readonly string[]): ParsedJobHandle[] {
  * Coordinates lifecycle inspection, log reading, multi-handle barrier waits,
  * and cancellation across Code Mode scripts, process sessions, agents, and workflows.
  */
-export class JobCoordinator {
+export class JobCoordinator implements JobReadPort {
   private readonly defaultWaitYieldMs: number;
   private readonly maxWaitYieldMs: number;
 
@@ -387,18 +391,22 @@ export class JobCoordinator {
     const anyInitialTerminal = initialSnapshots.some((snapshot) => isTerminalJobStatus(snapshot.status));
     const allInitialTerminal = initialSnapshots.every((snapshot) => isTerminalJobStatus(snapshot.status));
 
-    if ((mode === "any" && anyInitialTerminal) || allInitialTerminal || yieldMs === 0) {
+    if ((mode === "any" && anyInitialTerminal) || allInitialTerminal || yieldMs === 0 || options.signal?.aborted) {
       return buildWaitResult(mode, initialSnapshots);
     }
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), yieldMs);
+    const onCallerAbort = () => controller.abort();
+    options.signal?.addEventListener("abort", onCallerAbort, { once: true });
+
     const latestById = new Map<string, JobSnapshot>();
 
     for (const snapshot of initialSnapshots) {
       latestById.set(snapshot.id, snapshot);
     }
 
+    const waiterErrors: Error[] = [];
     const waiters: Array<Promise<void>> = [];
 
     for (const [index, parsed] of parsedHandles.entries()) {
@@ -407,31 +415,49 @@ export class JobCoordinator {
       if (isTerminalJobStatus(initial.status)) continue;
 
       waiters.push((async () => {
-        const updated = await this.waitForParsedHandle(
-          workspace,
-          parsed,
-          yieldMs,
-          callerId,
-          controller.signal,
-        );
+        try {
+          const updated = await this.waitForParsedHandle(
+            workspace,
+            parsed,
+            yieldMs,
+            callerId,
+            controller.signal,
+          );
 
-        latestById.set(parsed.id, updated);
+          if (updated) {
+            latestById.set(parsed.id, updated);
 
-        if (mode === "any" && isTerminalJobStatus(updated.status)) {
-          controller.abort();
+            if (mode === "any" && isTerminalJobStatus(updated.status)) {
+              controller.abort();
+            }
+          }
+        } catch (error) {
+          const normalizedError = error instanceof Error ? error : new Error(String(error));
+          waiterErrors.push(normalizedError);
+
+          if (mode === "all") {
+            controller.abort();
+          }
         }
       })());
     }
 
     try {
-      await Promise.all(waiters);
+      await Promise.allSettled(waiters);
     } finally {
+      options.signal?.removeEventListener("abort", onCallerAbort);
+      controller.abort();
       clearTimeout(timer);
     }
 
     const finalSnapshots = parsedHandles.map((parsed) => latestById.get(parsed.id)!);
+    const result = buildWaitResult(mode, finalSnapshots);
 
-    return buildWaitResult(mode, finalSnapshots);
+    if (waiterErrors.length > 0 && !(mode === "any" && result.completed_ids.length > 0)) {
+      throw waiterErrors[0]!;
+    }
+
+    return result;
   }
 
   /** Cancels every named job handle after validating all handles and caller ownership upfront. */
@@ -500,7 +526,7 @@ export class JobCoordinator {
     timeoutMs: number,
     callerId: string,
     signal: AbortSignal,
-  ): Promise<JobSnapshot> {
+  ): Promise<JobSnapshot | undefined> {
     switch (parsed.kind) {
       case "execution":
         return executionToJobSnapshot(
@@ -520,13 +546,13 @@ export class JobCoordinator {
           const entry = results[0];
 
           if (!entry) {
-            return await this.getParsedStatus(workspace, parsed, callerId);
+            return undefined;
           }
 
           return agentWaitResultToJobSnapshot(parsed.id, entry);
         } catch (error) {
           if (signal.aborted) {
-            return await this.getParsedStatus(workspace, parsed, callerId);
+            return undefined;
           }
 
           throw error;
@@ -542,7 +568,7 @@ export class JobCoordinator {
           );
         } catch (error) {
           if (signal.aborted) {
-            return await this.getParsedStatus(workspace, parsed, callerId);
+            return undefined;
           }
 
           throw error;
