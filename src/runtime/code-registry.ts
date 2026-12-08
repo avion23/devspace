@@ -17,42 +17,66 @@ type Handler = (
 
 type ZodObjectSpec = NonNullable<Parameters<typeof z.object>[0]>;
 
-const annotationsSchema = z.object({
-  readOnlyHint: z.boolean().optional(),
+const definitionSchema = z.object({
+  description: z.string().min(1),
+  annotations: z.object({ readOnlyHint: z.boolean().optional() }).passthrough().optional(),
 }).passthrough();
+
+/** Which plane may call a tool: `query` tools are also callable from `execute`; `execute` tools never from `query`. */
+type ToolPlane = "query" | "execute";
 
 interface Entry {
   name: string;
   description: string;
-  readOnly: boolean;
+  plane: ToolPlane;
   input: z.ZodObject<ZodObjectSpec>;
   output: z.ZodObject<ZodObjectSpec>;
+  /** JSON Schemas are derived once at registration; `workspace_id` is bound by the registry, not by scripts. */
+  inputJsonSchema: JsonObject;
+  outputJsonSchema: JsonObject;
   handler: Handler;
 }
 
 /**
- * Collects internal tool registrations and exposes separate capability planes
- * for strictly read-only `query` scripts and full `execute` scripts.
+ * Collects internal tool registrations and partitions them into two disjoint sets:
+ * tools annotated `readOnlyHint: true` form the `query` plane, everything else is
+ * `execute`-only. A tool without the annotation is treated as mutating.
  */
 export class CodeModeRegistry {
   private readonly entries = new Map<string, Entry>();
 
   readonly registrationTarget: McpRegistrationTarget = {
-    // SAFETY: Internal surface registrations pass `(name, definition, handler)` matching the modern MCP shape.
+    // SAFETY: Internal surface registrations pass `(name, definition, handler)` matching the modern MCP form.
     registerTool: unsafeNarrow<McpRegistrationTarget["registerTool"]>((name: string, definition: JsonObject, handler: Handler) => {
-      // SAFETY: Tool schemas registered on internalTarget are Zod object field maps.
-      const input = z.object(unsafeNarrow<Parameters<typeof z.object>[0]>(definition.inputSchema));
-      // SAFETY: Tool output schemas registered on internalTarget are Zod object field maps.
-      const output = z.object(unsafeNarrow<Parameters<typeof z.object>[0]>(definition.outputSchema));
-      const parsedAnnotations = annotationsSchema.safeParse(definition.annotations);
+      if (this.entries.has(name)) {
+        throw new Error(`Code Mode tool "${name}" is already registered.`);
+      }
+
+      const parsed = definitionSchema.safeParse(definition);
+
+      if (!parsed.success) {
+        throw new Error(`Code Mode tool "${name}" has an invalid definition: ${parsed.error.message}`);
+      }
+
+      // SAFETY: Tool schemas registered on the internal target are Zod object field maps.
+      const input = z.object(unsafeNarrow<ZodObjectSpec>(definition.inputSchema));
+      // SAFETY: Tool output schemas registered on the internal target are Zod object field maps.
+      const output = z.object(unsafeNarrow<ZodObjectSpec>(definition.outputSchema));
+
+      if (!("workspace_id" in input.shape)) {
+        throw new Error(`Code Mode tool "${name}" must declare workspace_id: the registry binds it for every script call.`);
+      }
 
       this.entries.set(name, {
         name,
-        // SAFETY: Registered tool definitions always carry a string description.
-        description: definition.description as string,
-        readOnly: parsedAnnotations.success && parsedAnnotations.data.readOnlyHint === true,
+        description: parsed.data.description,
+        plane: parsed.data.annotations?.readOnlyHint === true ? "query" : "execute",
         input,
         output,
+        // SAFETY: z.toJSONSchema returns a plain JSON Schema object.
+        inputJsonSchema: unsafeNarrow<JsonObject>(z.toJSONSchema(input.omit({ workspace_id: true }))),
+        // SAFETY: z.toJSONSchema returns a plain JSON Schema object.
+        outputJsonSchema: unsafeNarrow<JsonObject>(z.toJSONSchema(output)),
         handler,
       });
 
@@ -61,58 +85,56 @@ export class CodeModeRegistry {
     registerResource: unsafeNarrow<McpRegistrationTarget["registerResource"]>((() => undefined)),
   };
 
-  /** TypeScript declarations strictly for tools annotated with `readOnlyHint: true`. */
+  /** TypeScript declarations for the read-only tools callable from both `query` and `execute`. */
   querySignatures(): string {
-    return this.renderForEntries(this.filterEntries(true));
+    return this.render(this.entriesIn("query"));
   }
 
-  /** TypeScript declarations for all registered workspace and agent tools. */
-  executeSignatures(): string {
-    return this.renderForEntries([...this.entries.values()]);
+  /** TypeScript declarations for the mutating tools callable only from `execute`. */
+  executeOnlySignatures(): string {
+    return this.render(this.entriesIn("execute"));
   }
 
-  /** Returns callable handles strictly for `readOnlyHint: true` tools. */
+  /** Callable tools for a `query` script: strictly the read-only plane. */
   queryTools(workspaceId: string, callerId?: string): CodemodeTool[] {
-    return this.buildTools(this.filterEntries(true), workspaceId, callerId);
+    return this.bind(this.entriesIn("query"), workspaceId, callerId);
   }
 
-  /** Returns callable handles for all tools available to `execute` scripts. */
+  /** Callable tools for an `execute` script: both planes. */
   executeTools(workspaceId: string, callerId?: string): CodemodeTool[] {
-    return this.buildTools([...this.entries.values()], workspaceId, callerId);
+    return this.bind([...this.entries.values()], workspaceId, callerId);
   }
 
-  private filterEntries(readOnly: boolean): Entry[] {
+  private entriesIn(plane: ToolPlane): Entry[] {
     const matched: Entry[] = [];
 
     for (const entry of this.entries.values()) {
-      if (entry.readOnly === readOnly) {
-        matched.push(entry);
-      }
+      if (entry.plane === plane) matched.push(entry);
     }
 
     return matched;
   }
 
-  private renderForEntries(entries: readonly Entry[]): string {
+  private render(entries: readonly Entry[]): string {
     return renderDeclarations({
       tools: entries.map((entry) => ({
         name: entry.name,
         description: entry.description,
-        inputSchema: z.toJSONSchema(entry.input.omit({ workspace_id: true })),
-        outputSchema: z.toJSONSchema(entry.output),
+        inputSchema: entry.inputJsonSchema,
+        outputSchema: entry.outputJsonSchema,
         execute: () => undefined,
       })),
     });
   }
 
-  private buildTools(entries: readonly Entry[], workspaceId: string, callerId?: string): CodemodeTool[] {
+  private bind(entries: readonly Entry[], workspaceId: string, callerId?: string): CodemodeTool[] {
     const authInfo = callerId !== undefined ? { clientId: callerId } : undefined;
 
     return entries.map((entry) => ({
       name: entry.name,
       description: entry.description,
-      inputSchema: z.toJSONSchema(entry.input.omit({ workspace_id: true })),
-      outputSchema: z.toJSONSchema(entry.output),
+      inputSchema: entry.inputJsonSchema,
+      outputSchema: entry.outputJsonSchema,
       execute: async (value: WireInput, { signal }) => {
         if (signal.aborted) throw new Error("Code execution cancelled.");
 
@@ -131,6 +153,7 @@ export class CodeModeRegistry {
         });
 
         if (response.isError) throw new Error(contentText(response.content ?? []) || `${entry.name} failed`);
+
         const result = response.structuredContent ?? { result: contentText(response.content ?? []) };
         const validated = entry.output.safeParse(result);
 

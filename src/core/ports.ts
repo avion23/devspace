@@ -2,7 +2,7 @@ import type { JsonValue } from "../json-value.js";
 import type { LocalAgentTurnEvents, LocalAgentTurnEventsQuery } from "../local-agent-manager.js";
 import type { LocalAgentDriverKind } from "../local-agent-provider.js";
 import type { LocalAgentWriteMode } from "../local-agent-runtime.js";
-import type { LocalAgentRecord, LocalAgentStatus } from "../local-agent-store.js";
+import type { LocalAgentStatus } from "../local-agent-store.js";
 import type { WorkflowFailure, WorkflowStatus, WorkflowWriteMode } from "../workflow-types.js";
 import type { Workspace } from "../workspaces.js";
 import type { JobSnapshot } from "./job-types.js";
@@ -122,9 +122,7 @@ export interface JobReadPort {
 export interface AgentReadPort {
   isEnabled(): boolean;
   targets(workspace: Workspace): AgentTargetsSnapshot;
-  list(workspace: Workspace): Promise<LocalAgentRecord[]>;
   listNormalized(workspace: Workspace): Promise<NormalizedAgentRecord[]>;
-  show(workspace: Workspace, rawAgentId: string): Promise<LocalAgentRecord>;
   showNormalized(workspace: Workspace, rawAgentId: string): Promise<NormalizedAgentRecord>;
   events(workspace: Workspace, rawAgentId: string, query?: LocalAgentTurnEventsQuery): Promise<LocalAgentTurnEvents>;
 }

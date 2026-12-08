@@ -173,8 +173,8 @@ async function checkTools(server, repo, issuer) {
     const opened = await first.callTool({ name: "open_workspace", arguments: { path: repo } });
     const workspaceId = opened.structuredContent?.workspace_id;
     const querySignatures = opened.structuredContent?.code_mode?.query_signatures ?? "";
-    const toolSignatures = opened.structuredContent?.code_mode?.tool_signatures ?? "";
-    ok(Boolean(workspaceId) && querySignatures.includes("list(") && !querySignatures.includes("bash(") && toolSignatures.includes("bash(") && toolSignatures.includes("read("), `open_workspace returns ${workspaceId} with dual-plane signatures`);
+    const executeOnlySignatures = opened.structuredContent?.code_mode?.execute_only_signatures ?? "";
+    ok(Boolean(workspaceId) && querySignatures.includes("list(") && querySignatures.includes("read(") && !querySignatures.includes("bash(") && executeOnlySignatures.includes("bash(") && !executeOnlySignatures.includes("git_read("), `open_workspace returns ${workspaceId} with disjoint dual-plane signatures`);
 
     const queried = await first.callTool({
       name: "query",

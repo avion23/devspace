@@ -12,13 +12,13 @@ import {
   RESOURCE_MIME_TYPE,
 } from "@modelcontextprotocol/ext-apps/server";
 import * as z from "zod/v4";
-import { CodeModeRegistry } from "./runtime/code-registry.js";
-import { CodeModeExecutions } from "./code-mode-executions.js";
-import { JobCoordinator } from "./runtime/job-coordinator.js";
-import { QueryRunner } from "./runtime/query-runner.js";
 import { registerCqrsTools } from "./mcp/cqrs-tools.js";
 import { registerReadPlaneTools } from "./read-plane/register.js";
-import { AgentBridge } from "./runtime/agent-bridge.js";
+import {
+  createCodeModeRuntime,
+  createCodeModeServices,
+  type CodeModeRuntime,
+} from "./runtime/code-mode-runtime.js";
 import { registerWritePlaneTools } from "./write-plane/register.js";
 import {
   isArtifactDownloadSupportedPlatform,
@@ -110,10 +110,7 @@ export function serverInstructions(
       : "";
 
   if (config.experimentalCodeMode) {
-    const yieldSec = Math.round(config.processes.defaultExecYieldMs / 1_000);
-    const maxSec = Math.round(config.processes.maxYieldMs / 1_000);
-
-    return `Call open_workspace once per project or worktree. Use query (read-only) to batch read/list/search/git_read/job_*/agent_* inspections, and wait (read-only) to wait for any or all async handles (exec_*, proc_*, agt_*, wfl_*). Use execute to batch edits, shell commands (synchronous when yield_time_ms is omitted), and parallel agent_run/workflow_run dispatches. Outer query, execute, and wait hold up to ${yieldSec}s by default (max ${maxSec}s); stop running handles with cancel. Call show_changes once after final file modifications.${artifactInstruction}`;
+    return `${codeModeServerInstructions(config)}${artifactInstruction}`;
   }
 
   const showChangesInstruction =
@@ -127,6 +124,61 @@ export function serverInstructions(
   const common = `Call ${toolNames.openWorkspace} when starting work in a project folder or isolated worktree without a usable workspace_id, then reuse the returned workspace_id for subsequent operations in that workspace.`;
 
   return `${common} ${toolSurface.instructions({ agents, skills })}${artifactInstruction}${showChangesInstruction}`;
+}
+
+/** The yield windows a model must plan around, in whole seconds as shown in guidance. */
+function codeModeHoldSeconds(config: ServerConfig) {
+  return {
+    defaultSec: Math.round(config.processes.defaultExecYieldMs / 1_000),
+    maxSec: Math.round(config.processes.maxYieldMs / 1_000),
+  };
+}
+
+/**
+ * Server-level Code Mode instructions. Written for remote MCP hosts that cap tool calls per
+ * turn, cut HTTP calls at about a minute, and prompt for approval on every tool that is not
+ * `readOnlyHint: true`: default to `query`, batch mutations into one `execute`, block with `wait`.
+ */
+export function codeModeServerInstructions(config: ServerConfig): string {
+  const { defaultSec, maxSec } = codeModeHoldSeconds(config);
+  const subagents = config.subagents.enabled;
+
+  return [
+    "Call open_workspace once per project or worktree and reuse its workspace_id; it returns the tools.* signatures that scripts can call.",
+    "Choose the outer tool by side effect.",
+    "query is read-only and never needs approval: use it by default for all inspection, and batch every independent lookup (tools.read, tools.list, tools.search, tools.git_read, tools.job_status) into one script with Promise.all.",
+    `execute can modify the workspace and may need approval on every call: put all edits${subagents ? ", shell commands and subagent dispatches" : " and shell commands"} of one step into a single script instead of sending several mutating calls${subagents ? "; start parallel subagents with several tools.agent_run calls inside that one script, with worktree: true when they edit files" : ""}.`,
+    `wait is read-only and never needs approval: when execute returns running: true${subagents ? ", or a script returns subagent or workflow handles," : ""} call wait({ ids, mode }) once instead of polling with query or re-sending execute.`,
+    `Each call holds at most ${maxSec}s (${defaultSec}s by default) and a turn allows a limited number of calls, so for work that takes minutes wait once or twice, then report the handles and continue in a later turn.`,
+    "cancel stops running handles.",
+    "Call show_changes once after the final file modification.",
+  ].join(" ");
+}
+
+/**
+ * Code Mode guidance returned by `open_workspace`, followed by the two disjoint sets of
+ * `tools.*` signatures. Each signature is printed once: the read-only set is callable from
+ * both `query` and `execute`, the other set from `execute` only.
+ */
+export function codeModeWorkspaceGuidance(
+  config: ServerConfig,
+  signatures: { query: string; executeOnly: string },
+): string {
+  const { defaultSec, maxSec } = codeModeHoldSeconds(config);
+  const subagents = config.subagents.enabled;
+
+  return [
+    "Code Mode: query and execute run a JavaScript async function body. Call tools as tools.name(args); workspace_id is bound for you. Top-level await and return work; there are no Node APIs, imports, filesystem or network. Return only the data you need.",
+    "1. Inspect with query({ code }): read-only, never needs approval. Batch independent lookups in one script, for example: const [pkg, hits] = await Promise.all([tools.read({ path: \"package.json\" }), tools.search({ pattern: \"TODO\" })]); return { pkg: pkg.result, hits: hits.matches };",
+    `2. Change things with execute({ code }): may need approval on every call, so send one script per step with all of its edits and commands. A shell command inside a script blocks until it exits unless you pass it yield_time_ms.${subagents ? " Start parallel subagents together in that one script, for example: const runs = await Promise.all(briefs.map((prompt) => tools.agent_run({ target, prompt, worktree: true }))); return runs.map((run) => run.handle);" : ""}`,
+    `3. Block with wait({ ids, mode }): read-only, never needs approval. ids takes the execution_id of a running execute, proc_<session_id> for a background command${subagents ? ", and the handle returned by agent_run or workflow_run" : ""}. Call it once instead of looping over tools.job_status or re-sending execute, which would run the script again.`,
+    `Each call holds at most ${maxSec}s (${defaultSec}s by default). A script still running then returns running: true with an execution_id for wait. For work that takes minutes, wait once or twice, then report the handles and resume in a later turn instead of spending the turn's calls on waiting.`,
+    "show_changes stays a separate tool: call it once after the final edit.",
+    "--- tools.* callable in query and execute (read-only) ---",
+    signatures.query,
+    "--- tools.* callable in execute only (can modify) ---",
+    signatures.executeOnly,
+  ].join("\n");
 }
 
 export function uiBuildDirectory(): string {
@@ -294,40 +346,9 @@ export function createMcpServer(
     },
   );
 
-  const codeModeRegistry = config.experimentalCodeMode ? new CodeModeRegistry() : undefined;
-
-  const codeModeExecutions = codeModeRegistry
-    ? new CodeModeExecutions(processSessions, {
-        defaultExecYieldMs: config.processes.defaultExecYieldMs,
-        defaultPollYieldMs: config.processes.defaultPollYieldMs,
-        maxYieldMs: config.processes.maxYieldMs,
-        maxScriptMs: config.processes.maxScriptMs,
-        completedTtlMs: config.processes.completedSessionTtlMs,
-      })
-    : undefined;
-
-  const agents = codeModeExecutions
-    ? new AgentBridge({
-        config,
-        resolveProviders: resolveLocalAgentProviders,
-      })
-    : undefined;
-
-  const queries = codeModeExecutions
-    ? new QueryRunner({
-        defaultYieldMs: config.processes.maxYieldMs,
-        maxYieldMs: config.processes.maxYieldMs,
-      })
-    : undefined;
-
-  const jobs = codeModeExecutions
-    ? new JobCoordinator({
-        executions: codeModeExecutions,
-        processes: processSessions,
-        agents,
-        defaultWaitYieldMs: config.processes.defaultPollYieldMs,
-        maxWaitYieldMs: config.processes.maxYieldMs,
-      })
+  // A standalone server owns its Code Mode services and shuts them down with itself.
+  const codeMode = config.experimentalCodeMode
+    ? createCodeModeRuntime(createCodeModeServices(config, processSessions, resolveLocalAgentProviders))
     : undefined;
 
   registerMcpSurface(
@@ -340,18 +361,16 @@ export function createMcpServer(
     resolveLocalAgentProviders,
     incomingArtifactAdapters,
     trackToolActivity,
-    codeModeRegistry,
-    codeModeExecutions,
+    codeMode,
     workspaceActivityJournal,
-    queries && jobs ? { queries, jobs, agents } : undefined,
   );
 
-  if (codeModeExecutions) {
+  if (codeMode) {
     // Scripts and the commands they start must not outlive the MCP server that ran them.
     const close = server.close.bind(server);
 
     server.close = async () => {
-      await codeModeExecutions.shutdown();
+      await codeMode.executions.shutdown();
       await close();
     };
 
@@ -359,7 +378,7 @@ export function createMcpServer(
 
     server.server.onclose = () => {
       onclose?.();
-      void codeModeExecutions.shutdown();
+      void codeMode.executions.shutdown();
     };
   }
 
@@ -376,20 +395,15 @@ export function registerMcpSurface(
   resolveLocalAgentProviders: () => LocalAgentProviderStatus[],
   incomingArtifactAdapters: readonly IncomingArtifactAdapter[],
   trackToolActivity?: TrackToolActivity,
-  codeModeRegistry?: CodeModeRegistry,
-  codeModeExecutions?: CodeModeExecutions,
+  codeMode?: CodeModeRuntime,
   workspaceActivityJournal?: WorkspaceActivityJournal,
-  cqrsRuntime?: {
-    queries: QueryRunner;
-    jobs: JobCoordinator;
-    agents?: AgentBridge;
-  },
 ): void {
   const registrationTarget = trackToolActivity || workspaceActivityJournal
     ? withObservedToolHandlers(server, { trackToolActivity, workspaceActivityJournal })
     : server;
 
-  const internalTarget = codeModeRegistry?.registrationTarget ?? registrationTarget;
+  // In Code Mode the workspace tools are collected for scripts instead of being exposed to the host.
+  const internalTarget = codeMode?.registry.registrationTarget ?? registrationTarget;
 
   registerAppResource(
     registrationTarget,
@@ -478,12 +492,13 @@ export function registerMcpSurface(
           }),
         ]),
         instruction: z.string(),
-        ...optionalFields(codeModeRegistry ? {
+        ...optionalFields(codeMode ? {
           code_mode: z.object({
             language: z.literal("javascript"),
-            query_signatures: z.string(),
-            execute_signatures: z.string(),
-            tool_signatures: z.string(),
+            query_signatures: z.string()
+              .describe("Declarations of the read-only tools.* callable from query and execute."),
+            execute_only_signatures: z.string()
+              .describe("Declarations of the tools.* that can modify state, callable from execute only."),
           }),
         } : undefined),
       },
@@ -582,12 +597,11 @@ export function registerMcpSurface(
           ].join("\n\n")
         : workspaceInstruction;
 
-      const codeMode = codeModeRegistry
+      const codeModeSignatures = codeMode
         ? {
             language: "javascript" as const,
-            query_signatures: codeModeRegistry.querySignatures(),
-            execute_signatures: codeModeRegistry.executeSignatures(),
-            tool_signatures: codeModeRegistry.executeSignatures(),
+            query_signatures: codeMode.registry.querySignatures(),
+            execute_only_signatures: codeMode.registry.executeOnlySignatures(),
           }
         : undefined;
 
@@ -618,17 +632,12 @@ export function registerMcpSurface(
               ? `Available subagent profiles: ${visibleAgents.map(formatVisibleAgent).join(", ")}`
               : undefined,
             instruction,
-            codeMode ? [
-              "Code Mode (CQRS): read-only tools are available in query({code}); all tools (read + write/shell/agent/workflow) are available in execute({code}) as tools.name(args), with workspace_id automatically bound.",
-              "Scripts are JavaScript async function bodies: top-level await and return work. No Node APIs, filesystem, imports, or network.",
-              "Use query({code}) for batched reads/list/search/git_read/job_*/agent_* checks, and wait({ids, mode}) for multi-handle waiting without side effects.",
-              "Inside execute({code}), bash/exec_command run synchronously until completion when yield_time_ms is omitted; use agent_run/workflow_run for detached background work.",
-              `Scripts/waits longer than ${Math.round(config.processes.defaultExecYieldMs / 1_000)}s (max ${Math.round(config.processes.maxYieldMs / 1_000)}s via yield_time_ms) return running handles; continue with wait or cancel. Native show_changes remains a separate MCP tool.`,
-              "--- Read-only query tools (tools.* inside query & execute) ---",
-              codeMode.query_signatures,
-              "--- All execute tools (tools.* inside execute) ---",
-              codeMode.execute_signatures,
-            ].join("\n") : undefined,
+            codeModeSignatures
+              ? codeModeWorkspaceGuidance(config, {
+                  query: codeModeSignatures.query_signatures,
+                  executeOnly: codeModeSignatures.execute_only_signatures,
+                })
+              : undefined,
           ].filter(Boolean).join("\n"),
         },
       ];
@@ -695,7 +704,7 @@ export function registerMcpSurface(
                 skill_diagnostics: workspace.skillDiagnostics,
               } : undefined),
           instruction,
-          ...optionalFields(codeMode ? { code_mode: codeMode } : undefined),
+          ...optionalFields(codeModeSignatures ? { code_mode: codeModeSignatures } : undefined),
         },
       };
     },
@@ -786,31 +795,31 @@ export function registerMcpSurface(
     config,
     workspaces,
     processSessions,
-    inCodeMode: Boolean(codeModeRegistry),
+    inCodeMode: codeMode !== undefined,
   });
 
-  if (codeModeRegistry && codeModeExecutions && cqrsRuntime) {
+  if (codeMode) {
     registerReadPlaneTools({
       target: internalTarget,
       workspaces,
-      jobs: cqrsRuntime.jobs,
-      agents: cqrsRuntime.agents,
+      jobs: codeMode.jobs,
+      agents: codeMode.agents,
     });
 
     registerWritePlaneTools({
       target: internalTarget,
       workspaces,
-      agents: cqrsRuntime.agents,
+      agents: codeMode.agents,
     });
 
     registerCqrsTools({
       target: registrationTarget,
       config,
       workspaces,
-      registry: codeModeRegistry,
-      executions: codeModeExecutions,
-      queries: cqrsRuntime.queries,
-      jobs: cqrsRuntime.jobs,
+      registry: codeMode.registry,
+      executions: codeMode.executions,
+      queries: codeMode.queries,
+      jobs: codeMode.jobs,
     });
   }
 

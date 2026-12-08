@@ -1,7 +1,10 @@
 import { validateAgentId } from "../local-agent-id.js";
 
-/** Supported asynchronous job domains in DevSpace. */
-export type JobKind = "execution" | "agent" | "workflow" | "process";
+/** Supported asynchronous job domains in DevSpace; the single source for `JobKind` and its schema. */
+export const JOB_KINDS = ["execution", "agent", "workflow", "process"] as const;
+
+/** One asynchronous job domain. */
+export type JobKind = (typeof JOB_KINDS)[number];
 
 /** Parsed representation of an external CQRS job handle. */
 export type ParsedJobHandle =
@@ -47,6 +50,11 @@ export function formatExecutionHandle(uuidOrId: string): string {
   return uuidOrId.startsWith(EXECUTION_PREFIX) ? uuidOrId : `${EXECUTION_PREFIX}${uuidOrId}`;
 }
 
+/** Whether `handle` is in the execution namespace; lets edges tag logs without re-deriving the prefix. */
+export function isExecutionHandle(handle: string): boolean {
+  return handle.startsWith(EXECUTION_PREFIX) && handle.length > EXECUTION_PREFIX.length;
+}
+
 /** Format a positive safe integer process session ID as a `proc_`-prefixed job handle. */
 export function formatProcessHandle(sessionId: number): string {
   if (!Number.isSafeInteger(sessionId) || sessionId <= 0) {
@@ -69,6 +77,26 @@ export function formatAgentHandle(agentId: string): string {
   validateAgentId(agentId);
 
   return `${CUSTOM_AGENT_PREFIX}${agentId}`;
+}
+
+/** Format a daemon workflow run ID (`wfl_...` or `wf_...`) as a workflow job handle. */
+export function formatWorkflowHandle(workflowId: string): string {
+  const parsed = parseJobHandle(workflowId);
+
+  if (parsed.kind !== "workflow") {
+    throw new Error(`Workflow id must start with "${WORKFLOW_PREFIX}" or "${RUNTIME_WORKFLOW_PREFIX}"; received "${workflowId}".`);
+  }
+
+  return parsed.id;
+}
+
+/** Resolve an agent handle (`agent:<id>`, `agt_...`) or bare agent ID to the validated daemon agent ID. */
+export function normalizeAgentId(rawAgentId: string): string {
+  const candidate = rawAgentId.startsWith(CUSTOM_AGENT_PREFIX)
+    ? rawAgentId.slice(CUSTOM_AGENT_PREFIX.length)
+    : rawAgentId;
+
+  return validateAgentId(candidate);
 }
 
 /** Validate a custom agent request ID and reject prefixes reserved for job handle namespaces. */

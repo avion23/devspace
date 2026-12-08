@@ -1,15 +1,29 @@
 import * as z from "zod/v4";
 import { jobSnapshotSchema } from "../core/job-types.js";
+import {
+  DEFAULT_OUTPUT_MAX_BYTES,
+  DEFAULT_OUTPUT_TAIL_LINES,
+  MAX_EXTRACTED_ERROR_LINES,
+  MAX_OUTPUT_MAX_BYTES,
+  MAX_OUTPUT_TAIL_LINES,
+} from "../core/output-budget.js";
 import type { AgentReadPort, JobReadPort } from "../core/ports.js";
-import { jsonValueSchema, optionalFields, type JsonObject } from "../json-value.js";
+import { jsonValueSchema, optionalFields } from "../json-value.js";
 import type { McpRegistrationTarget } from "../mcp-modern-server.js";
-import { LOCAL_CALLER_ID } from "../process-sessions.js";
-import { resultOutputSchema, textBlock } from "../tool-surfaces/shared.js";
+import { resolveCallerId } from "../process-sessions.js";
+import { structuredJsonResult } from "../tool-surfaces/shared.js";
 import { workspaceIdDescription } from "../tool-surfaces/types.js";
 import type { WorkspaceRegistry } from "../workspaces.js";
-import { listFilesTool } from "./fs-list.js";
-import { searchFilesTool } from "./fs-search.js";
-import { GIT_READ_OPERATIONS, gitReadTool } from "./git-read.js";
+import { LIST_DEPTH_BOUNDS, LIST_ENTRY_BOUNDS, listFilesTool } from "./fs-list.js";
+import {
+  MAX_SEARCH_GLOB_CHARS,
+  MAX_SEARCH_LINE_CHARS,
+  MAX_SEARCH_PATTERN_CHARS,
+  SEARCH_MATCH_BOUNDS,
+  searchFilesTool,
+} from "./fs-search.js";
+import { GIT_LOG_LIMIT_BOUNDS, GIT_READ_OPERATIONS, gitReadTool } from "./git-read.js";
+import type { IntBounds } from "./shared.js";
 
 const READ_ONLY_TOOL_ANNOTATIONS = {
   readOnlyHint: true,
@@ -17,6 +31,11 @@ const READ_ONLY_TOOL_ANNOTATIONS = {
   idempotentHint: true,
   openWorldHint: false,
 };
+
+const JOB_HANDLE_DESCRIPTION =
+  "Job handle: exec_... (execute script), proc_<session_id> (background command), agt_... or agent:<request_id> (subagent), wfl_... (workflow).";
+
+const AGENT_ID_DESCRIPTION = "Subagent handle or id (agt_..., agent:<request_id>, or the bare request id).";
 
 /** Context required to register internal read-plane Code Mode tools. */
 export interface RegisterReadPlaneOptions {
@@ -26,20 +45,17 @@ export interface RegisterReadPlaneOptions {
   agents?: AgentReadPort;
 }
 
-function structuredToolResult(payload: JsonObject) {
-  return {
-    content: [textBlock(JSON.stringify(payload))],
-    structuredContent: {
-      ...payload,
-      result: JSON.stringify(payload),
-    },
-  };
+/** Optional integer option whose schema range and documented default come from the tool's own bounds. */
+function boundedIntSchema(bounds: IntBounds, meaning: string) {
+  return z.number().int().min(bounds.min).max(bounds.max).optional()
+    .describe(`${meaning} (${bounds.min}-${bounds.max}, default ${bounds.fallback}).`);
 }
 
 /**
  * Registers strictly read-only inspection tools onto the internal Code Mode registry.
- * Every tool carries `readOnlyHint: true` so `CodeModeRegistry.queryTools` exposes them
- * inside the permission-free `query` plane.
+ * Every tool carries `readOnlyHint: true`, which is what admits it to the approval-free
+ * `query` plane. Descriptions are model-facing: they become doc comments in the
+ * `tools.*` signatures returned by `open_workspace`.
  */
 export function registerReadPlaneTools({
   target,
@@ -51,19 +67,20 @@ export function registerReadPlaneTools({
     "list",
     {
       title: "List workspace files",
-      description: "List root-contained files and directories inside a workspace cleanly and deterministically.",
+      description:
+        "List files and directories under a workspace directory as sorted relative paths; directories end with '/'. Skips .git, node_modules and, unless include_hidden is set, dot-entries. truncated: true means max_entries was reached and the deepest levels were dropped first; narrow path or raise max_entries.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        path: z.string().optional().describe("Relative directory path inside the workspace. Defaults to '.'."),
-        max_depth: z.number().int().min(1).max(10).optional().describe("Maximum traversal depth (1-10, default 4)."),
-        max_entries: z.number().int().min(1).max(2000).optional().describe("Maximum returned entries (1-2000, default 300)."),
-        include_hidden: z.boolean().optional().describe("Include dot-files and dot-directories (excluding .git)."),
+        path: z.string().optional().describe("Workspace-relative directory. Defaults to the workspace root."),
+        max_depth: boundedIntSchema(LIST_DEPTH_BOUNDS, "Directory levels to descend; 1 lists only direct children"),
+        max_entries: boundedIntSchema(LIST_ENTRY_BOUNDS, "Maximum entries returned"),
+        include_hidden: z.boolean().optional().describe("Also list dot-files and dot-directories (never .git). Defaults to false."),
       },
-      outputSchema: resultOutputSchema({
-        root: z.string(),
+      outputSchema: {
+        root: z.string().describe("Listed directory relative to the workspace root; entries are relative to it."),
         entries: z.array(z.string()),
         truncated: z.boolean(),
-      }),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, path, max_depth, max_entries, include_hidden }) => {
@@ -76,7 +93,7 @@ export function registerReadPlaneTools({
         ...optionalFields(include_hidden !== undefined ? { includeHidden: include_hidden } : undefined),
       });
 
-      return structuredToolResult({
+      return structuredJsonResult({
         root: listed.root,
         entries: listed.entries,
         truncated: listed.truncated,
@@ -88,28 +105,31 @@ export function registerReadPlaneTools({
     "search",
     {
       title: "Search workspace files",
-      description: "Search file contents inside a workspace with root containment and bounded output.",
+      description:
+        `Search file contents and return matching lines as { path, line, text }, with text cut at ${MAX_SEARCH_LINE_CHARS} characters. Skips hidden and binary files, and gitignored files when engine is rg. truncated: true means more than max_matches lines matched; narrow path, glob or pattern.`,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        pattern: z.string().min(1).describe("Regex or literal text pattern to search for."),
-        path: z.string().optional().describe("Optional relative subdirectory or file to search within."),
-        glob: z.string().optional().describe("Optional filename glob filter (for example '*.ts')."),
-        literal: z.boolean().optional().describe("Treat pattern as a literal string instead of regex."),
-        case_sensitive: z.boolean().optional().describe("Enable case-sensitive matching."),
-        max_matches: z.number().int().min(1).max(500).optional().describe("Maximum matches to return (1-500, default 100)."),
+        pattern: z.string().min(1).max(MAX_SEARCH_PATTERN_CHARS)
+          .describe("Regular expression, or exact text when literal is true. Do not use lookaround or backreferences: ripgrep rejects them."),
+        path: z.string().optional().describe("Workspace-relative directory or file to search. Defaults to the workspace root."),
+        glob: z.string().min(1).max(MAX_SEARCH_GLOB_CHARS).optional()
+          .describe("File filter such as '*.ts' or 'src/**/*.test.ts'; prefix with '!' to exclude."),
+        literal: z.boolean().optional().describe("Match pattern as exact text instead of a regular expression. Defaults to false."),
+        case_sensitive: z.boolean().optional().describe("Defaults to true; set false to ignore case."),
+        max_matches: boundedIntSchema(SEARCH_MATCH_BOUNDS, "Maximum matching lines returned"),
       },
-      outputSchema: resultOutputSchema({
+      outputSchema: {
         matches: z.array(z.object({
           path: z.string(),
           line: z.number().int(),
           text: z.string(),
         })),
         truncated: z.boolean(),
-        engine: z.enum(["rg", "node"]),
-      }),
+        engine: z.enum(["rg", "node"]).describe("rg is ripgrep; node is the slower built-in fallback used when ripgrep is not installed."),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
-    async ({ workspace_id, pattern, path, glob, literal, case_sensitive, max_matches }) => {
+    async ({ workspace_id, pattern, path, glob, literal, case_sensitive, max_matches }, { signal }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
 
       const searched = await searchFilesTool(workspace, workspaces, {
@@ -119,9 +139,9 @@ export function registerReadPlaneTools({
         ...optionalFields(literal !== undefined ? { literal } : undefined),
         ...optionalFields(case_sensitive !== undefined ? { caseSensitive: case_sensitive } : undefined),
         ...optionalFields(max_matches !== undefined ? { maxMatches: max_matches } : undefined),
-      });
+      }, signal);
 
-      return structuredToolResult({
+      return structuredJsonResult({
         matches: searched.matches.map((entry) => ({
           path: entry.path,
           line: entry.line,
@@ -137,22 +157,24 @@ export function registerReadPlaneTools({
     "git_read",
     {
       title: "Inspect git state",
-      description: "Run a read-only git inspection command (`status`, `diff`, `log`, `branch`, `show`, or `worktree_list`).",
+      description:
+        `Inspect git state without changing it. output is capped at ${DEFAULT_OUTPUT_MAX_BYTES} bytes with head and tail kept; when truncated is true, narrow with path or set stat_only.`,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        op: z.enum(GIT_READ_OPERATIONS).describe("Read-only git operation to perform."),
-        ref: z.string().optional().describe("Optional git ref, range, or commit for diff/log/show."),
-        path: z.string().optional().describe("Optional workspace-relative pathspec filter."),
-        staged: z.boolean().optional().describe("Inspect staged index changes (`--cached`) on diff."),
-        limit: z.number().int().min(1).max(200).optional().describe("Maximum log commits (1-200, default 25)."),
-        stat_only: z.boolean().optional().describe("Show diffstat summary instead of full patch."),
+        op: z.enum(GIT_READ_OPERATIONS)
+          .describe("status (short, with branch), diff, log (one line per commit), branch (local and remote), show (one commit), or worktree_list."),
+        ref: z.string().optional().describe("Commit, branch, tag or range such as main..HEAD, for diff, log and show. Required for show."),
+        path: z.string().optional().describe("Workspace-relative path filter for status, diff, log and show."),
+        staged: z.boolean().optional().describe("diff only: show staged changes instead of unstaged ones."),
+        limit: boundedIntSchema(GIT_LOG_LIMIT_BOUNDS, "log only: number of commits"),
+        stat_only: z.boolean().optional().describe("diff, log and show: per-file change summary instead of the full patch."),
       },
-      outputSchema: resultOutputSchema({
+      outputSchema: {
         op: z.enum(GIT_READ_OPERATIONS),
         output: z.string(),
         truncated: z.boolean(),
-        total_bytes: z.number().int(),
-      }),
+        total_bytes: z.number().int().describe("UTF-8 size of the full git output before truncation."),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, op, ref, path, staged, limit, stat_only }) => {
@@ -167,7 +189,7 @@ export function registerReadPlaneTools({
         ...optionalFields(stat_only !== undefined ? { statOnly: stat_only } : undefined),
       });
 
-      return structuredToolResult({
+      return structuredJsonResult({
         op: inspected.op,
         output: inspected.output,
         truncated: inspected.truncated,
@@ -180,22 +202,22 @@ export function registerReadPlaneTools({
     "job_list",
     {
       title: "List workspace jobs",
-      description: "List active and recently retained executions, process sessions, and optionally subagents/workflows for this caller.",
+      description:
+        "List your running and recently finished jobs in this workspace: execute scripts (exec_...) and background commands (proc_...). Set include_agents to add subagents and workflows.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        include_agents: z.boolean().optional().describe("Include persisted subagents and workflows from agentd."),
+        include_agents: z.boolean().optional().describe("Also list subagents and workflows. Defaults to false."),
       },
-      outputSchema: resultOutputSchema({
+      outputSchema: {
         jobs: z.array(jobSnapshotSchema),
-      }),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, include_agents }, { authInfo }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
-      const callerId = authInfo?.clientId ?? LOCAL_CALLER_ID;
-      const listed = await jobs.list(workspace, callerId, { includeAgents: include_agents });
+      const listed = await jobs.list(workspace, resolveCallerId(authInfo), { includeAgents: include_agents === true });
 
-      return structuredToolResult({ jobs: listed });
+      return structuredJsonResult({ jobs: listed });
     },
   );
 
@@ -203,22 +225,22 @@ export function registerReadPlaneTools({
     "job_status",
     {
       title: "Get job status",
-      description: "Inspect the normalized status of an `exec_`, `proc_`, `agt_`/`agent:`, or `wfl_` job handle.",
+      description:
+        "Current state of one job, returned immediately. To block until a job finishes, call the wait tool once instead of looping over job_status.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        id: z.string().min(1).describe("Job handle (`exec_...`, `proc_...`, `agt_...`, `agent:...`, or `wfl_...`)."),
+        id: z.string().min(1).describe(JOB_HANDLE_DESCRIPTION),
       },
-      outputSchema: resultOutputSchema({
+      outputSchema: {
         job: jobSnapshotSchema,
-      }),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, id }, { authInfo }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
-      const callerId = authInfo?.clientId ?? LOCAL_CALLER_ID;
-      const job = await jobs.getStatus(workspace, id, callerId);
+      const job = await jobs.getStatus(workspace, id, resolveCallerId(authInfo));
 
-      return structuredToolResult({ job });
+      return structuredJsonResult({ job });
     },
   );
 
@@ -226,32 +248,34 @@ export function registerReadPlaneTools({
     "job_log",
     {
       title: "Read job logs",
-      description: "Read UTF-8 byte-budgeted output logs and extracted error lines for a job handle.",
+      description:
+        `Read a job's output: a script's console output, the tail of a command's log, a subagent's latest turn events, or a workflow summary. When the output exceeds max_bytes, text keeps the head and the last tail_lines lines. error_lines lists up to ${MAX_EXTRACTED_ERROR_LINES} error-looking lines found anywhere in the output that was read.`,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        id: z.string().min(1).describe("Job handle (`exec_...`, `proc_...`, `agt_...`, `agent:...`, or `wfl_...`)."),
-        max_bytes: z.number().int().positive().optional().describe("Optional UTF-8 byte cap (default 16384)."),
-        tail_lines: z.number().int().positive().optional().describe("Optional trailing line budget when truncated (default 80)."),
+        id: z.string().min(1).describe(JOB_HANDLE_DESCRIPTION),
+        max_bytes: z.number().int().min(1).max(MAX_OUTPUT_MAX_BYTES).optional()
+          .describe(`UTF-8 byte budget for text (1-${MAX_OUTPUT_MAX_BYTES}, default ${DEFAULT_OUTPUT_MAX_BYTES}).`),
+        tail_lines: z.number().int().min(0).max(MAX_OUTPUT_TAIL_LINES).optional()
+          .describe(`Trailing lines kept when truncated (0-${MAX_OUTPUT_TAIL_LINES}, default ${DEFAULT_OUTPUT_TAIL_LINES}).`),
       },
-      outputSchema: resultOutputSchema({
+      outputSchema: {
         id: z.string(),
         text: z.string(),
-        total_bytes: z.number().int(),
+        total_bytes: z.number().int().describe("UTF-8 size of the whole output, including what text omits."),
         truncated: z.boolean(),
         error_lines: z.array(z.string()),
-      }),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, id, max_bytes, tail_lines }, { authInfo }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
-      const callerId = authInfo?.clientId ?? LOCAL_CALLER_ID;
 
-      const budgeted = await jobs.readLog(workspace, id, callerId, {
+      const budgeted = await jobs.readLog(workspace, id, resolveCallerId(authInfo), {
         ...optionalFields(max_bytes !== undefined ? { maxBytes: max_bytes } : undefined),
         ...optionalFields(tail_lines !== undefined ? { tailLines: tail_lines } : undefined),
       });
 
-      return structuredToolResult({
+      return structuredJsonResult({
         id,
         text: budgeted.text,
         total_bytes: budgeted.totalBytes,
@@ -269,11 +293,12 @@ export function registerReadPlaneTools({
     "agent_targets",
     {
       title: "List subagent targets",
-      description: "Discover configured subagent profiles and available providers for this workspace.",
+      description:
+        "List the profiles and providers usable as the target of agent_run in this workspace, and why any others are unavailable.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
       },
-      outputSchema: resultOutputSchema({
+      outputSchema: {
         enabled: z.boolean(),
         targets: z.array(z.object({
           name: z.string(),
@@ -288,14 +313,14 @@ export function registerReadPlaneTools({
           id: z.string(),
           reason: z.string(),
         })),
-      }),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const catalog = agents.targets(workspace);
 
-      return structuredToolResult({
+      return structuredJsonResult({
         enabled: catalog.enabled,
         targets: catalog.targets.map((entry) => ({ ...entry })),
         unavailable: catalog.unavailable.map((entry) => ({ ...entry })),
@@ -307,20 +332,20 @@ export function registerReadPlaneTools({
     "agent_list",
     {
       title: "List subagents",
-      description: "List subagent runs scoped to the current workspace.",
+      description: "List this workspace's subagents with status, worktree, branch and latest response.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
       },
-      outputSchema: resultOutputSchema({
+      outputSchema: {
         agents: z.array(jsonValueSchema),
-      }),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const listed = await agents.listNormalized(workspace);
 
-      return structuredToolResult({
+      return structuredJsonResult({
         agents: listed.map((record) => ({ ...record })),
       });
     },
@@ -330,21 +355,22 @@ export function registerReadPlaneTools({
     "agent_show",
     {
       title: "Show subagent state",
-      description: "Inspect the latest status and response for one subagent in this workspace.",
+      description:
+        "Current status and latest response of one subagent, returned immediately. To block until it finishes, call the wait tool with its handle.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        id: z.string().min(1).describe("Subagent id or `agent:` handle."),
+        id: z.string().min(1).describe(AGENT_ID_DESCRIPTION),
       },
-      outputSchema: resultOutputSchema({
+      outputSchema: {
         agent: jsonValueSchema,
-      }),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, id }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
       const record = await agents.showNormalized(workspace, id);
 
-      return structuredToolResult({
+      return structuredJsonResult({
         agent: { ...record },
       });
     },
@@ -354,19 +380,20 @@ export function registerReadPlaneTools({
     "agent_events",
     {
       title: "Inspect subagent turn events",
-      description: "Read persisted turn events (messages, tool calls, outcomes) for one subagent.",
+      description:
+        "Recorded events of one subagent turn: messages, tool calls and the outcome. Pass after_seq to read only events newer than the last seq you saw.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        id: z.string().min(1).describe("Subagent id or `agent:` handle."),
-        turn_id: z.string().optional().describe("Optional turn id (defaults to latest turn)."),
-        after_seq: z.number().int().min(0).optional().describe("Optional sequence watermark to read events after."),
+        id: z.string().min(1).describe(AGENT_ID_DESCRIPTION),
+        turn_id: z.string().optional().describe("Turn to read. Defaults to the latest turn."),
+        after_seq: z.number().int().min(0).optional().describe("Return only events with seq greater than this."),
       },
-      outputSchema: resultOutputSchema({
+      outputSchema: {
         agent_id: z.string(),
         turn_id: z.string(),
         status: z.string(),
         events: z.array(jsonValueSchema),
-      }),
+      },
       annotations: READ_ONLY_TOOL_ANNOTATIONS,
     },
     async ({ workspace_id, id, turn_id, after_seq }) => {
@@ -377,7 +404,7 @@ export function registerReadPlaneTools({
         ...optionalFields(after_seq !== undefined ? { afterSeq: after_seq } : undefined),
       });
 
-      return structuredToolResult({
+      return structuredJsonResult({
         agent_id: turned.agentId,
         turn_id: turned.turnId,
         status: turned.status,

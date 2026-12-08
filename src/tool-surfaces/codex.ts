@@ -3,7 +3,7 @@ import * as z from "zod/v4";
 import { applyPatch } from "../apply-patch.js";
 import {
   DEFAULT_MAX_OUTPUT_TOKENS,
-  LOCAL_CALLER_ID,
+  resolveCallerId,
   type ProcessSnapshot,
 } from "../process-sessions.js";
 import {
@@ -252,7 +252,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
 
           return processSessions.start({
             workspaceId,
-            callerId: authInfo?.clientId ?? LOCAL_CALLER_ID,
+            callerId: resolveCallerId(authInfo),
             command: cmd,
             cwd,
             workspaceRoot: workspace.root,
@@ -349,7 +349,7 @@ export function registerProcessTools(context: ToolRegistrationContext): void {
 
           return processSessions.write({
             workspaceId,
-            callerId: authInfo?.clientId ?? LOCAL_CALLER_ID,
+            callerId: resolveCallerId(authInfo),
             sessionId,
             chars,
             columns,

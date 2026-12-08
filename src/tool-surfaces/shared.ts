@@ -2,6 +2,7 @@ import { parsePatch } from "diff";
 import * as z from "zod/v4";
 import { logEvent, commandPreview } from "../logger.js";
 import type { ServerConfig } from "../config.js";
+import type { JsonObject } from "../json-value.js";
 import {
   WORKSPACE_APP_URI,
   type DiffStats,
@@ -106,6 +107,17 @@ export function logFailedToolResponse(
 
 export function textBlock(text: string): ToolContent {
   return { type: "text", text };
+}
+
+/**
+ * Tool result whose structured payload is the single source of truth. The text block carries
+ * the same JSON once, for hosts that read only `content`; nothing is duplicated inside the payload.
+ */
+export function structuredJsonResult<T extends JsonObject>(payload: T) {
+  return {
+    content: [textBlock(JSON.stringify(payload))],
+    structuredContent: payload,
+  };
 }
 
 export function countDiffStats(diff: string | undefined): DiffStats {

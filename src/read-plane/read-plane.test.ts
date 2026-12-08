@@ -9,6 +9,7 @@ import { AccessDeniedError } from "../roots.js";
 import { writeTestDevspaceConfig } from "../test-support/config.js";
 import { WorkspaceRegistry, type Workspace } from "../workspaces.js";
 import { listFilesTool } from "./fs-list.js";
+import { readContainedDir } from "./shared.js";
 import { searchFilesTool } from "./fs-search.js";
 import { gitReadTool } from "./git-read.js";
 
@@ -97,6 +98,37 @@ test("listFilesTool respects depth, hidden toggle, deterministic sort, skipped d
   assert.equal(bounded.entries.length, 2);
 });
 
+test("listFilesTool truncates breadth-first and fails fast on out-of-range bounds", async (t) => {
+  const { repoDir, registry, workspace } = await createTempWorkspace(t);
+
+  await mkdir(join(repoDir, "a", "deep"), { recursive: true });
+
+  for (let index = 0; index < 20; index++) {
+    await writeFile(join(repoDir, "a", `f${String(index).padStart(2, "0")}.txt`), "x\n");
+  }
+
+  await writeFile(join(repoDir, "a", "deep", "leaf.txt"), "x\n");
+  await writeFile(join(repoDir, "b.txt"), "b\n");
+  await mkdir(join(repoDir, "c"));
+
+  // A depth-first walk would spend all five slots inside a/ and hide b.txt and c/.
+  const shallowFirst = await listFilesTool(workspace, registry, { maxDepth: 3, maxEntries: 5 });
+
+  assert.equal(shallowFirst.truncated, true);
+  assert.equal(shallowFirst.entries.length, 5);
+  assert.deepEqual(shallowFirst.entries, ["a/", "a/deep/", "a/f00.txt", "b.txt", "c/"]);
+
+  const exact = await listFilesTool(workspace, registry, { maxDepth: 1, maxEntries: 3 });
+
+  assert.equal(exact.truncated, false, "reaching the budget exactly drops nothing");
+
+  await assert.rejects(() => listFilesTool(workspace, registry, { maxEntries: 0 }), RangeError);
+  await assert.rejects(() => listFilesTool(workspace, registry, { maxEntries: 2001 }), RangeError);
+  await assert.rejects(() => listFilesTool(workspace, registry, { maxDepth: 1.5 }), RangeError);
+  await assert.rejects(() => listFilesTool(workspace, registry, { path: "b.txt" }), /not a directory/);
+  await assert.rejects(() => listFilesTool(workspace, registry, { path: "missing" }));
+});
+
 test("listFilesTool blocks outside paths, skips escaping symlinks, and avoids symlink loops", {
   skip: process.platform === "win32",
 }, async (t) => {
@@ -125,6 +157,12 @@ test("listFilesTool blocks outside paths, skips escaping symlinks, and avoids sy
     () => listFilesTool(workspace, registry, { path: "../outside" }),
     (error) => error instanceof AccessDeniedError,
   );
+
+  // A directory swapped for an outside link after its parent was read is re-resolved before reading.
+  const swapped = join(workspace.canonicalRoot, "swapped");
+
+  await symlink(join(outsideDir, "escape-dir"), swapped);
+  assert.deepEqual(await readContainedDir(swapped, workspace.canonicalRoot, () => true), []);
 });
 
 test("searchFilesTool supports regex, literal, glob, caseSensitive, dash-prefixed patterns, and rejects escapes", {
@@ -194,6 +232,101 @@ test("searchFilesTool supports regex, literal, glob, caseSensitive, dash-prefixe
     () => searchFilesTool(workspace, registry, { pattern: "Alpha", path: "../outside" }),
     (error) => error instanceof AccessDeniedError,
   );
+});
+
+test("searchFilesTool keeps paths containing ':<digits>:' intact and stops rg at maxMatches", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const { repoDir, registry, workspace } = await createTempWorkspace(t);
+
+  await writeFile(join(repoDir, "x:3:y.txt"), "needle here\n");
+
+  const colonPath = await searchFilesTool(workspace, registry, { pattern: "needle" });
+
+  assert.deepEqual(colonPath.matches, [{ path: "x:3:y.txt", line: 1, text: "needle here" }]);
+
+  // ~5.6 MiB of matching lines: more than any fixed output buffer, yet only maxMatches are read.
+  await writeFile(join(repoDir, "big.txt"), "needle padding padding padding padding padding\n".repeat(120_000));
+
+  const startedAt = performance.now();
+  const capped = await searchFilesTool(workspace, registry, { pattern: "needle", path: "big.txt", maxMatches: 5 });
+
+  assert.equal(capped.engine, "rg");
+  assert.equal(capped.truncated, true);
+  assert.equal(capped.matches.length, 5);
+  assert.deepEqual(capped.matches.map((match) => match.line), [1, 2, 3, 4, 5]);
+  assert.ok(performance.now() - startedAt < 5_000);
+
+  const emoji = `${"a".repeat(299)}😀 needle-emoji\n`;
+
+  await writeFile(join(repoDir, "emoji.txt"), emoji);
+
+  const cut = await searchFilesTool(workspace, registry, { pattern: "needle-emoji", literal: true });
+
+  const cutText = cut.matches[0]?.text ?? "";
+
+  assert.equal(cutText, "a".repeat(299), "a cut line never ends on half a surrogate pair");
+  assert.equal(Buffer.from(cutText, "utf8").toString("utf8"), cutText);
+
+  const aborted = new AbortController();
+
+  aborted.abort();
+  await assert.rejects(
+    () => searchFilesTool(workspace, registry, { pattern: "needle" }, aborted.signal),
+    /Search aborted/,
+  );
+  await assert.rejects(() => searchFilesTool(workspace, registry, { pattern: "x", maxMatches: 501 }), RangeError);
+  await assert.rejects(() => searchFilesTool(workspace, registry, { pattern: "x", glob: "*".repeat(257) }), /glob must be/);
+});
+
+test("searchFilesTool node engine interrupts catastrophic regex backtracking and mirrors rg defaults", {
+  skip: process.platform === "win32",
+}, async (t) => {
+  const { repoDir, registry, workspace } = await createTempWorkspace(t);
+
+  await mkdir(join(repoDir, "src"), { recursive: true });
+  await mkdir(join(repoDir, ".hidden"), { recursive: true });
+  await writeFile(join(repoDir, "src", "evil.txt"), `${"a".repeat(64)}!\n`);
+  await writeFile(join(repoDir, "src", "many.txt"), "hit\n".repeat(50));
+  await writeFile(join(repoDir, ".hidden", "secret.txt"), "hit\n");
+  await writeFile(join(repoDir, ".env"), "hit\n");
+
+  const originalPath = process.env.PATH;
+
+  process.env.PATH = "/nonexistent-bin-dir";
+
+  try {
+    const startedAt = performance.now();
+
+    // (a+)+$ on 64 'a's followed by '!' needs ~2^64 steps: without interruption it never returns.
+    await assert.rejects(
+      () => searchFilesTool(workspace, registry, { pattern: "(a+)+$", path: "src/evil.txt" }),
+      /per-file matching budget/,
+    );
+    assert.ok(performance.now() - startedAt < 3_000, "a pathological pattern must fail fast, not stall the event loop");
+
+    const capped = await searchFilesTool(workspace, registry, { pattern: "hit", maxMatches: 7 });
+
+    assert.equal(capped.engine, "node");
+    assert.equal(capped.truncated, true);
+    assert.equal(capped.matches.length, 7);
+    assert.ok(capped.matches.every((match) => match.path === "src/many.txt"), "dot-entries are skipped like rg does");
+
+    const exact = await searchFilesTool(workspace, registry, { pattern: "hit", maxMatches: 50 });
+
+    assert.equal(exact.truncated, false, "returning every match is not truncation");
+    assert.equal(exact.matches.length, 50);
+
+    const repeatedGlobstar = await searchFilesTool(workspace, registry, {
+      pattern: "hit",
+      glob: `${"**/".repeat(40)}many.txt`,
+      maxMatches: 1,
+    });
+
+    assert.equal(repeatedGlobstar.matches.length, 1);
+  } finally {
+    process.env.PATH = originalPath;
+  }
 });
 
 test("searchFilesTool falls back cleanly to node engine when rg is missing", {
@@ -323,6 +456,14 @@ test("gitReadTool supports all 6 operations, validates refs and paths, and trunc
     () => gitReadTool(workspace, registry, { op: "diff", path: "../outside" }),
     (error) => error instanceof AccessDeniedError,
   );
+
+  await git(repoDir, ["rm", "-q", "-f", "README.md"]);
+  await git(repoDir, ["commit", "-q", "-m", "remove readme"]);
+
+  const deletedFileLog = await gitReadTool(workspace, registry, { op: "log", path: "README.md" });
+
+  assert.match(deletedFileLog.output, /remove readme/, "a pathspec may name a file no longer in the working tree");
+  await assert.rejects(() => gitReadTool(workspace, registry, { op: "log", limit: 201 }), RangeError);
 
   // Verify 16KB UTF-8 byte cap with multi-byte characters ("é" is 2 UTF-8 bytes)
   const largeUtf8 = `${"é".repeat(12_000)}\n`;

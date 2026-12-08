@@ -2,6 +2,7 @@ import {
   canonicalHandleKey,
   formatAgentHandle,
   formatProcessHandle,
+  formatWorkflowHandle,
   parseJobHandle,
   type ParsedJobHandle,
 } from "../core/handles.js";
@@ -13,8 +14,9 @@ import {
   type WaitMode,
   type WaitResult,
 } from "../core/job-types.js";
-import { budgetTextOutput, type BudgetedOutput } from "../core/output-budget.js";
+import { budgetTextOutput, MAX_OUTPUT_MAX_BYTES, type BudgetedOutput } from "../core/output-budget.js";
 import type { JobReadPort } from "../core/ports.js";
+import { DEFAULT_YIELD_MS, MAX_YIELD_MS, resolveYieldMs } from "../core/wait-window.js";
 import type { CodeModeExecutions, ExecutionSnapshot } from "../code-mode-executions.js";
 import { isJsonValue, optionalFields, type JsonValue, type WireInput } from "../json-value.js";
 import type { LocalAgentTurnEvent } from "../local-agent-events.js";
@@ -25,8 +27,14 @@ import type { WorkflowRun, WorkflowStatus } from "../workflow-types.js";
 import type { Workspace } from "../workspaces.js";
 import type { AgentBridge } from "./agent-bridge.js";
 
-const DEFAULT_WAIT_YIELD_MS = 50_000;
-const MAX_WAIT_YIELD_MS = 55_000;
+/** Most handles one `wait` or `cancel` call may name; each agent or workflow handle holds a daemon connection while waiting. */
+export const MAX_JOB_HANDLES_PER_CALL = 64;
+
+/**
+ * Tail window of a process log scanned per `readLog`: error lines are extracted from all of
+ * it, and the returned text is cut down from it to the caller's byte budget.
+ */
+const PROCESS_LOG_SCAN_BYTES = MAX_OUTPUT_MAX_BYTES;
 
 /** Configuration options for `JobCoordinator`. */
 export interface JobCoordinatorOptions {
@@ -211,7 +219,7 @@ function workflowToJobSnapshot(run: WorkflowRun): JobSnapshot {
   const status = workflowStatusToJobStatus(run.status);
 
   return {
-    id: run.id,
+    id: formatWorkflowHandle(run.id),
     kind: "workflow",
     status,
     running: !isTerminalJobStatus(status),
@@ -242,6 +250,10 @@ function uniqueParsedHandles(ids: readonly string[]): ParsedJobHandle[] {
     throw new Error("At least one job id is required.");
   }
 
+  if (ids.length > MAX_JOB_HANDLES_PER_CALL) {
+    throw new RangeError(`At most ${MAX_JOB_HANDLES_PER_CALL} job ids are allowed per call; received ${ids.length}.`);
+  }
+
   const seen = new Set<string>();
   const parsed: ParsedJobHandle[] = [];
 
@@ -267,8 +279,18 @@ export class JobCoordinator implements JobReadPort {
   private readonly maxWaitYieldMs: number;
 
   constructor(private readonly options: JobCoordinatorOptions) {
-    this.maxWaitYieldMs = options.maxWaitYieldMs ?? MAX_WAIT_YIELD_MS;
-    this.defaultWaitYieldMs = options.defaultWaitYieldMs ?? Math.min(DEFAULT_WAIT_YIELD_MS, this.maxWaitYieldMs);
+    this.maxWaitYieldMs = options.maxWaitYieldMs ?? MAX_YIELD_MS;
+    this.defaultWaitYieldMs = options.defaultWaitYieldMs ?? Math.min(DEFAULT_YIELD_MS, this.maxWaitYieldMs);
+
+    if (
+      !Number.isFinite(this.maxWaitYieldMs)
+      || this.maxWaitYieldMs < 1
+      || !Number.isFinite(this.defaultWaitYieldMs)
+      || this.defaultWaitYieldMs < 0
+      || this.defaultWaitYieldMs > this.maxWaitYieldMs
+    ) {
+      throw new Error("Wait bounds must satisfy 0 <= defaultWaitYieldMs <= maxWaitYieldMs and maxWaitYieldMs >= 1.");
+    }
   }
 
   /** Lists workspace jobs owned by `callerId` without touching `agentd` unless `includeAgents` is true. */
@@ -338,14 +360,21 @@ export class JobCoordinator implements JobReadPort {
       }
 
       case "process": {
-        const raw = await this.options.processes.readOwnedLog(
+        const log = await this.options.processes.readOwnedLog(
           workspace.id,
           parsed.sessionId,
           callerId,
-          options.maxBytes,
+          PROCESS_LOG_SCAN_BYTES,
         );
 
-        return budgetTextOutput(raw, options);
+        const budgeted = budgetTextOutput(log.text, options);
+
+        // Report the size of the whole log, not of the scanned tail window.
+        return {
+          ...budgeted,
+          totalBytes: Math.max(budgeted.totalBytes, log.totalBytes),
+          truncated: budgeted.truncated || log.truncated,
+        };
       }
 
       case "agent": {
@@ -380,7 +409,7 @@ export class JobCoordinator implements JobReadPort {
     options: JobWaitOptions = {},
   ): Promise<WaitResult> {
     const mode: WaitMode = options.mode ?? "all";
-    const yieldMs = this.clampYieldMs(options.yieldTimeMs);
+    const yieldMs = resolveYieldMs(options.yieldTimeMs, this.defaultWaitYieldMs, this.maxWaitYieldMs);
     const parsedHandles = uniqueParsedHandles(ids);
 
     // Pre-validate every handle and ownership before waiting on any of them.
@@ -400,12 +429,8 @@ export class JobCoordinator implements JobReadPort {
     const onCallerAbort = () => controller.abort();
     options.signal?.addEventListener("abort", onCallerAbort, { once: true });
 
-    const latestById = new Map<string, JobSnapshot>();
-
-    for (const snapshot of initialSnapshots) {
-      latestById.set(snapshot.id, snapshot);
-    }
-
+    // Indexed like `parsedHandles`: a snapshot's own id may differ from the alias the caller passed.
+    const latest = [...initialSnapshots];
     const waiterErrors: Error[] = [];
     const waiters: Array<Promise<void>> = [];
 
@@ -425,7 +450,7 @@ export class JobCoordinator implements JobReadPort {
           );
 
           if (updated) {
-            latestById.set(parsed.id, updated);
+            latest[index] = updated;
 
             if (mode === "any" && isTerminalJobStatus(updated.status)) {
               controller.abort();
@@ -450,8 +475,7 @@ export class JobCoordinator implements JobReadPort {
       clearTimeout(timer);
     }
 
-    const finalSnapshots = parsedHandles.map((parsed) => latestById.get(parsed.id)!);
-    const result = buildWaitResult(mode, finalSnapshots);
+    const result = buildWaitResult(mode, latest);
 
     if (waiterErrors.length > 0 && !(mode === "any" && result.completed_ids.length > 0)) {
       throw waiterErrors[0]!;
@@ -476,16 +500,6 @@ export class JobCoordinator implements JobReadPort {
     return Promise.all(
       parsedHandles.map((parsed) => this.cancelParsedHandle(workspace, parsed, callerId)),
     );
-  }
-
-  private clampYieldMs(yieldTimeMs: number | undefined): number {
-    if (yieldTimeMs === undefined) return this.defaultWaitYieldMs;
-
-    if (!Number.isFinite(yieldTimeMs) || yieldTimeMs < 0) {
-      throw new Error("Wait yield_time_ms must be non-negative.");
-    }
-
-    return Math.min(Math.floor(yieldTimeMs), this.maxWaitYieldMs);
   }
 
   private requireAgents(): AgentBridge {

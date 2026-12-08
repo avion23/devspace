@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { concurrencyLimiter } from "./code-mode-executions.js";
+import { concurrencyLimiter } from "./core/concurrency.js";
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 

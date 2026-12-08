@@ -1,5 +1,5 @@
 import type { AgentConfig, ServerConfig } from "../config.js";
-import { validateCustomAgentRequestId } from "../core/handles.js";
+import { normalizeAgentId, validateCustomAgentRequestId } from "../core/handles.js";
 import type {
   AgentContinueBridgeInput,
   AgentReadPort,
@@ -20,7 +20,6 @@ import {
   type LocalAgentProviderStatus,
 } from "../local-agent-catalog.js";
 import { createLocalAgentClient, type LocalAgentClient } from "../local-agent-client.js";
-import { validateAgentId } from "../local-agent-id.js";
 import type { LocalAgentTurnEvents, LocalAgentTurnEventsQuery, LocalAgentWaitResult } from "../local-agent-manager.js";
 import {
   sandboxExposure,
@@ -30,19 +29,6 @@ import {
 import type { WorkflowRun } from "../workflow-types.js";
 import type { Workspace } from "../workspaces.js";
 import type { Result as BetterResult } from "better-result";
-
-const AGENT_HANDLE_PREFIX = "agent:";
-
-export type {
-  AgentContinueBridgeInput,
-  AgentRunBridgeInput,
-  AgentTargetSnapshotEntry,
-  AgentTargetsSnapshot,
-  NormalizedAgentRecord,
-  NormalizedWorkflowRun,
-  UnavailableAgentTarget,
-  WorkflowRunBridgeInput,
-};
 
 /** Structural client interface matching the subagent and workflow operations of `LocalAgentClient`. */
 export interface AgentClientLike extends Pick<
@@ -110,15 +96,6 @@ export function unwrapAgentResult<T, E extends AgentBridgeErrorLike>(
   }
 
   return result.value;
-}
-
-/** Normalizes a raw agent handle or ID, stripping a leading `agent:` prefix if present and validating syntax. */
-export function normalizeAgentId(rawAgentId: string): string {
-  const candidate = rawAgentId.startsWith(AGENT_HANDLE_PREFIX)
-    ? rawAgentId.slice(AGENT_HANDLE_PREFIX.length)
-    : rawAgentId;
-
-  return validateAgentId(candidate);
 }
 
 /** Maps a `LocalAgentRecord` into a normalized read-only projection. */
@@ -277,7 +254,11 @@ export class AgentBridge implements AgentReadPort, AgentWritePort {
     return unwrapAgentResult(await client.events(agentId, this.scope(workspace), query));
   }
 
-  /** Waits for one or more subagents in the given workspace until completion, timeout, or abort. */
+  /**
+   * Waits for one or more subagents in the given workspace until completion, timeout, or abort.
+   * On abort the call rejects at once and the client drops its daemon connection, which in turn
+   * releases the daemon-side waiter.
+   */
   async waitAgents(
     workspace: Workspace,
     rawAgentIds: readonly string[],
@@ -289,7 +270,7 @@ export class AgentBridge implements AgentReadPort, AgentWritePort {
     const scope = this.scope(workspace);
 
     return raceWithAbortSignal(
-      async () => unwrapAgentResult(await client.wait(agentIds, scope, timeoutMs)),
+      async () => unwrapAgentResult(await client.wait(agentIds, scope, timeoutMs, signal)),
       signal,
     );
   }
@@ -315,7 +296,7 @@ export class AgentBridge implements AgentReadPort, AgentWritePort {
     const scope = this.scope(workspace);
 
     return raceWithAbortSignal(
-      async () => unwrapAgentResult(await client.waitWorkflow(workflowId, scope, timeoutMs)),
+      async () => unwrapAgentResult(await client.waitWorkflow(workflowId, scope, timeoutMs, signal)),
       signal,
     );
   }
@@ -417,14 +398,10 @@ export class AgentBridge implements AgentReadPort, AgentWritePort {
     return normalizeWorkflowRun(await this.cancelWorkflow(workspace, workflowId));
   }
 
-  private assertEnabled(): void {
-    if (!this.options.config.subagents.enabled) {
+  private getClient(): AgentClientLike {
+    if (!this.isEnabled()) {
       throw new Error("Subagents are disabled in DevSpace configuration.");
     }
-  }
-
-  private getClient(): AgentClientLike {
-    this.assertEnabled();
 
     if (!this.client) {
       this.client = this.options.clientFactory
