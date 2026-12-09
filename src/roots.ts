@@ -86,7 +86,7 @@ export async function resolvePathInsideCanonicalRoot(
   const canonicalPath = await canonicalizePath(absolutePath);
 
   if (isPathInsideRoot(canonicalPath, canonicalRoot)) return canonicalPath;
-  throw new AccessDeniedError(`Path is outside allowed roots: ${inputPath}`);
+  throw new AccessDeniedError(`Path is outside workspace root: ${inputPath}`);
 }
 
 /**

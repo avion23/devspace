@@ -169,7 +169,7 @@ export function registerReadPlaneTools({
         workspace_id: z.string().describe(workspaceIdDescription),
         op: z.enum(GIT_READ_OPERATIONS)
           .describe("status (short, with branch), diff (unstaged changes; with ref, the working tree against that commit, or the two ends of a range), log (one line per commit: short hash and subject), branch (local and remote), show (one commit with its patch, or a file's content at a commit), or worktree_list."),
-        ref: z.string().optional().describe("Commit, branch, tag or range such as main..HEAD, for diff, log and show. Required for show, where <commit>:<path> such as HEAD~1:src/app.ts returns that file's content at the commit."),
+        ref: z.string().optional().describe("Commit, branch, tag or range such as main..HEAD, for diff, log and show. Defaults to HEAD for show, where <commit>:<path> such as HEAD~1:src/app.ts returns that file's content at the commit."),
         path: z.string().optional().describe("Workspace-relative file or directory that limits status, diff, log and show to changes under it."),
         staged: z.boolean().optional().describe("diff only: staged changes against HEAD (or against ref) instead of unstaged ones."),
         limit: boundedIntSchema(GIT_LOG_LIMIT_BOUNDS, "log only: number of commits"),

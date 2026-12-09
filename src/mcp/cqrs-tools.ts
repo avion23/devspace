@@ -45,7 +45,7 @@ const CANCEL_MCP_ANNOTATIONS = {
 };
 
 const SCRIPT_DESCRIPTION =
-  "JavaScript async function body. Call tools.name(args) as declared by open_workspace; workspace_id is bound for you. Use await and return; the returned value is the result.";
+  "JavaScript async function body (no Buffer, fs, process, timers, imports or network). Call only exact tools.name(args) declared by open_workspace; workspace_id is bound for you. Use await and return; the returned value is the result.";
 
 /** Handle forms a model may pass; subagent and workflow handles are named only when those tools exist. */
 function jobHandlesDescription(subagents: boolean): string {

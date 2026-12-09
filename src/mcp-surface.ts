@@ -167,11 +167,25 @@ export function codeModeWorkspaceGuidance(
 ): string {
   const { defaultSec, maxSec } = codeModeHoldSeconds(config);
   const subagents = config.subagents.enabled;
+  const hasExecuteTool = (name: string) => new RegExp(`^\\s*${name}\\(args:`, "m").test(signatures.executeOnly);
+
+  const executeToolExamples = [
+    hasExecuteTool("edit")
+      ? "tools.edit({ path, edits: [{ old_text, new_text }] })"
+      : hasExecuteTool("apply_patch")
+        ? "tools.apply_patch({ patch })"
+        : undefined,
+    hasExecuteTool("bash") && hasExecuteTool("exec_command")
+      ? "tools.bash({ command }) / tools.exec_command({ cmd })"
+      : hasExecuteTool("exec_command")
+        ? "tools.exec_command({ cmd })"
+        : undefined,
+  ].filter(Boolean).join(", ");
 
   return [
-    "Code Mode: query and execute run a JavaScript async function body. Call tools as tools.name(args); workspace_id is bound for you. Top-level await and return work; there are no Node APIs, imports, filesystem or network. Return only the data you need.",
-    "1. Inspect with query({ code }): read-only, never needs approval. Batch independent lookups in one script, for example: const [pkg, hits] = await Promise.all([tools.read({ path: \"package.json\" }), tools.search({ pattern: \"TODO\" })]); return { pkg: pkg.result, hits: hits.matches };",
-    `2. Change things with execute({ code }): may need approval on every call, so send one script per step with all of its edits and commands. A shell command inside a script blocks until it exits unless you pass it yield_time_ms.${subagents ? " Start parallel subagents together in that one script, for example: const runs = await Promise.all(briefs.map((prompt) => tools.agent_run({ target, prompt, worktree: true }))); return runs.map((run) => run.handle);" : ""}`,
+    "Code Mode: query and execute run a JavaScript async function body. Call only the exact tools.name(args) signatures declared below; workspace_id is bound for you. Top-level await and return work; there are no Node APIs (no Buffer, fs, process, timers, imports or network). Return only the data you need.",
+    "1. Inspect with query({ code }): read-only, never needs approval. Batch independent lookups in one script with Promise.all (or Promise.allSettled when probing files that might not exist), using exact names and shapes like tools.read({ path }), tools.search({ pattern }), and tools.job_log({ id }). Example: const [pkg, hits] = await Promise.all([tools.read({ path: \"package.json\" }), tools.search({ pattern: \"TODO\" })]); return { pkg: pkg.result, hits: hits.matches };",
+    `2. Change things with execute({ code }): may need approval on every call, so send one script per step with all of its edits and commands${executeToolExamples ? ` (use exact names and shapes: ${executeToolExamples})` : ""}. A shell command inside a script blocks until it exits unless you pass it yield_time_ms.${subagents ? " Start parallel subagents together in that one script, for example: const runs = await Promise.all(briefs.map((prompt) => tools.agent_run({ target, prompt, worktree: true }))); return runs.map((run) => run.handle);" : ""}`,
     `3. Block with wait({ ids, mode }): read-only, never needs approval. ids takes the execution_id of a running execute, proc_<session_id> for a background command${subagents ? ", and the handle returned by agent_run or workflow_run" : ""}. Call it once instead of looping over tools.job_status or re-sending execute, which would run the script again. Never poll a background command with write_stdin or sleep loops inside execute: return its job_id (proc_<session_id>) from the script and block on it with wait.`,
     `Each call holds at most ${maxSec}s (${defaultSec}s by default). A script still running then returns running: true with an execution_id for wait. For work that takes minutes, wait once or twice, then report the handles and resume in a later turn instead of spending the turn's calls on waiting.`,
     "show_changes stays a separate tool: call it once after the final edit.",

@@ -437,10 +437,13 @@ test("gitReadTool supports all 6 operations, validates refs and paths, and trunc
   assert.match(worktreeResult.output, /worktree /);
   assert.match(worktreeResult.output, /branch refs\/heads\/main/);
 
-  await assert.rejects(
-    () => gitReadTool(workspace, registry, { op: "show" }),
-    Error,
-  );
+  const showDefaultResult = await gitReadTool(workspace, registry, {
+    op: "show",
+    statOnly: true,
+  });
+
+  assert.match(showDefaultResult.output, /initial commit/);
+  assert.match(showDefaultResult.output, /README\.md/);
 
   await assert.rejects(
     () => gitReadTool(workspace, registry, { op: "diff", ref: "-badflag" }),
@@ -564,4 +567,24 @@ test("gitReadTool show returns a file's content at a commit, and diff compares w
 
   assert.match(staged.output, /-export const version = 2;\n\+export const version = 3;/);
   assert.equal((await gitReadTool(workspace, registry, { op: "diff" })).output, "");
+});
+
+test("gitReadTool show defaults ref to HEAD while still rejecting invalid refs", async (t) => {
+  const { repoDir, registry, workspace } = await createTempWorkspace(t);
+
+  await initGitRepo(repoDir);
+  await writeFile(join(repoDir, "app.ts"), "export const v = 1;\n");
+  await git(repoDir, ["add", "."]);
+  await git(repoDir, ["commit", "-m", "head commit subject"]);
+
+  const headShow = await gitReadTool(workspace, registry, { op: "show" });
+
+  assert.equal(headShow.op, "show");
+  assert.match(headShow.output, /head commit subject/);
+  assert.match(headShow.output, /\+export const v = 1;/);
+
+  await assert.rejects(
+    () => gitReadTool(workspace, registry, { op: "show", ref: "--option" }),
+    Error,
+  );
 });
