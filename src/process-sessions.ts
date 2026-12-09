@@ -593,6 +593,23 @@ export class ProcessOwner {
   }
 }
 
+function assertNoNulBytes(input: StartCommandInput): void {
+  if (input.command.includes("\0")) {
+    throw new Error("Command must not contain NUL bytes.");
+  }
+
+  if (input.cwd.includes("\0")) {
+    throw new Error("Working directory must not contain NUL bytes.");
+  }
+
+  if (
+    input.shellConfig
+    && (input.shellConfig.shell.includes("\0") || input.shellConfig.args.some((arg) => arg.includes("\0")))
+  ) {
+    throw new Error("Shell configuration must not contain NUL bytes.");
+  }
+}
+
 export class ProcessSessionManager {
   private readonly sessions = new Map<number, ProcessSession>();
   private readonly completedSessionIds = new Set<number>();
@@ -643,6 +660,8 @@ export class ProcessSessionManager {
   }
 
   async start(input: StartCommandInput): Promise<ProcessSnapshot> {
+    assertNoNulBytes(input);
+
     const owner = this.owners.getStore();
 
     if (owner?.isTerminated) throw new Error("The caller that owns this command was stopped.");
@@ -1063,6 +1082,8 @@ export class ProcessSessionManager {
       workspaceRoot: input.workspaceRoot,
     });
 
+    assertNoNulBytes(input);
+
     const child = shellConfig
       ? spawn(shellConfig.shell, [...shellConfig.args, ...(commandFromStdin ? [] : [input.command])], {
         cwd: input.cwd,
@@ -1116,6 +1137,8 @@ export class ProcessSessionManager {
 
     const shell = resolveShellCommand(input.command);
     let pty: import("@lydell/node-pty").IPty;
+
+    assertNoNulBytes(input);
 
     pty = nodePty.spawn(shell.executable, shell.args, {
       cwd: input.cwd,

@@ -134,11 +134,9 @@ function buildGitSubcommandArgs(
     }
 
     case "show": {
-      if (input.ref === undefined) {
-        throw new Error("ref is required for git show.");
-      }
+      const ref = input.ref ?? "HEAD";
 
-      validateGitRefInput(input.ref, "ref");
+      validateGitRefInput(ref, "ref");
 
       const args = ["show", "--no-ext-diff", "--no-textconv"];
 
@@ -146,7 +144,7 @@ function buildGitSubcommandArgs(
         args.push("--stat");
       }
 
-      args.push(input.ref);
+      args.push(ref);
 
       if (relPath !== undefined) {
         args.push("--", relPath);

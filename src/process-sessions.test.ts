@@ -696,3 +696,20 @@ test("a session that received its command on stdin rejects input without being k
   assert.equal(finished.exitCode, 0);
   assert.match(finished.output, /survived/);
 });
+
+test("rejects commands containing NUL bytes before spawning without echoing secrets", async (t) => {
+  const manager = createManager(t);
+  const secret = "secret-token-xyz";
+
+  await assert.rejects(
+    manager.start({ workspaceId: "ws", command: `echo ${secret}\0`, cwd: process.cwd() }),
+    (error: Error) => {
+      assert.equal(error.message, "Command must not contain NUL bytes.");
+      assert.equal(error.message.includes(secret), false);
+
+      return true;
+    },
+  );
+
+  assert.deepEqual(manager.listOwned("ws"), []);
+});

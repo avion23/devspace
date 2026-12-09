@@ -722,7 +722,7 @@ function requestLoggingMiddleware(config: ServerConfig) {
         if (!shouldLogRequest) return;
 
         runWithLogContext(requestLogContext, () => {
-          const level = httpRequestLogLevel(req.method, path, res.statusCode);
+          const level = httpRequestLogLevel(req.method, path, res.statusCode, res.locals.invalidHostHeader === true);
 
           logEvent(config.logging, level, "http_request", {
             method: req.method,
@@ -771,6 +771,7 @@ function hostHeaderValidationMiddleware(allowedHosts: readonly string[]) {
     const rawHost = req.headers.host;
 
     if (!isJsonString(rawHost)) {
+      res.locals.invalidHostHeader = true;
       res.status(403).json({ error: "Invalid Host header" });
 
       return;
@@ -779,6 +780,7 @@ function hostHeaderValidationMiddleware(allowedHosts: readonly string[]) {
     const hostname = parseIncomingHostHeader(rawHost);
 
     if (!hostname || !normalizedAllowed.has(hostname)) {
+      res.locals.invalidHostHeader = true;
       res.status(403).json({ error: "Invalid Host header" });
 
       return;
@@ -839,19 +841,29 @@ function runMiddleware(
 }
 
 function isOAuthPath(path: string): boolean {
-  return path === "/authorize" || path === "/token" || path === "/register" || path === "/revoke";
+  const lower = path.toLowerCase();
+
+  return lower === "/authorize" || lower === "/token" || lower === "/register" || lower === "/revoke";
 }
 
 function isKnownHttpPrefix(path: string): boolean {
-  return path === "/mcp"
-    || path === "/healthz"
-    || isOAuthPath(path)
-    || path.startsWith("/.well-known/")
-    || path.startsWith("/mcp-app-assets")
-    || path.startsWith(WORKSPACE_WEB_PATH);
+  const lower = path.toLowerCase();
+
+  return lower === "/mcp"
+    || lower.startsWith("/mcp/")
+    || lower === "/healthz"
+    || isOAuthPath(lower)
+    || lower.startsWith("/.well-known/")
+    || lower.startsWith("/mcp-app-assets")
+    || lower.startsWith(WORKSPACE_WEB_PATH);
 }
 
-function httpRequestLogLevel(method: string, path: string, status: number): "error" | "warn" | "info" | "debug" {
+function httpRequestLogLevel(
+  method: string,
+  path: string,
+  status: number,
+  invalidHostHeader = false,
+): "error" | "warn" | "info" | "debug" {
   if (status >= 500) return "error";
 
   if (path === "/healthz" && status < 400) return "debug";
@@ -861,6 +873,8 @@ function httpRequestLogLevel(method: string, path: string, status: number): "err
   if (method === "GET" && path === "/mcp" && status === 405) return "debug";
 
   if (status === 404 && !isKnownHttpPrefix(path)) return "debug";
+
+  if (status === 403 && invalidHostHeader && !isKnownHttpPrefix(path)) return "debug";
 
   if (status === 401 || status === 403 || status === 429 || (status === 400 && (isOAuthPath(path) || path === "/mcp"))) {
     return "warn";

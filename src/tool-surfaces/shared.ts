@@ -3,7 +3,7 @@ import { parsePatch } from "diff";
 import * as z from "zod/v4";
 import { logEvent, commandPreview } from "../logger.js";
 import type { ServerConfig } from "../config.js";
-import { isJsonString, isObjectValue } from "../json-value.js";
+import { isJsonString, isObjectValue, optionalFields } from "../json-value.js";
 import type { JsonObject, WireInput } from "../json-value.js";
 import {
   WORKSPACE_APP_URI,
@@ -65,11 +65,17 @@ export function logToolCall(config: ServerConfig, fields: ToolLogFields): void {
 
   if (!config.logging.toolCalls) return;
 
-  const { command, error, ...safeFields } = fields;
+  const { command, error, cancelled, ...safeFields } = fields;
+  const level = fields.success ? "info" : cancelled ? "debug" : "warn";
 
-  logEvent(config.logging, fields.success ? "info" : "warn", "tool_call", {
+  const redactedError = error === undefined
+    ? undefined
+    : (hostCall?.redactors ?? []).reduce((text, redact) => redact(text), error);
+
+  logEvent(config.logging, level, "tool_call", {
     ...safeFields,
-    error: error === undefined ? undefined : (hostCall?.redactors ?? []).reduce((text, redact) => redact(text), error),
+    ...optionalFields(cancelled ? { cancelled: true } : undefined),
+    error: redactedError === undefined ? undefined : errorPreview(redactedError),
     commandPreview:
       config.logging.shellCommands && command
         ? commandPreview(command)
@@ -84,6 +90,7 @@ export async function runLoggedToolOperation<T>(
   operation: () => Promise<T>,
   resultFields?: (result: T) => Partial<ToolLogFields>,
   loggedError: ErrorRedactor = (message) => message,
+  signal?: AbortSignal,
 ): Promise<T> {
   try {
     const result = await operation();
@@ -100,6 +107,7 @@ export async function runLoggedToolOperation<T>(
     logToolCall(config, {
       ...fields,
       success: false,
+      ...optionalFields(signal?.aborted ? { cancelled: true } : undefined),
       durationMs: Math.round(performance.now() - startedAt),
       error: loggedError(error instanceof Error ? error.message : String(error)),
     });
@@ -173,6 +181,11 @@ interface PlaneToolArguments {
   workspace_id: string;
 }
 
+/** Extra context passed to plane tool handlers, carrying an optional cancellation signal. */
+export interface PlaneToolExtra {
+  signal?: AbortSignal;
+}
+
 type PlaneToolHandler<A, X, R> = (args: A, extra: X) => Promise<R>;
 
 /**
@@ -183,7 +196,7 @@ type PlaneToolHandler<A, X, R> = (args: A, extra: X) => Promise<R>;
  * Without a config the handlers run unlogged.
  */
 export function planeToolLogger(config: ServerConfig | undefined) {
-  return <A extends PlaneToolArguments, X, R>(
+  return <A extends PlaneToolArguments, X extends PlaneToolExtra = PlaneToolExtra, R = WireInput>(
     tool: string,
     safeFields: (args: A) => SafeToolLogFields,
     handler: PlaneToolHandler<A, X, R>,
@@ -207,6 +220,7 @@ export function planeToolLogger(config: ServerConfig | undefined) {
 
           return redact(message);
         },
+        extra?.signal,
       );
     };
   };

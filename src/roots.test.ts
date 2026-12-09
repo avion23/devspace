@@ -135,7 +135,7 @@ test("canonical resolution rejects symlink escapes and broken symlinks", { skip:
 
   await assert.rejects(
     () => resolvePathInsideCanonicalRoot(join(dirEscape, "secret.txt"), root, canonicalRoot),
-    AccessDeniedError,
+    (error: WireInput) => error instanceof AccessDeniedError && /Path is outside the workspace root/.test(error.message),
   );
 
   const resolvedInternal = await resolveCanonicalAllowedPath("internal-link.txt", root, [root]);

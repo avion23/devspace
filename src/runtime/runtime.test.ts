@@ -9,11 +9,12 @@ import { CodeModeExecutions } from "./code-mode-executions.js";
 import { loadConfig, type ServerConfig } from "../config.js";
 import type { LocalAgentTurnEvents, LocalAgentWaitResult } from "../local-agent-manager.js";
 import type { LocalAgentRecord, LocalAgentWorkspaceScope } from "../local-agent-store.js";
-import { isJsonNumber, optionalFields, type JsonObject, type WireInput } from "../json-value.js";
+import { isFunctionValue, isJsonNumber, isJsonString, optionalFields, type JsonObject, type WireInput } from "../json-value.js";
 import { ProcessSessionManager } from "../process-sessions.js";
 import { unsafeNarrow } from "../unsafe-narrow.js";
 import { writeTestDevspaceConfig } from "../test-support/config.js";
-import { textBlock } from "../tool-surfaces/shared.js";
+import { logToolCall, planeToolLogger, textBlock } from "../tool-surfaces/shared.js";
+import { registerClaudeTools } from "../tool-surfaces/claude.js";
 import { WorkflowError, type WorkflowRun } from "../workflow-types.js";
 import { WorkspaceRegistry, type Workspace } from "../workspaces.js";
 import { registerReadPlaneTools } from "../read-plane/register.js";
@@ -21,7 +22,8 @@ import { registerWritePlaneTools } from "../write-plane/register.js";
 import { AgentBridge, AgentBridgeError, type AgentClientLike } from "./agent-bridge.js";
 import { CodeModeRegistry } from "./code-registry.js";
 import { JobCoordinator } from "./job-coordinator.js";
-import { MAX_QUEUED_QUERIES, MAX_RUNNING_QUERIES, QueryRunner } from "./query-runner.js";
+import { loadCachedCodemodeRuntime } from "./quickjs-wasm.js";
+import { MAX_QUEUED_QUERIES, MAX_RUNNING_QUERIES, QUERY_DRAIN_GRACE_MS, QueryRunner } from "./query-runner.js";
 
 function testWorkspace(root: string): Workspace {
   return {
@@ -915,7 +917,7 @@ test("plane tools log one tool_call per inner call with safe metadata and never 
   await call(logged, "job_list", {});
   await assert.rejects(() => call(logged, "search", { pattern: `(${secret}[` }), new RegExp(secret), "the caller still sees the real error");
   await assert.rejects(() => call(logged, "job_status", { id: "proc_424242" }), /Unknown process session: 424242/);
-  await assert.rejects(() => call(logged, "git_read", { op: "show" }), /ref is required/);
+  await assert.rejects(() => call(logged, "git_read", { op: "show" }), /not a git repository/);
   await assert.rejects(() => call(logged, "agent_run", { target: "reviewer", prompt: `use ${secret}` }), new RegExp(secret));
 
   const toolCalls = lines.flatMap((line) => {
@@ -969,4 +971,243 @@ test("plane tools log one tool_call per inner call with safe metadata and never 
   lines.length = 0;
   await call(registerPlanes(undefined), "list", {});
   assert.deepEqual(lines, []);
+});
+
+test("loadCachedCodemodeRuntime shares a single cached runtime promise", async () => {
+  const first = loadCachedCodemodeRuntime();
+  const second = loadCachedCodemodeRuntime();
+
+  assert.equal(first, second);
+  const resolved = await first;
+
+  assert.equal(isFunctionValue(resolved.CodemodeSandbox), true);
+  assert.ok(resolved.wasm);
+});
+
+test("CodeModeRegistry.bind formats actionable schema errors without echoing argument values", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-schema-err-test-"));
+  const repoDir = join(workDir, "repo");
+
+  await mkdir(repoDir, { recursive: true });
+
+  const config = subagentsTestConfig(workDir);
+  const workspaces = new WorkspaceRegistry(config);
+  const { workspace } = await workspaces.openWorkspace({ path: repoDir });
+  const processes = new ProcessSessionManager({ logDir: join(workDir, "logs") });
+  const executions = new CodeModeExecutions(processes);
+  const agents = new AgentBridge({ config, clientFactory: () => agentClient({}) });
+  const jobs = new JobCoordinator({ executions, processes, agents });
+
+  t.after(async () => {
+    await executions.shutdown();
+    await processes.shutdown();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const registry = new CodeModeRegistry();
+
+  registerReadPlaneTools({ target: registry.registrationTarget, workspaces, jobs, agents });
+  registerClaudeTools({ server: registry.registrationTarget, config, workspaces, processSessions: processes, inCodeMode: true });
+
+  const searchTool = registry.queryTools(workspace.id).find((tool) => tool.name === "search");
+  const editTool = registry.executeTools(workspace.id).find((tool) => tool.name === "edit");
+
+  assert.ok(searchTool);
+  assert.ok(editTool);
+
+  const signal = new AbortController().signal;
+
+  await assert.rejects(
+    async () => searchTool.execute({ query: "secret-search-foo" }, { signal }),
+    (error: Error) => {
+      assert.match(error.message, /^tools\.search invalid arguments:/);
+      assert.match(error.message, /Unexpected argument\(s\): query\./);
+      assert.match(error.message, /Valid keys: .*pattern \(required\)/);
+      assert.equal(error.message.includes("secret-search-foo"), false);
+
+      return true;
+    },
+  );
+
+  await assert.rejects(
+    async () => editTool.execute({ path: "secret-path/a.ts", old_text: "secret-old-x", new_text: "secret-new-y" }, { signal }),
+    (error: Error) => {
+      assert.match(error.message, /^tools\.edit invalid arguments:/);
+      assert.match(error.message, /Unexpected argument\(s\): old_text, new_text\./);
+      assert.match(error.message, /Valid keys: path \(required\), edits \(required\)\./);
+      assert.equal(error.message.includes("secret-path/a.ts"), false);
+      assert.equal(error.message.includes("secret-old-x"), false);
+      assert.equal(error.message.includes("secret-new-y"), false);
+
+      return true;
+    },
+  );
+
+  // An own enumerable `__proto__` property from JSON.parse is reported as an unexpected key without leaking its value.
+  // SAFETY: JSON.parse returns a plain object with own `__proto__` property.
+  const protoPayload = JSON.parse('{"__proto__":"secret-proto-value"}') as JsonObject;
+
+  await assert.rejects(
+    async () => searchTool.execute(protoPayload, { signal }),
+    (error: Error) => {
+      assert.match(error.message, /Unexpected argument\(s\): __proto__\./);
+      assert.equal(error.message.includes("secret-proto-value"), false);
+
+      return true;
+    },
+  );
+
+  const listTool = registry.queryTools(workspace.id).find((tool) => tool.name === "list");
+
+  assert.ok(listTool);
+
+  for (const badValue of ["secret-string-arg", ["secret-array-arg"]] as const) {
+    await assert.rejects(
+      async () => listTool.execute(badValue, { signal }),
+      (error: Error) => {
+        assert.match(error.message, /^tools\.list invalid arguments: Expected an arguments object\./);
+        assert.match(error.message, /Valid keys: path, max_depth, max_entries, include_hidden\./);
+        assert.equal(error.message.includes("secret-"), false);
+
+        return true;
+      },
+    );
+  }
+
+  assert.ok(await listTool.execute(undefined, { signal }));
+  assert.ok(await listTool.execute({}, { signal }));
+});
+
+test("QueryRunner drains abortable inner calls and logs aborted siblings at debug level", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-query-drain-test-"));
+  const config = subagentsTestConfig(workDir, { level: "debug", format: "json", toolCalls: true });
+  const lines: string[] = [];
+  const original = { log: console.log, warn: console.warn };
+  const capture = (...args: WireInput[]): void => { lines.push(args.map(String).join(" ")); };
+
+  console.log = capture;
+  console.warn = capture;
+
+  t.after(async () => {
+    console.log = original.log;
+    console.warn = original.warn;
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const registry = new CodeModeRegistry();
+  const logged = planeToolLogger(config);
+  let markSiblingStarted = (): void => undefined;
+
+  const siblingStarted = new Promise<void>((resolve) => {
+    markSiblingStarted = resolve;
+  });
+
+  let drained = false;
+
+  registry.registrationTarget.registerTool(
+    "slow_sibling",
+    {
+      description: "Waits for abort and drains asynchronously",
+      inputSchema: { workspace_id: z.string() },
+      outputSchema: { result: z.string() },
+      annotations: { readOnlyHint: true },
+    },
+    logged("slow_sibling", () => ({}), async (_args, { signal }) => {
+      markSiblingStarted();
+
+      await new Promise<void>((resolve) => {
+        if (signal.aborted) {
+          resolve();
+
+          return;
+        }
+
+        signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      drained = true;
+
+      throw new Error("sibling aborted");
+    }),
+  );
+
+  registry.registrationTarget.registerTool(
+    "fast_fail",
+    {
+      description: "Fails once slow_sibling is running",
+      inputSchema: { workspace_id: z.string() },
+      outputSchema: { result: z.string() },
+      annotations: { readOnlyHint: true },
+    },
+    logged("fast_fail", () => ({}), async () => {
+      await siblingStarted;
+
+      throw new Error("boom");
+    }),
+  );
+
+  assert.equal(QUERY_DRAIN_GRACE_MS, 250);
+
+  const runner = new QueryRunner({ defaultYieldMs: 5_000, maxYieldMs: 10_000 });
+  const result = await runner.run(registry, "ws", "return await Promise.all([tools.slow_sibling({}), tools.fast_fail({})]);");
+
+  assert.equal(result.status, "failed");
+  assert.equal(drained, true, "QueryRunner waited for abortable in-flight call cleanup before resolving");
+
+  const toolCalls = lines.flatMap((line) => {
+    try {
+      // SAFETY: JSON log lines are objects.
+      return [JSON.parse(line) as JsonObject];
+    } catch {
+      return [];
+    }
+  }).filter((entry) => entry.event === "tool_call");
+
+  const fastEntry = toolCalls.find((entry) => entry.tool === "fast_fail");
+  const slowEntry = toolCalls.find((entry) => entry.tool === "slow_sibling");
+
+  assert.ok(fastEntry);
+  assert.equal(fastEntry.level, "warn");
+  assert.equal(fastEntry.success, false);
+  assert.equal("cancelled" in fastEntry, false);
+
+  assert.ok(slowEntry);
+  assert.equal(slowEntry.level, "debug");
+  assert.equal(slowEntry.success, false);
+  assert.equal(slowEntry.cancelled, true);
+});
+
+test("logToolCall bounds errors to <= 240 single-line characters via errorPreview", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-log-preview-test-"));
+  const config = subagentsTestConfig(workDir, { level: "info", format: "json", toolCalls: true });
+  const lines: string[] = [];
+  const originalWarn = console.warn;
+
+  console.warn = (...args: WireInput[]): void => { lines.push(args.map(String).join(" ")); };
+
+  t.after(async () => {
+    console.warn = originalWarn;
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  logToolCall(config, {
+    tool: "bash",
+    success: false,
+    durationMs: 15,
+    error: `line 1\nline 2\t${"x".repeat(400)}`,
+  });
+
+  assert.equal(lines.length, 1);
+
+  // SAFETY: JSON log lines are objects.
+  const entry = JSON.parse(lines[0]!) as JsonObject;
+
+  assert.equal(entry.level, "warn");
+  assert.equal(isJsonString(entry.error), true);
+  assert.ok(String(entry.error).length <= 240);
+  assert.equal(String(entry.error).length, 240);
+  assert.equal(String(entry.error).endsWith("..."), true);
+  assert.equal(/[\r\n\t]/.test(String(entry.error)), false);
+  assert.equal(String(entry.error).startsWith("line 1 line 2 "), true);
 });

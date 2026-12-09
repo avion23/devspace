@@ -61,6 +61,7 @@ export interface ToolLogFields {
   running?: boolean;
   exitCode?: number;
   success: boolean;
+  cancelled?: boolean;
   durationMs: number;
   error?: string;
 }

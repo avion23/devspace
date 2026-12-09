@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { access, mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -1870,6 +1871,101 @@ test("server shutdown waits for an active MCP tool call", async (t) => {
   assert.equal(shutdownFinished, true);
 });
 
+test("invalid Host header 403 logs at debug for unknown paths and warn for known endpoints", async (t) => {
+  const { localBaseUrl } = await httpServerFixture(t, "devspace-invalid-host-log-test-", false, {
+    ui: { enabled: true },
+    logging: { level: "debug", format: "json", requests: true },
+  });
+
+  const loggedLines: string[] = [];
+  const original = { log: console.log, warn: console.warn, error: console.error };
+  const capture = (...args: unknown[]): void => { loggedLines.push(args.map(String).join(" ")); };
+
+  console.log = capture;
+  console.warn = capture;
+  console.error = capture;
+
+  t.after(() => {
+    console.log = original.log;
+    console.warn = original.warn;
+    console.error = original.error;
+  });
+
+  const unknownHostRes = await sendRawHttpRequest(localBaseUrl, "GET", "/wp-login.php", {
+    Host: "evil.example",
+  });
+
+  assert.equal(unknownHostRes.status, 403);
+  assert.deepEqual(JSON.parse(unknownHostRes.body), { error: "Invalid Host header" });
+
+  const mcpHostRes = await sendRawHttpRequest(localBaseUrl, "GET", "/mcp", {
+    Host: "evil.example",
+  });
+
+  assert.equal(mcpHostRes.status, 403);
+  assert.deepEqual(JSON.parse(mcpHostRes.body), { error: "Invalid Host header" });
+
+  const mcpSlashHostRes = await sendRawHttpRequest(localBaseUrl, "GET", "/mcp/", {
+    Host: "evil.example",
+  });
+
+  assert.equal(mcpSlashHostRes.status, 403);
+
+  const mcpUpperHostRes = await sendRawHttpRequest(localBaseUrl, "GET", "/MCP", {
+    Host: "evil.example",
+  });
+
+  assert.equal(mcpUpperHostRes.status, 403);
+
+  const csrfRes = await sendRawHttpRequest(
+    localBaseUrl,
+    "POST",
+    "/web/login",
+    {
+      Host: new URL(localBaseUrl).host,
+      Origin: "https://evil.example",
+      "Sec-Fetch-Site": "cross-site",
+      "Content-Type": "application/x-www-form-urlencoded",
+    },
+    "owner_token=wrong",
+  );
+
+  assert.equal(csrfRes.status, 403);
+
+  await new Promise((resolve) => setImmediate(resolve));
+
+  const httpLogs = loggedLines
+    .flatMap((line) => {
+      try {
+        // SAFETY: JSON log lines are objects.
+        return [JSON.parse(line) as JsonObject];
+      } catch {
+        return [];
+      }
+    })
+    .filter((entry) => entry.event === "http_request");
+
+  const unknownHostLog = httpLogs.find((entry) => entry.path === "/wp-login.php" && entry.status === 403);
+  assert.ok(unknownHostLog, "expected http_request log for /wp-login.php");
+  assert.equal(unknownHostLog.level, "debug");
+
+  const mcpHostLog = httpLogs.find((entry) => entry.path === "/mcp" && entry.status === 403);
+  assert.ok(mcpHostLog, "expected http_request log for /mcp");
+  assert.equal(mcpHostLog.level, "warn");
+
+  const mcpSlashHostLog = httpLogs.find((entry) => entry.path === "/mcp/" && entry.status === 403);
+  assert.ok(mcpSlashHostLog, "expected http_request log for /mcp/");
+  assert.equal(mcpSlashHostLog.level, "warn");
+
+  const mcpUpperHostLog = httpLogs.find((entry) => entry.path === "/MCP" && entry.status === 403);
+  assert.ok(mcpUpperHostLog, "expected http_request log for /MCP");
+  assert.equal(mcpUpperHostLog.level, "warn");
+
+  const csrfLog = httpLogs.find((entry) => entry.path === "/web/login" && entry.status === 403);
+  assert.ok(csrfLog, "expected http_request log for /web/login");
+  assert.equal(csrfLog.level, "warn");
+});
+
 interface ServerFixture {
   client: Client;
   project: string;
@@ -1921,7 +2017,11 @@ async function httpServerFixture(
   t: TestContext,
   prefix: string,
   experimentalCodeMode = false,
-  extraConfig: { tools?: { mode: ToolSurfaceName } } = {},
+  extraConfig: {
+    tools?: { mode: ToolSurfaceName };
+    ui?: { enabled?: boolean };
+    logging?: { level?: "silent" | "error" | "warn" | "info" | "debug"; format?: "json" | "pretty"; requests?: boolean };
+  } = {},
 ): Promise<HttpServerFixture> {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const ownerToken = "test-owner-token-that-is-long-enough";
@@ -2213,6 +2313,46 @@ async function issueTestAccessToken(
   assert.ok(tokens.access_token);
 
   return tokens.access_token;
+}
+
+function sendRawHttpRequest(
+  baseUrl: string,
+  method: string,
+  path: string,
+  headers: Record<string, string>,
+  body?: string,
+): Promise<{ status: number; body: string }> {
+  const url = new URL(path, baseUrl);
+
+  return new Promise((resolve, reject) => {
+    const req = httpRequest(
+      {
+        hostname: url.hostname,
+        port: Number(url.port),
+        path: `${url.pathname}${url.search}`,
+        method,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          resolve({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString("utf8"),
+          });
+        });
+      },
+    );
+
+    req.on("error", reject);
+
+    if (body !== undefined) {
+      req.write(body);
+    }
+
+    req.end();
+  });
 }
 
 function postModernMcp(
