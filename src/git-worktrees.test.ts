@@ -414,6 +414,104 @@ test("cleanup rejects a managed worktree path replaced by a symlink", { skip: pl
   assert.equal(fixture.store.getSession("ws_symlink")?.status, "active");
 });
 
+test("nested managed worktree falls back to git common dir when its source worktree is removed", async (t) => {
+  const fixture = await worktreeFixture(t, "ws_parent");
+
+  const nested = await createManagedWorktree({
+    sourcePath: fixture.worktreePath,
+    config: {
+      allowedRoots: [fixture.root],
+      worktreeRoot: fixture.worktreeRoot,
+    },
+  });
+
+  t.after(async () => {
+    await git(fixture.sourceRoot, ["worktree", "remove", "--force", nested.path]).catch(() => undefined);
+  });
+
+  fixture.store.createSession({
+    id: "ws_nested",
+    root: nested.path,
+    mode: "worktree",
+    sourceRoot: nested.sourceRoot,
+    baseRef: nested.baseRef,
+    baseSha: nested.baseSha,
+    managed: true,
+  });
+
+  await writeFile(join(nested.path, "README.md"), "nested worktree change\n");
+
+  // Remove the intermediate parent worktree so ws_nested.sourceRoot is ENOENT on disk.
+  await git(fixture.sourceRoot, ["worktree", "remove", "--force", fixture.worktreePath]);
+  unwrap(fixture.store.deleteSession("ws_parent"));
+  assert.equal(await pathExists(nested.sourceRoot), false);
+
+  const result = unwrap(await cleanupManagedWorktrees({
+    store: fixture.store,
+    worktreeRoot: fixture.worktreeRoot,
+    allowedRoots: [fixture.root],
+    staleBefore: futureCutoff(),
+  }));
+
+  assert.deepEqual(result.failed, []);
+  assert.equal(result.removed.length, 1);
+  assert.equal(result.removed[0]?.workspaceId, "ws_nested");
+  assert.equal(await pathExists(nested.path), false);
+  assert.equal(fixture.store.getSession("ws_nested")?.status, "pruned");
+  assert.equal(fixture.store.getSession("ws_nested")?.recoveryKind, "stash");
+  assert.equal(
+    await git(fixture.sourceRoot, ["show", `${managedWorktreeRecoveryRef("ws_nested")}:README.md`]),
+    "nested worktree change",
+  );
+});
+
+test("cleanup rejects a nested worktree whose git common dir resolves outside allowed roots", async (t) => {
+  const fixture = await worktreeFixture(t, "ws_parent_allowed");
+  const outsideRoot = await mkdtemp(join(tmpdir(), "devspace-outside-common-dir-"));
+  const outsideRepo = join(outsideRoot, "outside-repo");
+  const escapedWorktree = join(fixture.worktreeRoot, "escaped-nested");
+
+  await mkdir(outsideRepo);
+  await writeFile(join(outsideRepo, "README.md"), "outside\n");
+  await git(outsideRepo, ["init"]);
+  await git(outsideRepo, ["config", "user.email", "devspace@example.com"]);
+  await git(outsideRepo, ["config", "user.name", "DevSpace Test"]);
+  await git(outsideRepo, ["add", "."]);
+  await git(outsideRepo, ["commit", "-m", "Outside initial commit"]);
+  await git(outsideRepo, ["worktree", "add", "--detach", escapedWorktree, "HEAD"]);
+  await writeFile(join(escapedWorktree, "README.md"), "keep untouched\n");
+
+  t.after(async () => {
+    await git(outsideRepo, ["worktree", "remove", "--force", escapedWorktree]).catch(() => undefined);
+    await rm(outsideRoot, { recursive: true, force: true });
+  });
+
+  // Stored sourceRoot is inside allowedRoots and missing (ENOENT), forcing fallback to --git-common-dir.
+  const deletedAllowedSourceRoot = join(fixture.worktreeRoot, "deleted-intermediate-worktree");
+  fixture.store.createSession({
+    id: "ws_escaped",
+    root: escapedWorktree,
+    mode: "worktree",
+    sourceRoot: deletedAllowedSourceRoot,
+    baseRef: "HEAD",
+    baseSha: await git(outsideRepo, ["rev-parse", "HEAD"]),
+    managed: true,
+  });
+
+  const result = unwrap(await cleanupManagedWorktrees({
+    store: fixture.store,
+    worktreeRoot: fixture.worktreeRoot,
+    allowedRoots: [fixture.root],
+    staleBefore: futureCutoff(),
+  }));
+
+  assert.equal(result.failed.some((entry) => entry.workspaceId === "ws_escaped"), true);
+  assert.equal(result.removed.some((entry) => entry.workspaceId === "ws_escaped"), false);
+  assert.equal(await pathExists(escapedWorktree), true);
+  assert.equal(await readFile(join(escapedWorktree, "README.md"), "utf8"), "keep untouched\n");
+  assert.equal(fixture.store.getSession("ws_escaped")?.status, "active");
+});
+
 test("validateGitRefInput rejects leading-dash option injection and invalid ref sequences", () => {
   for (const invalid of [
     "--upload-pack=evil",
