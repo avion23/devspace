@@ -1905,6 +1905,18 @@ test("invalid Host header 403 logs at debug for unknown paths and warn for known
   assert.equal(mcpHostRes.status, 403);
   assert.deepEqual(JSON.parse(mcpHostRes.body), { error: "Invalid Host header" });
 
+  const mcpSlashHostRes = await sendRawHttpRequest(localBaseUrl, "GET", "/mcp/", {
+    Host: "evil.example",
+  });
+
+  assert.equal(mcpSlashHostRes.status, 403);
+
+  const mcpUpperHostRes = await sendRawHttpRequest(localBaseUrl, "GET", "/MCP", {
+    Host: "evil.example",
+  });
+
+  assert.equal(mcpUpperHostRes.status, 403);
+
   const csrfRes = await sendRawHttpRequest(
     localBaseUrl,
     "POST",
@@ -1940,6 +1952,14 @@ test("invalid Host header 403 logs at debug for unknown paths and warn for known
   const mcpHostLog = httpLogs.find((entry) => entry.path === "/mcp" && entry.status === 403);
   assert.ok(mcpHostLog, "expected http_request log for /mcp");
   assert.equal(mcpHostLog.level, "warn");
+
+  const mcpSlashHostLog = httpLogs.find((entry) => entry.path === "/mcp/" && entry.status === 403);
+  assert.ok(mcpSlashHostLog, "expected http_request log for /mcp/");
+  assert.equal(mcpSlashHostLog.level, "warn");
+
+  const mcpUpperHostLog = httpLogs.find((entry) => entry.path === "/MCP" && entry.status === 403);
+  assert.ok(mcpUpperHostLog, "expected http_request log for /MCP");
+  assert.equal(mcpUpperHostLog.level, "warn");
 
   const csrfLog = httpLogs.find((entry) => entry.path === "/web/login" && entry.status === 403);
   assert.ok(csrfLog, "expected http_request log for /web/login");

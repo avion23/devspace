@@ -841,16 +841,21 @@ function runMiddleware(
 }
 
 function isOAuthPath(path: string): boolean {
-  return path === "/authorize" || path === "/token" || path === "/register" || path === "/revoke";
+  const lower = path.toLowerCase();
+
+  return lower === "/authorize" || lower === "/token" || lower === "/register" || lower === "/revoke";
 }
 
 function isKnownHttpPrefix(path: string): boolean {
-  return path === "/mcp"
-    || path === "/healthz"
-    || isOAuthPath(path)
-    || path.startsWith("/.well-known/")
-    || path.startsWith("/mcp-app-assets")
-    || path.startsWith(WORKSPACE_WEB_PATH);
+  const lower = path.toLowerCase();
+
+  return lower === "/mcp"
+    || lower.startsWith("/mcp/")
+    || lower === "/healthz"
+    || isOAuthPath(lower)
+    || lower.startsWith("/.well-known/")
+    || lower.startsWith("/mcp-app-assets")
+    || lower.startsWith(WORKSPACE_WEB_PATH);
 }
 
 function httpRequestLogLevel(

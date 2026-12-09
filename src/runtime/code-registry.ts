@@ -140,6 +140,15 @@ export class CodeModeRegistry {
 
         const isPlainObject = isObjectValue(value) && value !== null && !Array.isArray(value);
 
+        if (value !== undefined && !isPlainObject) {
+          throw new Error(formatInvalidToolArgumentsError(
+            entry.name,
+            entry.input.shape,
+            value,
+            [{ path: [], message: "Expected an arguments object" }],
+          ));
+        }
+
         const parsed = entry.input.safeParse({
           ...optionalFields(isPlainObject ? value : undefined),
           workspace_id: workspaceId,
@@ -171,7 +180,7 @@ function formatInvalidToolArgumentsError(
   toolName: string,
   inputFields: ZodObjectSpec,
   value: WireInput,
-  issues: readonly z.core.$ZodIssue[],
+  issues: readonly Pick<z.core.$ZodIssue, "path" | "message">[],
 ): string {
   const issueText = issues
     .map((issue) => `${issue.path.length > 0 ? `${issue.path.join(".")}: ` : ""}${issue.message}`)

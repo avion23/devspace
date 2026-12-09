@@ -34,7 +34,7 @@ import {
   type TransitionTable,
 } from "./fsm.js";
 import { git } from "./git.js";
-import type { JsonObject } from "./json-value.js";
+import type { JsonObject, WireInput } from "./json-value.js";
 import { codeModeServerInstructions, codeModeWorkspaceGuidance } from "./mcp-surface.js";
 import type { McpRegistrationTarget } from "./mcp-modern-server.js";
 import { registerCqrsTools } from "./mcp/cqrs-tools.js";
@@ -894,11 +894,12 @@ test("law: QueryRunner drains abortable in-flight inner calls before resolving a
         else signal.addEventListener("abort", done, { once: true });
       });
 
-      return { structuredContent: { ok: true } };
+      return { content: [], structuredContent: { ok: true } };
     },
   );
 
   const runner = new QueryRunner({ defaultYieldMs: 5_000, maxYieldMs: 5_000 });
+
   const outcome = await runner.run(
     registry,
     "ws_law",
@@ -908,7 +909,7 @@ test("law: QueryRunner drains abortable in-flight inner calls before resolving a
   assert.equal(outcome.status, "failed");
   assert.equal(siblingAborted, true);
   assert.equal(siblingSettled, true);
-  assert.deepEqual(runner.admissionSnapshot(), { running: 0, queued: 0 });
+  assert.deepEqual(runner.admissionSnapshot(), { active: 0, queued: 0, rejected: 0 });
 });
 
 test("law: logToolCall bounds errors to <= 240 single-line chars and NUL commands never echo secrets", async (t) => {
@@ -917,7 +918,7 @@ test("law: logToolCall bounds errors to <= 240 single-line chars and NUL command
   const captured: string[] = [];
   const originalWarn = console.warn;
 
-  console.warn = (...args: unknown[]) => { captured.push(args.map(String).join(" ")); };
+  console.warn = (...args: WireInput[]) => { captured.push(args.map(String).join(" ")); };
 
   t.after(async () => {
     console.warn = originalWarn;
@@ -938,16 +939,16 @@ test("law: logToolCall bounds errors to <= 240 single-line chars and NUL command
     error: `line-1\nline-2\t${"x".repeat(400)}`,
   });
 
-  const event = JSON.parse(captured[0]!) as { error?: string };
+  const event = z.object({ error: z.string() }).parse(JSON.parse(captured[0]!));
 
-  assert.ok(event.error && event.error.length <= 240);
+  assert.ok(event.error.length <= 240);
   assert.equal(/[\r\n]/.test(event.error), false);
 
   const secret = "SECRET_NUL_CMD_TOKEN";
 
   await assert.rejects(
     () => processes.start({ workspaceId: "ws_law", command: `echo ${secret}\0arg`, cwd: workDir, yieldTimeMs: 0 }),
-    (error: unknown) => error instanceof Error && /NUL/.test(error.message) && !error.message.includes(secret),
+    (error: WireInput) => error instanceof Error && /NUL/.test(error.message) && !error.message.includes(secret),
   );
 });
 
@@ -966,14 +967,14 @@ test("law: CodeModeRegistry invalid arguments name tools.<name>, unexpected keys
       outputSchema: { ok: z.boolean() },
       annotations: { readOnlyHint: true },
     },
-    async () => ({ structuredContent: { ok: true } }),
+    async () => ({ content: [], structuredContent: { ok: true } }),
   );
 
   const tool = registry.queryTools("ws_law")[0]!;
 
   await assert.rejects(
-    () => tool.execute({ wrong_key: "SENSITIVE_VALUE_NEVER_ECHOED" }, { signal: new AbortController().signal }),
-    (error: unknown) => {
+    async () => await tool.execute({ wrong_key: "SENSITIVE_VALUE_NEVER_ECHOED" }, { signal: new AbortController().signal }),
+    (error: WireInput) => {
       if (!(error instanceof Error)) return false;
 
       return error.message.includes("tools.probe")

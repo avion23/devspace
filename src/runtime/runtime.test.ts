@@ -1056,6 +1056,26 @@ test("CodeModeRegistry.bind formats actionable schema errors without echoing arg
       return true;
     },
   );
+
+  const listTool = registry.queryTools(workspace.id).find((tool) => tool.name === "list");
+
+  assert.ok(listTool);
+
+  for (const badValue of ["secret-string-arg", ["secret-array-arg"]] as const) {
+    await assert.rejects(
+      async () => listTool.execute(badValue, { signal }),
+      (error: Error) => {
+        assert.match(error.message, /^tools\.list invalid arguments: Expected an arguments object\./);
+        assert.match(error.message, /Valid keys: path, max_depth, max_entries, include_hidden\./);
+        assert.equal(error.message.includes("secret-"), false);
+
+        return true;
+      },
+    );
+  }
+
+  assert.ok(await listTool.execute(undefined, { signal }));
+  assert.ok(await listTool.execute({}, { signal }));
 });
 
 test("QueryRunner drains abortable inner calls and logs aborted siblings at debug level", async (t) => {

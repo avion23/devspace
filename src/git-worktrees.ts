@@ -384,6 +384,7 @@ async function cleanupManagedWorktree(input: {
       kind: "removed",
       entry: { workspaceId: session.id, recoveryRef, recoverySha },
       recoveryKind,
+      sourceRoot,
     } as const;
   });
 
@@ -404,7 +405,11 @@ async function cleanupManagedWorktree(input: {
   }
 
   const restored = await restoreManagedWorktree({
-    session: { ...session, recoveryKind: prepared.value.recoveryKind },
+    session: {
+      ...session,
+      sourceRoot: prepared.value.sourceRoot,
+      recoveryKind: prepared.value.recoveryKind,
+    },
     worktreeRoot: input.worktreeRoot,
     allowedRoots: input.allowedRoots,
   });
