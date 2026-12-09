@@ -517,6 +517,41 @@ test("a symlinked allowed root preserves checkout and worktree path behavior", {
   );
 });
 
+test("available instruction discovery deduplicates symlinked targets and falls back inside .git", async (t) => {
+  const context = await fixture(t);
+  const gitRoot = await createGitProject(context.root);
+
+  await mkdir(join(gitRoot, "alpha"), { recursive: true });
+  await mkdir(join(gitRoot, "beta"), { recursive: true });
+  await mkdir(join(gitRoot, "ignored"), { recursive: true });
+  await writeFile(join(gitRoot, ".gitignore"), "ignored/\n");
+  await writeFile(join(gitRoot, "alpha", "AGENTS.md"), "alpha\n");
+  await writeFile(join(gitRoot, "beta", "CLAUDE.md"), "beta\n");
+  await writeFile(join(gitRoot, "ignored", "AGENTS.md"), "ignored\n");
+  await writeFile(join(gitRoot, "deleted-AGENTS.md"), "temp\n");
+  await git(gitRoot, ["add", "deleted-AGENTS.md"]);
+  await rm(join(gitRoot, "deleted-AGENTS.md"));
+
+  if (platform() !== "win32") {
+    await symlink(join("..", "alpha", "AGENTS.md"), join(gitRoot, "beta", "AGENTS.md"));
+  }
+
+  const opened = await context.registry.openWorkspace(gitRoot);
+
+  assert.deepEqual(
+    opened.availableAgentsFiles.map((file) => file.path),
+    [
+      join(gitRoot, "alpha", "AGENTS.md"),
+      join(gitRoot, "beta", "CLAUDE.md"),
+    ],
+  );
+
+  // Opening a `.git` directory triggers "fatal: this operation must be run in a work tree"
+  // for `git ls-files`, which falls back cleanly to directory walking (and skips `.git` contents).
+  const openedGitDir = await context.registry.openWorkspace(join(gitRoot, ".git"));
+  assert.deepEqual(openedGitDir.availableAgentsFiles, []);
+});
+
 interface WorkspaceFixture {
   root: string;
   outsideRoot: string;

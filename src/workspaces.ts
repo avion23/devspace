@@ -1,4 +1,4 @@
-import { isJsonString } from "./json-value.js";
+import { isJsonString, isObjectValue } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { randomBytes } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
@@ -14,7 +14,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import type { ServerConfig } from "./config.js";
-import { git, isInsideGitWorkTree } from "./git.js";
+import { git } from "./git.js";
 import {
   createManagedWorktree,
   discardRestoredManagedWorktree,
@@ -276,9 +276,12 @@ export class WorkspaceRegistry {
   }
 
   private async reusedWorkspaceContext(workspace: Workspace): Promise<WorkspaceContext> {
-    workspace.agentProfiles = await loadLocalAgentProfiles(this.config, workspace.canonicalRoot);
-    const agentsFiles = await this.loadInitialAgentsFiles(workspace.root);
-    const availableAgentsFiles = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
+    const [agentProfiles, { agentsFiles, availableAgentsFiles }] = await Promise.all([
+      loadLocalAgentProfiles(this.config, workspace.canonicalRoot),
+      this.loadAgentsContext(workspace.root),
+    ]);
+
+    workspace.agentProfiles = agentProfiles;
 
     return {
       workspace,
@@ -579,6 +582,11 @@ export class WorkspaceRegistry {
     sourceRoot?: string;
     worktree?: WorkspaceWorktree;
   }): Promise<WorkspaceContext> {
+    const [agentProfiles, { agentsFiles, availableAgentsFiles }] = await Promise.all([
+      loadLocalAgentProfiles(this.config, input.canonicalRoot),
+      this.loadAgentsContext(input.root),
+    ]);
+
     const workspace: Workspace = {
       id: `ws_${randomBytes(5).toString("hex")}`,
       root: input.root,
@@ -587,7 +595,7 @@ export class WorkspaceRegistry {
       sourceRoot: input.sourceRoot,
       worktree: input.worktree,
       ...this.loadSkillsForWorkspace(input.root),
-      agentProfiles: await loadLocalAgentProfiles(this.config, input.canonicalRoot),
+      agentProfiles,
     };
 
     this.store?.createSession({
@@ -600,8 +608,6 @@ export class WorkspaceRegistry {
       managed: workspace.worktree?.managed,
     });
     this.rememberWorkspace(workspace);
-    const agentsFiles = await this.loadInitialAgentsFiles(workspace.root);
-    const availableAgentsFiles = await this.findAvailableAgentsFiles(workspace.root, agentsFiles);
 
     return {
       workspace,
@@ -622,8 +628,7 @@ export class WorkspaceRegistry {
     try {
       const root = this.assertWorkspaceRootAllowed(session.root, session.mode, session.sourceRoot);
       const canonicalRoot = await this.resolveCanonicalWorkspaceRoot(root, session.mode, session.sourceRoot);
-      const agentsFiles = await this.loadInitialAgentsFiles(canonicalRoot);
-      const availableAgentsFiles = await this.findAvailableAgentsFiles(canonicalRoot, agentsFiles);
+      const { agentsFiles, availableAgentsFiles } = await this.loadAgentsContext(canonicalRoot);
 
       return {
         available: true,
@@ -708,6 +713,16 @@ export class WorkspaceRegistry {
     }
   }
 
+  private async loadAgentsContext(root: string): Promise<{
+    agentsFiles: LoadedAgentsFile[];
+    availableAgentsFiles: AvailableAgentsFile[];
+  }> {
+    const agentsFiles = await this.loadInitialAgentsFiles(root);
+    const availableAgentsFiles = await this.findAvailableAgentsFiles(root, agentsFiles);
+
+    return { agentsFiles, availableAgentsFiles };
+  }
+
   private async loadInitialAgentsFiles(root: string): Promise<LoadedAgentsFile[]> {
     const agentDir = resolve(this.config.agentDir);
     const resolvedRoot = (await tryRealpath(root)) ?? root;
@@ -738,45 +753,66 @@ export class WorkspaceRegistry {
     loadedFiles: LoadedAgentsFile[],
   ): Promise<AvailableAgentsFile[]> {
     const loadedPaths = new Set(loadedFiles.map((file) => resolve(file.path)));
-    const loadedRealPaths = new Set<string>();
 
-    for (const file of loadedFiles) {
-      const realPath = await tryRealpath(file.path);
+    const loadedRealPaths = new Set(
+      (await Promise.all(loadedFiles.map((file) => tryRealpath(file.path))))
+        .filter((realPath): realPath is string => realPath !== undefined),
+    );
 
-      if (realPath) loadedRealPaths.add(realPath);
-    }
-
-    const discovered: AvailableAgentsFile[] = [];
-
-    const consider = async (path: string): Promise<void> => {
-      if (loadedPaths.has(path)) return;
+    const consider = async (path: string): Promise<{ path: string; realPath: string } | undefined> => {
+      if (loadedPaths.has(path)) return undefined;
       const realPath = await tryRealpath(path);
 
       // Index entries that are not regular files on disk (deleted tracked
       // files, symlinks to directories) are not instructions.
-      if (!realPath || loadedRealPaths.has(realPath)) return;
+      if (!realPath || loadedRealPaths.has(realPath)) return undefined;
 
-      if (!(await stat(realPath)).isFile()) return;
+      if (!(await stat(realPath)).isFile()) return undefined;
 
-      discovered.push({ path });
+      return { path, realPath };
     };
 
-    if (await isInsideGitWorkTree(root)) {
-      // git already honors .gitignore and treats nested repositories and
-      // worktrees as opaque, so no directory walk runs here.
-      for (const relativePath of await listGitContextFiles(root)) {
-        await consider(resolve(root, relativePath));
-      }
-    } else {
-      await walkWorkspace(root, async (path, entry) => {
-        if (!entry.isFile()) return;
+    const candidatePaths = await this.collectCandidateContextPaths(root);
 
-        if (!CONTEXT_FILE_NAMES.has(entry.name)) return;
-        await consider(path);
-      });
+    const candidates = (await Promise.all(candidatePaths.map(consider)))
+      .filter((candidate): candidate is { path: string; realPath: string } => candidate !== undefined)
+      .sort((a, b) => a.path.localeCompare(b.path));
+
+    const discoveredRealPaths = new Set<string>();
+    const discovered: AvailableAgentsFile[] = [];
+
+    for (const candidate of candidates) {
+      if (discoveredRealPaths.has(candidate.realPath)) continue;
+      discoveredRealPaths.add(candidate.realPath);
+      discovered.push({ path: candidate.path });
     }
 
-    return discovered.sort((a, b) => a.path.localeCompare(b.path));
+    return discovered;
+  }
+
+  private async collectCandidateContextPaths(root: string): Promise<string[]> {
+    try {
+      // git already honors .gitignore and treats nested repositories and
+      // worktrees as opaque, so no directory walk runs here.
+      const relativePaths = await listGitContextFiles(root);
+
+      return relativePaths.map((relativePath) => resolve(root, relativePath));
+    } catch (error) {
+      if (!isNonWorkTreeGitError(error)) {
+        throw error;
+      }
+    }
+
+    const candidatePaths: string[] = [];
+
+    await walkWorkspace(root, (path, entry) => {
+      if (!entry.isFile()) return;
+
+      if (!CONTEXT_FILE_NAMES.has(entry.name)) return;
+      candidatePaths.push(path);
+    });
+
+    return candidatePaths;
   }
 }
 
@@ -902,6 +938,15 @@ async function tryRealpath(path: string): Promise<string | undefined> {
   }
 }
 
+function isNonWorkTreeGitError(error: WireInput): boolean {
+  if (!isObjectValue(error) || !("stderr" in error) || !isJsonString(error.stderr)) {
+    return false;
+  }
+
+  return error.stderr.includes("fatal: not a git repository")
+    || error.stderr.includes("fatal: this operation must be run in a work tree");
+}
+
 async function listGitContextFiles(root: string): Promise<string[]> {
   const patterns = [...CONTEXT_FILE_NAMES].map((name) => `:(glob)**/${name}`);
   const { stdout } = await git(root, ["ls-files", "-co", "--exclude-standard", "-z", "--", ...patterns]);
@@ -932,18 +977,24 @@ async function walkWorkspace(
   // the root of another project; a walk of an unrelated root never enters it.
   if (entries.some((entry) => entry.name === ".git")) return;
 
+  const subdirs: string[] = [];
+
   for (const entry of entries) {
     const path = join(directory, entry.name);
 
     if (entry.isDirectory()) {
       if (!SKIPPED_CONTEXT_DIRS.has(entry.name)) {
-        await walkWorkspace(path, visit);
+        subdirs.push(path);
       }
 
       continue;
     }
 
     await visit(path, entry);
+  }
+
+  if (subdirs.length > 0) {
+    await Promise.all(subdirs.map((subdir) => walkWorkspace(subdir, visit)));
   }
 }
 

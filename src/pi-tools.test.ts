@@ -139,6 +139,24 @@ test("readFileTool awaits readTextFile cleanly and handles EOF without ERR_STREA
   const boundedLargeText = multiChunkBounded.content[0]?.type === "text" ? multiChunkBounded.content[0].text : "";
   assert.match(boundedLargeText, /^line-9-/);
   assert.match(boundedLargeText, /Showing lines 10-14/);
+
+  const emptyAtOffsetOne = await readFileTool({ path: emptyFile, offset: 1 }, { cwd: root }, root);
+  assert.equal(emptyAtOffsetOne.isError, undefined);
+  assert.equal(emptyAtOffsetOne.content[0]?.type === "text" ? emptyAtOffsetOne.content[0].text : undefined, "");
+
+  const pastEofSmall = await readFileTool({ path: smallFile, offset: 10 }, { cwd: root }, root);
+  assert.equal(pastEofSmall.isError, undefined);
+  assert.equal(
+    pastEofSmall.content[0]?.type === "text" ? pastEofSmall.content[0].text : undefined,
+    "[End of file: offset 10 is past the 4 lines in this file.]",
+  );
+
+  const pastEofEmpty = await readFileTool({ path: emptyFile, offset: 2 }, { cwd: root }, root);
+  assert.equal(pastEofEmpty.isError, undefined);
+  assert.equal(
+    pastEofEmpty.content[0]?.type === "text" ? pastEofEmpty.content[0].text : undefined,
+    "[End of file: offset 2 is past the 1 lines in this file.]",
+  );
 });
 
 test("pi-tools and workspace read resolution reject out-of-root paths", async (t) => {

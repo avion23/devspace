@@ -3,7 +3,7 @@ import { isErrorValue, isObjectValue, optionalFields } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { randomBytes } from "node:crypto";
 import { lstat, mkdir, realpath, rm, stat } from "node:fs/promises";
-import { basename, join, relative, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { Result, TaggedError, type Result as BetterResult } from "better-result";
 import type { AgentConfig } from "./config.js";
 import { git as runGit, validateGitRefInput } from "./git.js";
@@ -331,7 +331,13 @@ async function cleanupManagedWorktree(input: {
       throw new Error(`Stored managed worktree is missing sourceRoot: ${session.id}`);
     }
 
-    const sourceRoot = await assertCleanupSourceRootAllowed(session.sourceRoot, input.allowedRoots);
+    const sourceRoot = await resolveCleanupSourceRoot(
+      session.sourceRoot,
+      worktreePath,
+      input.worktreeRoot,
+      input.allowedRoots,
+    );
+
     await assertManagedWorktreePath(worktreePath, input.worktreeRoot);
 
     const status = await git(
@@ -488,6 +494,35 @@ async function assertManagedWorktreePath(worktreePath: string, worktreeRoot: str
 
   if (!isPathInsideRoot(canonicalPath, canonicalRoot)) {
     throw new Error(`Managed worktree resolves outside the configured worktree root: ${worktreePath}`);
+  }
+}
+
+/**
+ * Resolve the cleanup repository root for a managed worktree, falling back to its Git common
+ * dir when an intermediate source worktree was removed on disk.
+ */
+async function resolveCleanupSourceRoot(
+  sessionSourceRoot: string,
+  worktreePath: string,
+  worktreeRoot: string,
+  allowedRoots: string[],
+): Promise<string> {
+  try {
+    return await assertCleanupSourceRootAllowed(sessionSourceRoot, allowedRoots);
+  } catch (error) {
+    if (!isNoEntryError(error)) throw error;
+
+    await assertManagedWorktreePath(worktreePath, worktreeRoot);
+    const commonDir = (await git(["rev-parse", "--path-format=absolute", "--git-common-dir"], worktreePath)).trim();
+
+    if (!commonDir) {
+      throw new Error(`Could not resolve common Git directory for managed worktree: ${worktreePath}`);
+    }
+
+    const derivedRoot = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
+    const logicalDerivedRoot = await assertGitRootAllowed(derivedRoot, allowedRoots);
+
+    return await assertCleanupSourceRootAllowed(logicalDerivedRoot, allowedRoots);
   }
 }
 

@@ -306,7 +306,10 @@ async function readTextFile(
   }
 
   if (offset > line) {
-    throw new Error(`Offset ${offset} is beyond end of file (${line} lines total)`);
+    return {
+      content: [{ type: "text", text: `[End of file: offset ${offset} is past the ${line} lines in this file.]` }],
+      details: undefined,
+    };
   }
 
   const truncation: HeadTruncation = truncateHead(prefix);
