@@ -138,13 +138,15 @@ export class CodeModeRegistry {
       execute: async (value: WireInput, { signal }) => {
         if (signal.aborted) throw new Error("Code execution cancelled.");
 
+        const isPlainObject = isObjectValue(value) && value !== null && !Array.isArray(value);
+
         const parsed = entry.input.safeParse({
-          ...optionalFields(isObjectValue(value) && value !== null ? value : undefined),
+          ...optionalFields(isPlainObject ? value : undefined),
           workspace_id: workspaceId,
         });
 
         if (!parsed.success) {
-          throw new Error(parsed.error.issues.map((issue) => `${issue.path.join(".")}: ${issue.message}`).join("; "));
+          throw new Error(formatInvalidToolArgumentsError(entry.name, entry.input.shape, value, parsed.error.issues));
         }
 
         const response = await entry.handler(parsed.data, {
@@ -163,4 +165,33 @@ export class CodeModeRegistry {
       },
     }));
   }
+}
+
+function formatInvalidToolArgumentsError(
+  toolName: string,
+  inputFields: ZodObjectSpec,
+  value: WireInput,
+  issues: readonly z.core.$ZodIssue[],
+): string {
+  const issueText = issues
+    .map((issue) => `${issue.path.length > 0 ? `${issue.path.join(".")}: ` : ""}${issue.message}`)
+    .join("; ")
+    .replace(/\.$/, "");
+
+  const validKeys = Object.keys(inputFields).filter((key) => key !== "workspace_id");
+
+  const validKeysFormatted = validKeys.length > 0
+    ? validKeys.map((key) => {
+      const fieldSchema = inputFields[key];
+      const required = fieldSchema !== undefined && !z.safeParse(fieldSchema, undefined).success;
+
+      return required ? `${key} (required)` : key;
+    }).join(", ")
+    : "(none)";
+
+  const unexpected = isObjectValue(value) && value !== null && !Array.isArray(value)
+    ? Object.keys(value).filter((key) => key !== "workspace_id" && !Object.hasOwn(inputFields, key))
+    : [];
+
+  return `tools.${toolName} invalid arguments: ${issueText}.${unexpected.length > 0 ? ` Unexpected argument(s): ${unexpected.join(", ")}.` : ""} Valid keys: ${validKeysFormatted}.`;
 }

@@ -1,9 +1,10 @@
 import type { CodemodeResult } from "@earendil-works/pi-codemode";
 import { AdmissionGate, AdmissionRejectedError, codeModeCallGate, SANDBOX_MEMORY_LIMIT_BYTES, type AdmissionSnapshot } from "../core/concurrency.js";
-import { DEFAULT_YIELD_MS, MAX_YIELD_MS, resolveYieldMs } from "../core/wait-window.js";
+import { DEFAULT_YIELD_MS, MAX_YIELD_MS, resolveYieldMs, settleWithin } from "../core/wait-window.js";
 import { optionalFields, type WireInput } from "../json-value.js";
 import { LOCAL_CALLER_ID } from "../process-sessions.js";
 import type { CodeModeRegistry } from "./code-registry.js";
+import { loadCachedCodemodeRuntime } from "./quickjs-wasm.js";
 
 /** Each running query holds a sandbox with its own 256 MiB heap allowance, like a running `execute` script. */
 export const MAX_RUNNING_QUERIES = 8;
@@ -13,6 +14,9 @@ export const MAX_RUNNING_QUERIES = 8;
  * timeout; beyond this the caller is told to retry instead of joining an ever-longer line.
  */
 export const MAX_QUEUED_QUERIES = 32;
+
+/** Grace window to drain abortable inner tool calls after a query finishes or aborts before releasing its slot. */
+export const QUERY_DRAIN_GRACE_MS = 250;
 
 /** Options configuring bounded execution timeouts for `QueryRunner`. */
 export interface QueryRunnerOptions {
@@ -83,6 +87,7 @@ export class QueryRunner {
     const deadline = setTimeout(() => controller.abort(), timeoutMs);
     let release: (() => void) | undefined;
     let sandbox: { close(): Promise<void> } | undefined;
+    const inFlight = new Set<Promise<void>>();
 
     options.signal?.addEventListener("abort", onCallerAbort, { once: true });
 
@@ -91,16 +96,31 @@ export class QueryRunner {
       // Admitted: from here the sandbox enforces what is left of the deadline and reports it itself.
       clearTimeout(deadline);
 
-      const { CodemodeSandbox } = await import("@earendil-works/pi-codemode");
+      const { CodemodeSandbox, wasm } = await loadCachedCodemodeRuntime();
       const gate = codeModeCallGate(controller.signal);
 
       const tools = registry.queryTools(workspaceId, options.callerId ?? LOCAL_CALLER_ID).map((tool) => ({
         ...tool,
-        execute: (args: WireInput, context: Parameters<typeof tool.execute>[1]) => gate(async () => tool.execute(args, context)),
+        execute: (args: WireInput, context: Parameters<typeof tool.execute>[1]) => {
+          const toolSignal = AbortSignal.any([context.signal, controller.signal]);
+          const call = gate(async () => tool.execute(args, { ...context, signal: toolSignal }));
+
+          const tracked: Promise<void> = call.then(
+            () => undefined,
+            () => undefined,
+          ).finally(() => {
+            inFlight.delete(tracked);
+          });
+
+          inFlight.add(tracked);
+
+          return call;
+        },
       }));
 
       const querySandbox = new CodemodeSandbox({
         tools,
+        wasm,
         // The sandbox gets what is left of the deadline, so queueing never extends the call.
         timeoutMs: Math.max(1, Math.ceil(timeoutMs - (performance.now() - startedAt))),
         memoryLimitBytes: SANDBOX_MEMORY_LIMIT_BYTES,
@@ -148,7 +168,13 @@ export class QueryRunner {
       try {
         await sandbox?.close();
       } finally {
-        release?.();
+        try {
+          if (inFlight.size > 0) {
+            await settleWithin(Promise.allSettled(inFlight), QUERY_DRAIN_GRACE_MS);
+          }
+        } finally {
+          release?.();
+        }
       }
     }
   }

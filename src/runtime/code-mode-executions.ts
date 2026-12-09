@@ -8,6 +8,7 @@ import { fsmStart, fsmStepOrStay, type FsmSnapshot, type TransitionTable } from 
 import { optionalFields, type WireInput } from "../json-value.js";
 import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "../process-sessions.js";
 import type { CodeModeRegistry } from "./code-registry.js";
+import { loadCachedCodemodeRuntime } from "./quickjs-wasm.js";
 
 export const MAX_SCRIPT_MS = 60 * 60_000;
 
@@ -272,8 +273,8 @@ export class CodeModeExecutions {
 
   private async run(execution: Execution, registry: CodeModeRegistry, code: string): Promise<void> {
     try {
-      // The worker and WASM runtime are loaded only when the experimental mode runs a script.
-      const { CodemodeSandbox } = await import("@earendil-works/pi-codemode");
+      // The worker and WASM runtime are loaded and compiled once when the experimental mode runs a script.
+      const { CodemodeSandbox, wasm } = await loadCachedCodemodeRuntime();
       const gate = codeModeCallGate(execution.controller.signal);
 
       const tools = registry.executeTools(execution.workspaceId, execution.callerId)
@@ -286,6 +287,7 @@ export class CodeModeExecutions {
 
       const sandbox = new CodemodeSandbox({
         tools,
+        wasm,
         timeoutMs: this.maxScriptMs,
         memoryLimitBytes: SANDBOX_MEMORY_LIMIT_BYTES,
       });
