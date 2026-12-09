@@ -331,7 +331,7 @@ async function cleanupManagedWorktree(input: {
       throw new Error(`Stored managed worktree is missing sourceRoot: ${session.id}`);
     }
 
-    const sourceRoot = await resolveCleanupSourceRoot(
+    const { canonicalSourceRoot: sourceRoot, logicalSourceRoot } = await resolveCleanupSourceRoot(
       session.sourceRoot,
       worktreePath,
       input.worktreeRoot,
@@ -384,7 +384,7 @@ async function cleanupManagedWorktree(input: {
       kind: "removed",
       entry: { workspaceId: session.id, recoveryRef, recoverySha },
       recoveryKind,
-      sourceRoot,
+      sourceRoot: logicalSourceRoot,
     } as const;
   });
 
@@ -511,9 +511,12 @@ async function resolveCleanupSourceRoot(
   worktreePath: string,
   worktreeRoot: string,
   allowedRoots: string[],
-): Promise<string> {
+): Promise<{ canonicalSourceRoot: string; logicalSourceRoot: string }> {
   try {
-    return await assertCleanupSourceRootAllowed(sessionSourceRoot, allowedRoots);
+    return {
+      logicalSourceRoot: sessionSourceRoot,
+      canonicalSourceRoot: await assertCleanupSourceRootAllowed(sessionSourceRoot, allowedRoots),
+    };
   } catch (error) {
     if (!isNoEntryError(error)) throw error;
 
@@ -527,7 +530,10 @@ async function resolveCleanupSourceRoot(
     const derivedRoot = basename(commonDir) === ".git" ? dirname(commonDir) : commonDir;
     const logicalDerivedRoot = await assertGitRootAllowed(derivedRoot, allowedRoots);
 
-    return await assertCleanupSourceRootAllowed(logicalDerivedRoot, allowedRoots);
+    return {
+      logicalSourceRoot: logicalDerivedRoot,
+      canonicalSourceRoot: await assertCleanupSourceRootAllowed(logicalDerivedRoot, allowedRoots),
+    };
   }
 }
 
