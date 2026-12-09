@@ -50,6 +50,7 @@ import { CodeModeRegistry } from "./runtime/code-registry.js";
 import { JobCoordinator } from "./runtime/job-coordinator.js";
 import { QueryRunner } from "./runtime/query-runner.js";
 import { writeTestDevspaceConfig } from "./test-support/config.js";
+import { logToolCall } from "./tool-surfaces/shared.js";
 import { unsafeNarrow } from "./unsafe-narrow.js";
 import { WorkspaceRegistry } from "./workspaces.js";
 import { registerWritePlaneTools } from "./write-plane/register.js";
@@ -849,4 +850,137 @@ test("law: a live process session publishes exactly the snapshot its event log r
 
   assert.deepEqual([summary.status, summary.timedOut], ["failed", true], "a deadline stop is reported as a timeout, not a cancellation");
   assert.throws(() => processes.introspect("ws", timedOut.sessionId!, "someone-else"), /does not exist for this caller/);
+});
+
+// --- Law 7: query structured concurrency, log error bounds & validation clarity ----------------
+
+test("law: QueryRunner drains abortable in-flight inner calls before resolving and releases its slot", async () => {
+  const registry = new CodeModeRegistry();
+  let siblingAborted = false;
+  let siblingSettled = false;
+
+  registry.registrationTarget.registerTool(
+    "fail_fast",
+    {
+      description: "Reject immediately.",
+      inputSchema: { workspace_id: z.string() },
+      outputSchema: { ok: z.boolean() },
+      annotations: { readOnlyHint: true },
+    },
+    async () => {
+      throw new Error("boom");
+    },
+  );
+
+  registry.registrationTarget.registerTool(
+    "slow_abortable",
+    {
+      description: "Resolve only after abort cleanup completes.",
+      inputSchema: { workspace_id: z.string() },
+      outputSchema: { ok: z.boolean() },
+      annotations: { readOnlyHint: true },
+    },
+    async (_args, { signal }) => {
+      await new Promise<void>((resolve) => {
+        const done = () => {
+          siblingAborted = true;
+          setTimeout(() => {
+            siblingSettled = true;
+            resolve();
+          }, 20);
+        };
+
+        if (signal.aborted) done();
+        else signal.addEventListener("abort", done, { once: true });
+      });
+
+      return { structuredContent: { ok: true } };
+    },
+  );
+
+  const runner = new QueryRunner({ defaultYieldMs: 5_000, maxYieldMs: 5_000 });
+  const outcome = await runner.run(
+    registry,
+    "ws_law",
+    "await Promise.all([tools.slow_abortable({}), tools.fail_fast({})]);",
+  );
+
+  assert.equal(outcome.status, "failed");
+  assert.equal(siblingAborted, true);
+  assert.equal(siblingSettled, true);
+  assert.deepEqual(runner.admissionSnapshot(), { running: 0, queued: 0 });
+});
+
+test("law: logToolCall bounds errors to <= 240 single-line chars and NUL commands never echo secrets", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-laws-logs-"));
+  const processes = new ProcessSessionManager({ logDir: join(workDir, "logs") });
+  const captured: string[] = [];
+  const originalWarn = console.warn;
+
+  console.warn = (...args: unknown[]) => { captured.push(args.map(String).join(" ")); };
+
+  t.after(async () => {
+    console.warn = originalWarn;
+    await processes.shutdown();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const config = loadConfig(writeTestDevspaceConfig(join(workDir, "config"), {
+    workspaces: { allowedRoots: [workDir] },
+    logging: { level: "info", format: "json", toolCalls: true, shellCommands: false },
+  }));
+
+  logToolCall(config, {
+    tool: "execute",
+    workspaceId: "ws_law",
+    success: false,
+    durationMs: 5,
+    error: `line-1\nline-2\t${"x".repeat(400)}`,
+  });
+
+  const event = JSON.parse(captured[0]!) as { error?: string };
+
+  assert.ok(event.error && event.error.length <= 240);
+  assert.equal(/[\r\n]/.test(event.error), false);
+
+  const secret = "SECRET_NUL_CMD_TOKEN";
+
+  await assert.rejects(
+    () => processes.start({ workspaceId: "ws_law", command: `echo ${secret}\0arg`, cwd: workDir, yieldTimeMs: 0 }),
+    (error: unknown) => error instanceof Error && /NUL/.test(error.message) && !error.message.includes(secret),
+  );
+});
+
+test("law: CodeModeRegistry invalid arguments name tools.<name>, unexpected keys, and valid keys", async () => {
+  const registry = new CodeModeRegistry();
+
+  registry.registrationTarget.registerTool(
+    "probe",
+    {
+      description: "Test tool.",
+      inputSchema: {
+        workspace_id: z.string(),
+        pattern: z.string(),
+        path: z.string().optional(),
+      },
+      outputSchema: { ok: z.boolean() },
+      annotations: { readOnlyHint: true },
+    },
+    async () => ({ structuredContent: { ok: true } }),
+  );
+
+  const tool = registry.queryTools("ws_law")[0]!;
+
+  await assert.rejects(
+    () => tool.execute({ wrong_key: "SENSITIVE_VALUE_NEVER_ECHOED" }, { signal: new AbortController().signal }),
+    (error: unknown) => {
+      if (!(error instanceof Error)) return false;
+
+      return error.message.includes("tools.probe")
+        && error.message.includes("wrong_key")
+        && error.message.includes("pattern")
+        && error.message.includes("path")
+        && !error.message.includes("SENSITIVE_VALUE_NEVER_ECHOED");
+    },
+  );
 });

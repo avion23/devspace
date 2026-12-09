@@ -917,7 +917,7 @@ test("plane tools log one tool_call per inner call with safe metadata and never 
   await call(logged, "job_list", {});
   await assert.rejects(() => call(logged, "search", { pattern: `(${secret}[` }), new RegExp(secret), "the caller still sees the real error");
   await assert.rejects(() => call(logged, "job_status", { id: "proc_424242" }), /Unknown process session: 424242/);
-  await assert.rejects(() => call(logged, "git_read", { op: "show" }), /ref is required/);
+  await assert.rejects(() => call(logged, "git_read", { op: "show" }), /not a git repository/);
   await assert.rejects(() => call(logged, "agent_run", { target: "reviewer", prompt: `use ${secret}` }), new RegExp(secret));
 
   const toolCalls = lines.flatMap((line) => {
