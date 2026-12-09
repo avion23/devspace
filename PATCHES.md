@@ -15,7 +15,7 @@ from a git tag) and is not committed.
   pnpm lock resolved, and ships in the package. `overrides.effect` pins
   `4.0.0-rc.112` (the version pnpm resolved), without which npm's root
   install fails with ERESOLVE (drizzle-orm's optional peer `effect>=4.0.0`).
-- `src/fork-revision.ts` holds the fork revision (`1.1.0-r30` currently;
+- `src/fork-revision.ts` holds the fork revision (`1.1.0-r31` currently;
   `devspace agents daemon status` reports `<package version>-<FORK_REVISION>`):
   - `r29` introduces the layered CQRS dual-plane Code Mode architecture
     (`open_workspace`, `query`, `execute`, `wait`, `cancel`, `show_changes`).
@@ -24,6 +24,16 @@ from a git tag) and is not committed.
     `job_list`, synchronous `cancel` settling on `proc_<session_id>`, Code Mode
     `job_id` steering, `planeToolLogger` with single-pass argument redaction,
     and missing out-of-root worktree DB row cleanup).
+  - `r31` hardens Code Mode runtime and operations from live multi-host logs:
+    cached QuickJS WASM runtime (`src/runtime/quickjs-wasm.ts`), structured
+    concurrency draining (`QUERY_DRAIN_GRACE_MS = 250`) and debug-leveled aborted
+    siblings in `QueryRunner`, 240-char single-line error bounding in `logToolCall`,
+    NUL-byte command rejection without secret echoing in `ProcessSessionManager`,
+    actionable key-only `CodeModeRegistry` schema errors, default `HEAD` for
+    `git_read({ op: "show" })`, non-error EOF pagination in `read`, accurate
+    `"outside the workspace root"` errors, faster parallel `open_workspace` context
+    discovery, nested-worktree `--git-common-dir` cleanup fallback, and `debug`
+    logging for unknown-path invalid-Host `403` scanner traffic.
 - `r25` builds on `r24` with Migration 19 (`oauth-client-secret-prefix`),
   which upgrades legacy `r23` unprefixed 43-char base64url SHA-256
   `client_secret` digests in-place to `sha256:<digest>` without re-hashing.
