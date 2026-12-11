@@ -4,7 +4,7 @@ DevSpace is a local development execution layer for MCP hosts such as ChatGPT an
 
 Pi's SDK currently provides mature local coding primitives. DevSpace wraps those primitives in a Streamable HTTP MCP server and adds the product-specific boundaries around them: approved roots, workspace state, instructions, process sessions, worktrees, artifacts, review checkpoints, widgets, and subagent execution.
 
-DevSpace owns tooling mechanics. The model receives only meaningful and actionable choices. The user sees outcomes. Tool defination should not leak internal implementation or it shoudn't be giving unwanted options to model to choose from if tooling can handle this.
+DevSpace owns tooling mechanics. The model receives only meaningful and actionable choices. The user sees outcomes. Tool definition should not leak internal implementation or it shouldn't be giving unwanted options to model to choose from if tooling can handle this.
 
 ## Product model
 
@@ -89,7 +89,7 @@ Only create or update a PR when explicitly asked, and read `CONTRIBUTING.md` fir
 
 Write the body as a few natural paragraphs explaining the problem and solution. Include verification, risk, or migration context only when it helps the reviewer. Avoid generated boilerplate, commit inventories, file-by-file narration, generic checklists, and mandatory `Testing` sections.
 
-For UI changes, include before/after images and a short interaction video when behavior changes. Inspect the final diff before filing. When available, use the `file-pr` workflow to file the PR and `babysit-pr` to monitor CI and reviews.
+For UI changes, include before/after images and a short interaction video when behavior changes. Inspect the final diff before filing.
 
 ## Where code lives
 
@@ -108,7 +108,7 @@ For UI changes, include before/after images and a short interaction video when b
 - `src/review-checkpoints.ts` — persisted change-review checkpoints.
 - `src/ui/` — MCP widgets.
 - `src/db/` — persisted local state and migrations.
-- `test/` — behavior and regression tests.
+- `behavior-tests/` and `test/` — behavior and regression tests.
 
 Start at the boundary named by the problem and follow the data. Keep policy in DevSpace, provider translation in adapters, and important behavior in schemas, types, checks, or explicit tool results rather than hidden prompt conventions.
 

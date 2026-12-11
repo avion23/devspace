@@ -8,11 +8,6 @@ checkout-local fork of your configuration and state.
 ## Prerequisites
 
 Use Node `>=22.19 <27`, npm, Git, and Bash (Git Bash or WSL on Windows).
-Install the pnpm version pinned in `package.json`:
-
-```bash
-npm install --global pnpm@11.25.0
-```
 
 Real-host QA with ChatGPT also needs a public HTTPS URL forwarding to the local
 server. You own the tunnel or reverse proxy.
@@ -22,9 +17,9 @@ server. You own the tunnel or reverse proxy.
 Start with an initialized DevSpace installation, then run from the checkout:
 
 ```bash
-pnpm install --frozen-lockfile
-pnpm dev:seed
-pnpm dev
+npm ci
+npm run dev:seed
+npm run dev
 ```
 
 `dev:seed` creates the ignored `.devspace-dev/` directory. It copies the config,
@@ -34,7 +29,7 @@ state. The seed source defaults to `~/.devspace`. If your installation uses a
 custom `DEVSPACE_CONFIG_DIR`, keep it exported for both `dev:seed` and
 `dev:reset` so they fork the same installation.
 
-`pnpm dev` requires seeded QA configuration and fails with setup instructions
+`npm run dev` requires seeded QA configuration and fails with setup instructions
 when it is missing. It never falls back to your normal state.
 
 ## Test with a real host
@@ -49,7 +44,7 @@ from your normal installation or another worktree's snapshot and require
 re-authentication.
 
 Each worktree owns its `.devspace-dev/`. Seed once per worktree; subsequent runs
-only need `pnpm dev`. Stop the current server before switching worktrees.
+only need `npm run dev`. Stop the current server before switching worktrees.
 
 ## Repeat migration QA or reset state
 
@@ -57,8 +52,8 @@ Never point experimental builds at your normal state directory. To repeat a
 migration from a fresh snapshot of your installation:
 
 ```bash
-pnpm dev:reset
-pnpm dev
+npm run dev:reset
+npm run dev
 ```
 
 `dev:reset` replaces the entire QA directory. It discards QA-only workspaces,
@@ -72,9 +67,10 @@ never reuse migration versions.
 ## Run verification
 
 ```bash
-pnpm typecheck
-pnpm test
-pnpm build
+npm run typecheck
+npm run lint
+npm run build
+npm test
 ```
 
 ## Replay provider conformance
@@ -82,11 +78,11 @@ pnpm build
 Build first, then run the suite:
 
 ```bash
-pnpm build
-pnpm qa:agents
-pnpm qa:agents pi --scenario stop
-pnpm qa:agents claude --live
-pnpm qa:agents <provider> --record
+npm run build
+npm run qa:agents
+npm run qa:agents -- pi --scenario stop
+npm run qa:agents -- claude --live
+npm run qa:agents -- <provider> --record
 ```
 
 The seven scenarios are `run-wait`, `continue`, `read-only` (a write attempt),
@@ -108,13 +104,13 @@ transcript format, scrubbing, and troubleshooting.
 ## Replay MCP calls and widgets
 
 ```bash
-pnpm qa --list
-pnpm qa
-pnpm qa codex-edit-review
-pnpm qa --serve --no-browser codex-edit-review
+npm run qa -- --list
+npm run qa
+npm run qa -- codex-edit-review
+npm run qa -- --serve --no-browser codex-edit-review
 ```
 
-`pnpm qa` runs scripted MCP calls against an isolated server and renders cards
+`npm run qa` runs scripted MCP calls against an isolated server and renders cards
 in a local MCP Apps host. It uses `agent-browser` to capture screenshots and
 page errors, so install that command for browser QA. No seeded state or real
 host is needed. Read the generated report and inspect screenshots before
@@ -140,42 +136,17 @@ the normal build refuses to run; use `npx blume build --isolated` for output in
 
 ## Publish a release
 
-Use the manual **Release** GitHub Actions workflow, dispatched from `main` at a
-commit with a successful `CI` push run. Enter the version without a leading `v`.
-Do not publish normal releases directly from a development checkout.
+This fork does not use GitHub Actions release workflows or publish to npm. From a
+clean `main` branch equal to `origin/main`, run:
 
-```text
-1.1.0-beta.1 -> @beta
-1.1.0-rc.1   -> @beta
-1.1.0        -> @latest
+```bash
+scripts/release.sh rN
 ```
 
-The workflow accepts `X.Y.Z`, `X.Y.Z-beta.N`, or `X.Y.Z-rc.N`, with positive
-prerelease numbers. It temporarily sets the package version, runs the package
-install smoke test, and packs the release artifact. Prerelease versions are not
-committed. Stable versions below the source version or npm's current `latest`
-are rejected.
-
-The tarball is attached to a draft GitHub release before npm publication. The
-GitHub release becomes public only after npm succeeds. After a stable release,
-the workflow records the version on `main` as `chore(release): prepare vX.Y.Z`
-unless it is already recorded. If `main` moved and still needs a version sync,
-the workflow fails rather than overwriting concurrent work.
-
-### Configure npm trusted publishing
-
-The workflow publishes `@waishnav/devspace` using GitHub Actions OIDC, with
-`id-token: write` and npm 11.8.0. Configure its npm trusted publisher with:
-
-- Owner: `Waishnav`
-- Repository: `devspace`
-- Workflow: `release.yml`
-- No GitHub environment
-- Allow direct `npm publish`
-
-Re-running a version must identify the same source commit, artifact, and release
-channel. An existing npm version must match the newly packed tarball's integrity
-and already be assigned to the requested dist-tag. Draft releases can resume.
-Public releases are never rewritten: the workflow verifies their target commit,
-prerelease state, npm state, and attached tarball, and succeeds only when they
-match. Partial or mismatched public releases fail for manual investigation.
+`scripts/release.sh` updates `FORK_REVISION` in `src/fork-revision.ts` (and matching
+`<version>-<revision>` strings in `README.md` and `PATCHES.md`), runs
+`npm ci --ignore-scripts`, `npm run build`, `npm test`, and `scripts/smoke.mjs`
+against a packed tarball, commits and tags `v<version>-rN`, pushes `main` and
+the tag, and runs `scripts/deploy.sh`. See
+[PATCHES.md](PATCHES.md#build-release-and-tests-packagejson-scripts-github) for
+release and deploy details.

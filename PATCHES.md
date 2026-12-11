@@ -1,8 +1,9 @@
 # Fork deltas vs upstream `@waishnav/devspace` 1.1.1
 
-This file describes what this fork currently changes relative to the
-upstream `v1.1.1` tag (`package.json` version `1.1.0`), not how each change
-was applied over time; `git log v1.1.1..` has that history. The TypeScript in
+This file describes what this fork currently changes relative to upstream
+`Waishnav/devspace` `v1.1.1` (`package.json` version `1.1.0`), not how each
+change was applied over time; `git log` has that history (this fork's tags
+are `v1.1.0-rN`). The TypeScript in
 `src/` is the source of truth; `dist/` is build output (`npm run build`, also
 run by the `prepare` script on `npm ci`, before `npm pack`, and on install
 from a git tag) and is not committed.

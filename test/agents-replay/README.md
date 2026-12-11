@@ -1,18 +1,18 @@
 # Subagent conformance replay
 
-`pnpm qa:agents` checks that every subagent driver behaves the same way
+`npm run qa:agents` checks that every subagent driver behaves the same way
 through the real path: the built `devspace agents` CLI (`dist/cli.js`), the
 daemon, the driver, and a provider process. Only the provider process is
 replaced. Each scenario gets a fresh temp config, state directory, and Git
 fixture repo, and runs with exactly one provider configured.
 
 ```bash
-pnpm build
-pnpm qa:agents                       # replay every provider that has transcripts
-pnpm qa:agents claude pi opencode    # replay chosen providers
-pnpm qa:agents pi --scenario stop    # one scenario
-pnpm qa:agents claude --live         # real provider binaries, no shim
-pnpm qa:agents claude --record       # live, through the record shim; rewrites transcripts
+npm run build
+npm run qa:agents                       # replay every provider that has transcripts
+npm run qa:agents -- claude pi opencode # replay chosen providers
+npm run qa:agents -- pi --scenario stop # one scenario
+npm run qa:agents -- claude --live      # real provider binaries, no shim
+npm run qa:agents -- claude --record    # live, through the record shim; rewrites transcripts
 ```
 
 Replay needs no provider binaries, logins, or quota. Live and record runs use
@@ -73,11 +73,11 @@ These apply to every provider, with the same assertions:
    `realCommand()` is what the driver would run without an override. Codex
    and ACP speak JSON-RPC, so start from the `jsonRpc` protocol. Add
    provider-specific volatile keys and anything the driver polls.
-2. Check live first: `pnpm qa:agents <id> --live`. Fix prompts or a real driver
+2. Check live first: `npm run qa:agents -- <id> --live`. Fix prompts or a real driver
    inconsistency before recording.
-3. Record: `pnpm qa:agents <id> --record`. Read the new files for personal data
+3. Record: `npm run qa:agents -- <id> --record`. Read the new files for personal data
    and add a `redactFrame` rule if needed.
-4. Replay: `pnpm qa:agents <id>`, twice, to confirm it is stable.
+4. Replay: `npm run qa:agents -- <id>`, twice, to confirm it is stable.
 
 A provider that spawns more than one process in a scenario gets
 `<scenario>.2.jsonl`, `<scenario>.3.jsonl` and so on, in spawn order. A

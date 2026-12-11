@@ -1,5 +1,8 @@
 # Contributing
 
+> **Fork notice:** This repository is a personal fork of [`Waishnav/devspace`](https://github.com/Waishnav/devspace) (see [`PATCHES.md`](PATCHES.md)).
+> Upstream contribution policy is preserved below.
+
 ## Read This First
 
 I'm not actively accepting contributions right now.
