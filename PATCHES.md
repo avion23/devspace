@@ -19,53 +19,25 @@ Owner files: `package.json`, `scripts/`, `.github/`
   `4.0.0-rc.112` (the version pnpm resolved), without which npm's root
   install fails with ERESOLVE (drizzle-orm's optional peer `effect>=4.0.0`).
 - `src/fork-revision.ts` holds the fork revision (`1.1.0-r31` currently;
-  `devspace agents daemon status` reports `<package version>-<FORK_REVISION>`):
-  - `r29` introduces the layered CQRS dual-plane Code Mode architecture
-    (`open_workspace`, `query`, `execute`, `wait`, `cancel`, `show_changes`).
-  - `r30` adds `QueryRunner` `AdmissionGate` bounds, `AbortSignal` propagation,
-    introspectable `FsmSnapshot` laws, live log fixes (workflows unavailable in
-    `job_list`, synchronous `cancel` settling on `proc_<session_id>`, Code Mode
-    `job_id` steering, `planeToolLogger` with single-pass argument redaction,
-    and missing out-of-root worktree DB row cleanup).
-  - `r31` hardens Code Mode runtime and operations from live multi-host logs:
-    cached QuickJS WASM runtime (`src/runtime/quickjs-wasm.ts`), structured
-    concurrency draining (`QUERY_DRAIN_GRACE_MS = 250`) and debug-leveled aborted
-    siblings in `QueryRunner`, 240-char single-line error bounding in `logToolCall`,
-    NUL-byte command rejection without secret echoing in `ProcessSessionManager`,
-    actionable key-only `CodeModeRegistry` schema errors, default `HEAD` for
-    `git_read({ op: "show" })`, non-error EOF pagination in `read`, accurate
-    `"outside the workspace root"` errors, faster parallel `open_workspace` context
-    discovery, nested-worktree `--git-common-dir` cleanup fallback, and `debug`
-    logging for unknown-path invalid-Host `403` scanner traffic.
-- `r25` builds on `r24` with Migration 19 (`oauth-client-secret-prefix`),
-  which upgrades legacy `r23` unprefixed 43-char base64url SHA-256
-  `client_secret` digests in-place to `sha256:<digest>` without re-hashing.
-- `r24` builds on `r23` with the security and maintainability
-  overhaul: shared confinement and safe filesystem/env helpers (`src/security.ts`),
-  shared MCP tool-surface and agent CLI helpers (`src/mcp-surface.ts`,
-  `src/agents-cli.ts`), `AsyncLocalStorage` `requestId` and `clientId` request
-  correlation (`src/logger.ts`), `oauth.refreshTokenGraceSeconds` defaulting to
-  `30`, `src/git.ts` timed-out subprocess error parsing (`code: null`), and
-  cross-platform `scripts/{release.sh,deploy.sh,smoke.mjs}` supporting both
-  Linux `systemd` and macOS `launchd` (`com.avion.devspace`).
+  `devspace agents daemon status` reports `<package version>-<FORK_REVISION>`).
 - `scripts/release.sh rN` cuts a release from a clean `main` equal to
-  `origin/main`: bumps the revision in `src/fork-revision.ts` (and any
-  `<version>-<revision>` string in `README.md` and this file), runs `npm ci`,
-  `npm test` and `scripts/smoke.mjs` against a packed install, commits, tags
+  `origin/main`: bumps `FORK_REVISION` in `src/fork-revision.ts` (and
+  `<version>-<revision>` in `README.md` and this file), runs `npm ci`,
+  `npm test`, and `scripts/smoke.mjs` against a packed install, commits, tags
   `v<version>-rN`, pushes, and runs `scripts/deploy.sh`.
 - `scripts/deploy.sh <tag>` clones the tag, builds and packs it, installs the
-  tarball globally, restarts `devspace.service`, and checks local and public
-  `/healthz` (200) and an unauthenticated `GET /mcp` (401). Revert: run it
-  with the previous tag.
-- `scripts/smoke.mjs [package-dir]` starts `serve` on a free port with a
-  temporary HOME and config dir and checks OAuth discovery and `iss`, CQRS tool
-  registration (`open_workspace`, `query`, `execute`, `wait`, `cancel`,
-  `show_changes`) with `readOnlyHint: true` on `query` and `wait`, disjoint
-  dual-plane signatures from `open_workspace`, failed `open_workspace`
-  logging, batched `query` reads, a 1 MB write via `execute`, Code Mode
-  `bash` synchronous completion, `execute` yield + `wait`, the bash deadline,
-  bounded output with the full log kept, the process title, and that SIGTERM
-  finishes an in-flight call, refuses new connections and exits 0.
+  tarball globally, restarts `launchd` (`DEVSPACE_LAUNCHD_LABEL`, defaulting to
+  `com.avion.devspace`) on macOS (`Darwin`) or `systemd` `devspace.service` on
+  Linux, and checks local and public `/healthz` (200) plus unauthenticated
+  `GET /mcp` (401). Revert by running it with the previous tag.
+- `scripts/smoke.mjs [package-dir]` starts `serve` on a free port with an
+  isolated `HOME` and config dir and verifies OAuth discovery/metadata, CQRS
+  dual-plane registration and batched reads, a 1 MiB write, Code Mode
+  `bash`/yield/`wait`/deadline behavior and bounded logs, `devspace-serve`
+  process title, and graceful `SIGTERM` drain.
+- Fork utilities shared across subsystems: `src/security.ts` (confinement,
+  safe filesystem/env helpers), `src/mcp-surface.ts`, `src/agents-cli.ts`, and
+  `AsyncLocalStorage` `requestId`/`clientId` log correlation (`src/logger.ts`).
 - `npm test` runs `behavior-tests/*.test.mjs` (fork deltas, against `dist/`)
   and then upstream's `src/**/*.test.ts`. CI (`.github/workflows/test.yml`,
   Node 22 and 24) runs `npm ci`, typecheck, `npm test` and the smoke script;
@@ -79,20 +51,17 @@ Owner files: `package.json`, `scripts/`, `.github/`
 
 Owner files: `src/server.ts`, `src/logger.ts`
 
-- The MCP app is built locally (`createMcpApp`) with the SDK's Host
-  validation middleware and `express.json({ limit: "16mb" })` instead of
-  `createMcpExpressApp`, whose `express.json()` keeps body-parser's 100 KB
-  default and answered large tool calls (file writes, edits, long stdin)
-  with 413 PayloadTooLargeError. A disallowed Host is still answered 403
-  before the body is read; bodies over 16 MB still get 413.
-- The 16 MiB JSON parser is selected only after the OAuth provider verifies
-  the MCP bearer token. Other JSON requests use a 64 KiB parser, with an
-  early Content-Length rejection; parser failures are returned as small JSON
-  errors and never expose Express stacks or paths. Responses disable
-  `x-powered-by` and carry the common content-type, referrer, framing, and
-  CSP headers. `/mcp/` gets the same verified parser as `/mcp`. Errors
-  keep a middleware's own 4xx status (a missing static asset is 404, an
-  undecodable path 400) behind the same generic JSON labels.
+- The HTTP app builds `express()` directly with local
+  `hostHeaderValidationMiddleware` (instead of `createMcpExpressApp`, whose
+  `100 KB` default raised `413 PayloadTooLargeError` on large writes/edits).
+  Disallowed `Host` headers get `403` before body reads (unknown-path invalid-Host
+  scanner traffic logs at `debug`).
+- OAuth routes (`/token`, `/revoke` URL-encoded; `/register` JSON) enforce
+  `OAUTH_BODY_LIMIT = "16kb"`, while `/mcp` and `/mcp/` parse verified bearer
+  requests with `MCP_JSON_BODY_LIMIT = "16mb"` (`413` above limit, small generic
+  JSON errors with zero Express stacks/paths). Responses disable `x-powered-by`,
+  set `X-Content-Type-Options`, `Referrer-Policy`, `X-Frame-Options`, and CSP
+  headers, and preserve route 4xx statuses (e.g., 404/400).
 - Request logs retain only the Referer origin; client-controlled RPC IDs and
   methods are logged only as bounded strings or finite numbers. Workspace
   pages are not mounted unless `ui.enabled` is true.
@@ -110,17 +79,19 @@ Owner files: `src/core/`, `src/read-plane/`, `src/write-plane/`, `src/runtime/`,
   `edit`/`apply_patch`, `bash`/`exec_command`/`write_stdin`, `agent_run`,
   `agent_continue`, `agent_stop`, `workflow_run`, `workflow_cancel`), with
   `AgentBridge` initialized lazily on demand.
-- Bounded concurrency & cancellation: `AdmissionGate` bounds `QueryRunner` to
-  `MAX_RUNNING_QUERIES = 8` concurrent sandboxes and `MAX_QUEUED_QUERIES = 32`
-  queued callers under a shared deadline; `AbortSignal` propagates across
+- Bounded concurrency, runtime & cancellation: `QueryRunner` uses a cached
+  QuickJS WASM runtime (`src/runtime/quickjs-wasm.ts`), `AdmissionGate`
+  (`MAX_RUNNING_QUERIES = 8`, `MAX_QUEUED_QUERIES = 32`), structured drain
+  grace (`QUERY_DRAIN_GRACE_MS = 250` with debug-logged aborted siblings), and
+  key-only `CodeModeRegistry` schema errors; `AbortSignal` propagates across
   `query`, `execute` (yield wait), `wait`, `list`, `search`, `git_read`, `git()`,
   and `CodeModeExecutions.start()`.
 - Introspectable FSMs & executable eternal laws: `src/fsm.ts` provides frozen
-  `FsmSnapshot` history (`fsmStart`, `fsmStep`, `fsmStepOrStay`, `fsmReplay`)
-  and unified `stopCause` states across `CodeModeExecutions` and
-  `ProcessSessionManager`. `src/eternal-laws.test.ts` enforces the one-way
-  layer DAG (`core` -> `runtime` | `read-plane` | `write-plane` -> `mcp`) and
-  FSM/domain invariants against real modules.
+  `FsmSnapshot` history (`fsmStart`, `fsmStep`, `fsmStepOrStay`, `fsmReplay`),
+  while `ProcessSession.stopCause` tracks `"cancelled" | "timed_out"` stops.
+  `src/eternal-laws.test.ts` enforces the one-way layer DAG
+  (`core` -> `runtime` | `read-plane` | `write-plane` -> `mcp`) and FSM/domain
+  invariants against real modules.
 - `JobCoordinator` lifecycle fixes: `job_list({ include_agents: true })`
   treats `AgentBridgeError` with `WORKFLOWS_UNAVAILABLE` from `listWorkflows`
   as `[]` while propagating all other errors; `cancel` on `proc_<session_id>`
@@ -132,14 +103,11 @@ Owner files: `src/core/`, `src/read-plane/`, `src/write-plane/`, `src/runtime/`,
   steer running calls toward `wait` and `tools.job_log` instead of
   `write_stdin` or `sleep` loops inside `execute` (direct-mode surfaces are
   unchanged).
-- Schema rejection & inner-plane logging: `InvalidToolInputObserver` in
-  `src/mcp-modern-server.ts` logs rejected MCP tool inputs (field paths and
-  messages only, never values); `planeToolLogger` in
-  `src/tool-surfaces/shared.ts` logs every inner read-plane and write-plane
-  call with safe metadata only (`path`, `op`, `id`, `target`), redacting all
-  other argument strings (including JSON-escaped values and word-boundary-safe
-  short `<8`-char tokens) in a single pass across both the inner log and the
-  enclosing `query`/`execute` error log.
+- `planeToolLogger` in `src/tool-surfaces/shared.ts` logs every inner
+  read-plane and write-plane call with safe metadata only (`path`, `op`, `id`,
+  `target`), redacting all other argument strings in a single pass across both
+  inner logs and `query`/`execute` error logs (capped at 240 single-line chars
+  in `logToolCall`).
 
 ## Read
 
@@ -149,8 +117,10 @@ Owner files: `src/pi-tools.ts`, `src/workspaces.ts`
   caps and continuation hints as the dependency's read tool) instead of
   loading the whole file, so files larger than a V8 string can be read in
   ranges. Only images keep a 5 MiB cap; non-regular files are rejected.
-- The image/text split uses a local signature sniff (JPEG, PNG/APNG, GIF,
-  WEBP, BMP) because the dependency does not export its mime helper.
+- The image/text split uses a local signature sniff (JPEG, non-animated PNG —
+  APNG rejected, GIF, WEBP, BMP) because the dependency does not export its
+  mime helper. `read` paginates EOF cleanly as a non-error and reports
+  `"outside the workspace root"` accurately when paths escape.
 - `read` also accepts the exact file `~/.claude/CLAUDE.md` (the operator's
   global Claude instructions) from every workspace: not its directory, not
   siblings, and not a symlink that redirects it elsewhere. Write tools stay
@@ -193,7 +163,7 @@ Owner files: `src/process-sessions.ts`, `src/runtime/code-mode-executions.ts`, `
 
 ## OAuth
 
-Owner files: `src/server.ts`
+Owner files: `src/server.ts`, `src/oauth-provider.ts`, `src/oauth-store.ts`, `src/db/migrations.ts`
 
 - RFC 9207: the authorization-server metadata advertises
   `authorization_response_iss_parameter_supported`, and every `/authorize`
@@ -206,30 +176,24 @@ Owner files: `src/server.ts`
   `127.0.0.1`, `[::1]`, with RFC 8252's any-port matching) or HTTPS callbacks
   on `oauth.allowedRedirectHosts`; userinfo and fragments are rejected both
   at registration and again before authorization redirects.
-- The consent page shows the client name and ID, every exact registered
-  callback URL, requested scopes and resource. Approval requires a random,
-  server-stored, single-use nonce bound to the complete authorization request
-  for ten minutes. `Origin` must match the request origin and
-  `Sec-Fetch-Site`, when present, must be `same-origin`. A missing `Origin` is
-  accepted only when `Sec-Fetch-Site` is also absent (treated as a
-  non-browser client) and the POST presents a valid nonce; the owner password
-  alone never authorizes a request. The consent page (and its password retry)
-  sets `Referrer-Policy: same-origin`, because browsers omit `Origin` under
-  `no-referrer`, and extends `form-action` with the validated callback
-  origin, because browsers apply it to the redirect that follows the POST.
-  The SDK's own parameter errors never redirect to a callback that is not
-  allow-listed; that case is a local 400.
+- The consent page shows client name/ID, exact registered callback URLs,
+  requested scopes, and resource. Approval requires a random single-use nonce
+  (10-minute TTL bound to the full request) plus matching `Origin` and
+  `Sec-Fetch-Site: same-origin` when present (both missing = non-browser client;
+  password alone never approves). Consent responses set `Referrer-Policy:
+  same-origin` and extend `form-action` with the validated callback origin;
+  unlisted callback parameter errors return local 400.
 - Wrong consent passwords incur a fixed 100 ms delay and ten failures per IP
   block further approvals from that IP for the remainder of a 15-minute
   window; expired failure records are dropped together with expired nonces. Client registrations are capped by `oauth.maxRegisteredClients`
   (default 100); a full table returns 429 and logs a warning.
 - Confidential client secrets are returned only during registration and
   persisted as SHA-256 digests; token and revocation requests hash submitted
-  secrets and compare digests in constant time. Refresh-token rotation
-  preserves each grant's first-issuance time when
-  `oauth.refreshTokenAbsoluteTtlSeconds` is set (default `null`, retaining
-  rolling lifetimes). Revocation only affects tokens owned by the requesting
-  client.
+  secrets and compare digests in constant time. Refresh-token rotation keeps
+  each grant's first-issuance time when `oauth.refreshTokenAbsoluteTtlSeconds`
+  is set (default `null`, rolling lifetime) and allows
+  `oauth.refreshTokenGraceSeconds` (default `30`). Revocation affects only
+  tokens owned by the requesting client.
 - Migration 18 (`oauth-hardening`) first recreates any missing OAuth table
   (a database can record the original OAuth migration without its tables),
   converts existing cleartext client secrets
@@ -276,7 +240,7 @@ Owner files: `src/child-environment.ts`, `src/config.ts`, `src/process-sessions.
 
 ## Defaults and serve
 
-Owner files: `src/config-schema.ts`, `src/cli.ts`
+Owner files: `src/config-schema.ts`, `src/cli.ts`, `src/server.ts`
 
 - `ui.enabled` defaults to `false` (host-rendered widgets are opt-in) and
   `server.trustProxy` to `"loopback"` (one local reverse proxy);

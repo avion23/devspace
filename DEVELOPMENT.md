@@ -12,57 +12,19 @@ Use Node `>=22.19 <27`, npm, Git, and Bash (Git Bash or WSL on Windows).
 Real-host QA with ChatGPT also needs a public HTTPS URL forwarding to the local
 server. You own the tunnel or reverse proxy.
 
-## Set up local QA
+## Local QA state
 
-Start with an initialized DevSpace installation, then run from the checkout:
+Use the published DevSpace installation for normal work, and seed an isolated checkout-local `.devspace-dev/` copy before running `npm run dev` (it never falls back to your normal state):
 
 ```bash
 npm ci
-npm run dev:seed
-npm run dev
+npm run dev:seed   # copies config, auth, profiles, SQLite backup from ~/.devspace (or $DEVSPACE_CONFIG_DIR)
+npm run dev        # stop any installed DevSpace server sharing the port first
 ```
 
-`dev:seed` creates the ignored `.devspace-dev/` directory. It copies the config,
-auth file, DevSpace-local skills and agent profiles, makes a SQLite backup of
-the configured state database, and rewrites `storage.stateDir` to checkout-local
-state. The seed source defaults to `~/.devspace`. If your installation uses a
-custom `DEVSPACE_CONFIG_DIR`, keep it exported for both `dev:seed` and
-`dev:reset` so they fork the same installation.
-
-`npm run dev` requires seeded QA configuration and fails with setup instructions
-when it is missing. It never falls back to your normal state.
-
-## Test with a real host
-
-Stop the installed DevSpace server before running the source server on the same
-configured port. The tunnel and public URL can stay running.
-
-The forked database includes registered OAuth clients and current access and
-refresh tokens, so the host usually keeps its connection through the restart.
-Refresh tokens rotate when used, though. QA state is a snapshot: it can diverge
-from your normal installation or another worktree's snapshot and require
-re-authentication.
-
-Each worktree owns its `.devspace-dev/`. Seed once per worktree; subsequent runs
-only need `npm run dev`. Stop the current server before switching worktrees.
-
-## Repeat migration QA or reset state
-
-Never point experimental builds at your normal state directory. To repeat a
-migration from a fresh snapshot of your installation:
-
-```bash
-npm run dev:reset
-npm run dev
-```
-
-`dev:reset` replaces the entire QA directory. It discards QA-only workspaces,
-OAuth changes, agent sessions, and applied migrations, then seeds from the
-current normal config and state.
-
-Startup rejects an applied migration version whose name differs from what the
-build expects, or a migration version unknown to the build. Renumber migrations;
-never reuse migration versions.
+- Each worktree owns its `.devspace-dev/` snapshot; pass `DEVSPACE_CONFIG_DIR` consistently to `dev:seed` and `dev:reset` if your normal config lives outside `~/.devspace`.
+- Refresh tokens rotate on use, so QA snapshots can diverge from your main install and require re-authentication.
+- Reset state and re-test migrations with `npm run dev:reset && npm run dev`. Startup rejects renamed or unknown migration versions — always renumber rather than reusing numbers.
 
 ## Run verification
 
@@ -85,40 +47,18 @@ npm run qa:agents -- claude --live
 npm run qa:agents -- <provider> --record
 ```
 
-The seven scenarios are `run-wait`, `continue`, `read-only` (a write attempt),
-`stop`, `events`, `missing-command`, and `worktree`. They exercise the built CLI
-→ daemon → real driver with isolated config, state, and a Git fixture. Default
-replay replaces the provider process with a transcript shim and needs no
-provider binaries, login, or quota. It cannot prove real provider tool execution;
-for example, live and record runs also verify the worktree's file write.
-
-`--live` uses real providers and their normal login and quota. `--record` runs
-live through a recorder and rewrites that provider's transcripts. Re-record
-after provider CLI, SDK, protocol, or scenario-prompt changes, and inspect new
-transcripts for personal data before committing them.
-
-Providers are registered in `test/agents-replay/providers.ts`. See
-[test/agents-replay/README.md](test/agents-replay/README.md) for adding providers,
-transcript format, scrubbing, and troubleshooting.
+The seven scenarios (`run-wait`, `continue`, `read-only`, `stop`, `events`, `missing-command`, `worktree`) run against an isolated Git fixture. Default replay uses a transcript shim (no binary/login/quota needed, does not verify real provider edits), whereas `--live` runs real providers and `--record` rewrites transcripts for `test/agents-replay/providers.ts`. See [test/agents-replay/README.md](test/agents-replay/README.md) for adding providers, scrubbing personal data, and troubleshooting.
 
 ## Replay MCP calls and widgets
 
 ```bash
 npm run qa -- --list
-npm run qa
-npm run qa -- codex-edit-review
+npm run qa -- --no-build
+npm run qa -- --no-build codex-edit-review
 npm run qa -- --serve --no-browser codex-edit-review
 ```
 
-`npm run qa` runs scripted MCP calls against an isolated server and renders cards
-in a local MCP Apps host. It uses `agent-browser` to capture screenshots and
-page errors, so install that command for browser QA. No seeded state or real
-host is needed. Read the generated report and inspect screenshots before
-claiming that the UI works; use a real host for host-specific behavior.
-
-See [.agents/skills/replay-qa/SKILL.md](.agents/skills/replay-qa/SKILL.md) for
-scenarios, interactive `--serve` mode, and attaching PR evidence. Stop the serve
-process when finished.
+`npm run qa` runs scripted MCP calls against an isolated server with no seeded state required. Unless `--no-build` is passed, `scripts/qa/run.ts` runs `pnpm build:app` (so either install `pnpm` or build via `npm run build` and pass `--no-build`), and both default browser QA and `--serve` check for `agent-browser` on `PATH`. See [.agents/skills/replay-qa/SKILL.md](.agents/skills/replay-qa/SKILL.md) for scenarios and PR evidence capture; stop any `--serve` process when finished.
 
 ## Build the website
 
@@ -143,10 +83,4 @@ clean `main` branch equal to `origin/main`, run:
 scripts/release.sh rN
 ```
 
-`scripts/release.sh` updates `FORK_REVISION` in `src/fork-revision.ts` (and matching
-`<version>-<revision>` strings in `README.md` and `PATCHES.md`), runs
-`npm ci --ignore-scripts`, `npm run build`, `npm test`, and `scripts/smoke.mjs`
-against a packed tarball, commits and tags `v<version>-rN`, pushes `main` and
-the tag, and runs `scripts/deploy.sh`. See
-[PATCHES.md](PATCHES.md#build-release-and-tests) for
-release and deploy details.
+See [PATCHES.md](PATCHES.md#build-release-and-tests) for the full release, tarball smoke-test, and multi-platform deploy steps.

@@ -16,18 +16,9 @@ npm ci --ignore-scripts && npm pack && npm i -g <tarball>
 
 ## Command and read behavior
 
-Code Mode (`tools.codeMode: true`, default) splits MCP calls into a read-only plane (`query`, `wait`) that runs without host approval and a mutating write plane (`execute`, `cancel`) so remote hosts can batch lookups and keep long commands under the ~60 s HTTP ceiling:
+Code Mode (`tools.codeMode: true`, default) splits MCP calls into a read-only plane (`query`, `wait` for `read`, `list`, `search`, `git_read`, `job_*`) that runs without host approval and a mutating write plane (`execute`, `cancel` for `write`, `edit`, `bash`, `agent_run`, `workflow_run`).
 
-```mermaid
-flowchart LR
-    Open["open_workspace (workspace_id + tools.*)"] --> Query["query (read-only: read, list, search, git_read, job_*)"]
-    Open --> Execute["execute (write plane: write, edit, bash, agent_run)"]
-    Execute -->|"yields after yield_time_ms"| Handles["Running handles (exec_..., proc_..., agt_..., wfl_...)"]
-    Handles --> Wait["wait (read-only: block on handles)"]
-    Handles --> Cancel["cancel (write plane: stop handles)"]
-```
-
-Inside `execute`, `tools.bash` and `tools.exec_command` run synchronously until completion unless `yield_time_ms` is passed. If the script or process exceeds the yield window, it continues in the background and returns a handle (`execution_id: "exec_..."` or `job_id: "proc_<session_id>"`) so the host can call `wait` or `tools.job_log` instead of polling with `write_stdin` or `sleep`.
+Inside `execute`, `tools.bash` and `tools.exec_command` run synchronously until completion unless `yield_time_ms` is passed. If the script or process exceeds the yield window, it continues in the background and returns a running handle (`exec_...`, `proc_<session_id>`, `agt_...`, `wfl_...`) so the host can call `wait`, `cancel`, or `tools.job_log` instead of polling with `write_stdin` or `sleep`.
 
 On direct MCP calls (`tools.codeMode: false`), if `running` is true on a process session, poll `write_stdin` with the same `workspace_id` and `session_id` (do not rerun the command; send `chars="\u0003"` to cancel the owned process group).
 
