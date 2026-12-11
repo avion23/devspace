@@ -14,14 +14,6 @@ cd devspace
 npm ci --ignore-scripts && npm pack && npm i -g <tarball>
 ```
 
-For hosts managed by `systemd` (Linux) or `launchd` (macOS), the fork maintainer's optional service helper `scripts/deploy.sh <tag>` automates the clone, tarball install, service restart, and `/healthz` + `/mcp` checks.
-
-## Upgrading from a release based on upstream 1.0.8
-
-- Configuration moved to `~/.devspace/config.jsonc`. On first start, `~/.devspace/config.json` is migrated and renamed to `config.json.v1.0.bak`. The migration refuses unknown keys (for example a stray top-level `providers`); remove them first. Settings such as `DEVSPACE_TRUST_PROXY` or `DEVSPACE_WIDGETS` are no longer read from the environment; only `DEVSPACE_OAUTH_OWNER_TOKEN`, `DEVSPACE_CONFIG_DIR`, and the experimental and agent-daemon variables are.
-- The state database is migrated in place on first start (see [`PATCHES.md` — OAuth migrations](PATCHES.md#oauth-srcserverts) and [Codex subagent migrations](PATCHES.md#codex-subagents-srclocal-agent-ts-srcdbmigrationsts)). Keep a copy of `devspace.sqlite` until the new release has started once.
-- Stop the old agent daemon (`devspace agents daemon stop`, with the old release, when no turn is running) before installing.
-
 ## Command and read behavior
 
 Code Mode (`tools.codeMode: true`, default) splits MCP calls into a read-only plane (`query`, `wait`) that runs without host approval and a mutating write plane (`execute`, `cancel`) so remote hosts can batch lookups and keep long commands under the ~60 s HTTP ceiling:
@@ -30,7 +22,7 @@ Code Mode (`tools.codeMode: true`, default) splits MCP calls into a read-only pl
 flowchart LR
     Open["open_workspace (workspace_id + tools.*)"] --> Query["query (read-only: read, list, search, git_read, job_*)"]
     Open --> Execute["execute (write plane: write, edit, bash, agent_run)"]
-    Execute -->|"yields after yield_time_ms"| Handles["Running handles (exec_..., proc_..., agt_...)"]
+    Execute -->|"yields after yield_time_ms"| Handles["Running handles (exec_..., proc_..., agt_..., wfl_...)"]
     Handles --> Wait["wait (read-only: block on handles)"]
     Handles --> Cancel["cancel (write plane: stop handles)"]
 ```
@@ -39,19 +31,18 @@ Inside `execute`, `tools.bash` and `tools.exec_command` run synchronously until 
 
 On direct MCP calls (`tools.codeMode: false`), if `running` is true on a process session, poll `write_stdin` with the same `workspace_id` and `session_id` (do not rerun the command; send `chars="\u0003"` to cancel the owned process group).
 
-Because remote MCP hosts enforce ~60 s HTTP call limits, `processes` defaults yield control before the transport times out while allowing commands and scripts to run longer; `timeout` is the execution deadline across polls, and truncated output names a log file holding the full output:
+Because remote MCP hosts enforce a ~60 s HTTP call timeout, process and Code Mode calls yield after `50 s` by default (capped at `55 s`) and return a handle before the transport disconnects. Commands continue across polls up to a `15 min` default deadline (`60 min` max), with truncated output naming the full session log; see [process and Code Mode defaults](PATCHES.md#processes-code-mode-and-bash) for all `processes.*` configuration keys.
 
-| Key (`processes.*`) | Default | Purpose |
-| :--- | :--- | :--- |
-| `defaultExecYieldMs` | `50000` (50 s) | Wait window before returning a running session or script on start |
-| `defaultPollYieldMs` | `50000` (50 s) | Wait window while polling a running session or script |
-| `maxYieldMs` | `55000` (55 s) | Maximum model-facing yield window for shell, poll, and Code Mode calls |
-| `defaultCommandTimeoutSeconds` | `900` (15 min) | Default `bash` execution deadline across polls |
-| `maxCommandTimeoutSeconds` | `3600` (60 min) | Maximum `bash` execution deadline allowed |
-| `maxScriptMs` | `3600000` (60 min) | Maximum lifetime of a Code Mode script and its inner commands |
-| `completedSessionTtlMs` | `3600000` (60 min) | Retention window for completed process sessions and Code Mode results |
+Text `read` streams only the requested range with bounded output so large files do not hit string-size limits (the 5 MiB cap applies only to images), while file, patch, and process tools enforce workspace-root confinement, no-follow symlink checks, and per-client session isolation (see [read](PATCHES.md#read) and [confinement](PATCHES.md#confinement) details).
 
-Text reads stream only the requested range with bounded output; the 5 MiB size guard applies only to images. `read` also accepts the exact `~/.claude/CLAUDE.md` file read-only, but not its directory, siblings, or a symlink redirecting it.
+## Upgrading
+
+Install newer fork releases by repeating the [install steps](#install) from the target tag.
+
+If upgrading from a release based on upstream `1.0.8`:
+- Stop any running agent daemon with the old binary (`devspace agents daemon stop`) and back up `devspace.sqlite` before starting the new release.
+- First start migrates `~/.devspace/config.json` to `config.jsonc` (`config.json.v1.0.bak`) and rejects unknown top-level keys; legacy UI/proxy `DEVSPACE_*` env vars are no longer read.
+- The SQLite state database migrates in place — see [OAuth migrations](PATCHES.md#oauth) and [Codex subagent migrations](PATCHES.md#codex-subagents).
 
 ## Development
 
@@ -64,16 +55,7 @@ npm test
 node scripts/smoke.mjs
 ```
 
-`npm run build` is required before `npm test` after local edits because `behavior-tests/*.test.mjs` run against `dist/`.
-
-## Release, upgrade, revert
-
-```bash
-scripts/release.sh rN        # test, tag, push, and deploy a new revision from main
-scripts/deploy.sh <tag>      # optional helper: install a tag and restart the host service
-```
-
-See [`PATCHES.md`](PATCHES.md#build-release-and-tests-packagejson-scripts-github).
+`npm run build` is required before `npm test` after local edits because `behavior-tests/*.test.mjs` run against `dist/`. See [`DEVELOPMENT.md`](DEVELOPMENT.md) for local QA seeding, replay suites, and release workflows, and [`PATCHES.md`](PATCHES.md#build-release-and-tests) for build and test deltas.
 
 ## WARNING
 
@@ -83,7 +65,7 @@ Do NOT run any of these on a host running this fork — each replaces it with up
 - `npm update -g`, `npm upgrade`, `npm update -g @waishnav/devspace`
 - upstream's `install/install.sh` or `install/install.ps1`
 
-Upgrades come ONLY from this repo's tags (install manually from the new tag, or run `scripts/deploy.sh <new-tag>` on a service-managed host).
+Install upgrades only from this repository's release tags.
 
 ## License
 

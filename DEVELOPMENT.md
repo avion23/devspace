@@ -148,5 +148,5 @@ scripts/release.sh rN
 `npm ci --ignore-scripts`, `npm run build`, `npm test`, and `scripts/smoke.mjs`
 against a packed tarball, commits and tags `v<version>-rN`, pushes `main` and
 the tag, and runs `scripts/deploy.sh`. See
-[PATCHES.md](PATCHES.md#build-release-and-tests-packagejson-scripts-github) for
+[PATCHES.md](PATCHES.md#build-release-and-tests) for
 release and deploy details.

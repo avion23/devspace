@@ -8,7 +8,9 @@ are `v1.1.0-rN`). The TypeScript in
 run by the `prepare` script on `npm ci`, before `npm pack`, and on install
 from a git tag) and is not committed.
 
-## Build, release, and tests (`package.json`, `scripts/`, `.github/`)
+## Build, release, and tests
+
+Owner files: `package.json`, `scripts/`, `.github/`
 
 - npm instead of pnpm: no `packageManager` field, `build` runs through
   `npm run`, `prepare` builds `dist/`. `package-lock.json` replaces
@@ -38,7 +40,7 @@ from a git tag) and is not committed.
 - `r25` builds on `r24` with Migration 19 (`oauth-client-secret-prefix`),
   which upgrades legacy `r23` unprefixed 43-char base64url SHA-256
   `client_secret` digests in-place to `sha256:<digest>` without re-hashing.
-- `r24` builds on `r23` with the first-principles security and maintainability
+- `r24` builds on `r23` with the security and maintainability
   overhaul: shared confinement and safe filesystem/env helpers (`src/security.ts`),
   shared MCP tool-surface and agent CLI helpers (`src/mcp-surface.ts`,
   `src/agents-cli.ts`), `AsyncLocalStorage` `requestId` and `clientId` request
@@ -73,7 +75,9 @@ from a git tag) and is not committed.
   and `ui.enabled` assertions; the Codex app-server test fixture injects an
   `ok` sandbox probe so it does not depend on the host's user namespaces.
 
-## HTTP edge (`src/server.ts`, `src/logger.ts`)
+## HTTP edge
+
+Owner files: `src/server.ts`, `src/logger.ts`
 
 - The MCP app is built locally (`createMcpApp`) with the SDK's Host
   validation middleware and `express.json({ limit: "16mb" })` instead of
@@ -93,7 +97,9 @@ from a git tag) and is not committed.
   methods are logged only as bounded strings or finite numbers. Workspace
   pages are not mounted unless `ui.enabled` is true.
 
-## CQRS Code Mode architecture (`src/core/`, `src/read-plane/`, `src/write-plane/`, `src/runtime/`, `src/mcp/cqrs-tools.ts`, `src/fsm.ts`, `src/eternal-laws.test.ts`)
+## CQRS Code Mode architecture
+
+Owner files: `src/core/`, `src/read-plane/`, `src/write-plane/`, `src/runtime/`, `src/mcp/cqrs-tools.ts`, `src/fsm.ts`, `src/eternal-laws.test.ts`
 
 - Disjoint dual-plane MCP surface (`open_workspace`, read-only `query`,
   `execute`, read-only `wait`, `cancel`, `show_changes`): `query` runs
@@ -135,7 +141,9 @@ from a git tag) and is not committed.
   short `<8`-char tokens) in a single pass across both the inner log and the
   enclosing `query`/`execute` error log.
 
-## Read (`src/pi-tools.ts`, `src/workspaces.ts`)
+## Read
+
+Owner files: `src/pi-tools.ts`, `src/workspaces.ts`
 
 - Text reads stream the requested `offset`/`limit` range (same line and byte
   caps and continuation hints as the dependency's read tool) instead of
@@ -150,7 +158,9 @@ from a git tag) and is not committed.
 - Edit stats count only unified-patch hunk lines, so changed content lines
   that start with `++`/`--` are not mistaken for file headers.
 
-## Processes, Code Mode, and bash (`src/process-sessions.ts`, `src/runtime/code-mode-executions.ts`, `src/tool-surfaces/`, `src/mcp-surface.ts`)
+## Processes, Code Mode, and bash
+
+Owner files: `src/process-sessions.ts`, `src/runtime/code-mode-executions.ts`, `src/tool-surfaces/`, `src/mcp-surface.ts`
 
 - Code Mode (`tools.codeMode`, default `true`; `DEVSPACE_EXPERIMENTAL_CODE_MODE=0|1`
   overrides config) is enabled by default and preserves each host's detected
@@ -181,7 +191,9 @@ from a git tag) and is not committed.
   our pipe ends after 1 s; `shutdown()` waits for that. A stdin/stdout/stderr
   stream error fails only its session ("Process I/O failed").
 
-## OAuth (`src/server.ts`)
+## OAuth
+
+Owner files: `src/server.ts`
 
 - RFC 9207: the authorization-server metadata advertises
   `authorization_response_iss_parameter_supported`, and every `/authorize`
@@ -232,7 +244,9 @@ from a git tag) and is not committed.
   without re-hashing them, restoring confidential `POST /token` refreshes while
   skipping already-prefixed `r24+` digests and public clients.
 
-## Confinement (`src/child-environment.ts`, `src/config.ts`, `src/process-sessions.ts`, `src/runtime/code-mode-executions.ts`, `src/local-agent-config.ts`, `src/local-agent-provider-registry.ts`, `src/local-agent-client.ts`, `src/roots.ts`, `src/workspaces.ts`, `src/pi-tools.ts`, `src/apply-patch.ts`, `src/artifact-tools.ts`, `src/server.ts`, `src/tool-surfaces/codex.ts`, `src/tool-surfaces/claude.ts`, `src/git-worktrees.ts`, `src/review-checkpoints.ts`, `src/local-agent-profiles.ts`, `src/workspace-web.ts`)
+## Confinement
+
+Owner files: `src/child-environment.ts`, `src/config.ts`, `src/process-sessions.ts`, `src/runtime/code-mode-executions.ts`, `src/local-agent-config.ts`, `src/local-agent-provider-registry.ts`, `src/local-agent-client.ts`, `src/roots.ts`, `src/workspaces.ts`, `src/pi-tools.ts`, `src/apply-patch.ts`, `src/artifact-tools.ts`, `src/server.ts`, `src/tool-surfaces/codex.ts`, `src/tool-surfaces/claude.ts`, `src/git-worktrees.ts`, `src/review-checkpoints.ts`, `src/local-agent-profiles.ts`, `src/workspace-web.ts`
 
 - `DEVSPACE_OAUTH_OWNER_TOKEN` remains available to server configuration, then
   is removed from the server environment and filtered from explicit child
@@ -260,7 +274,9 @@ from a git tag) and is not committed.
 - Workspace agent profiles larger than 1 MiB are rejected before YAML parsing.
   Session cookies with malformed percent escapes are treated as absent.
 
-## Defaults and serve (`src/config-schema.ts`, `src/cli.ts`)
+## Defaults and serve
+
+Owner files: `src/config-schema.ts`, `src/cli.ts`
 
 - `ui.enabled` defaults to `false` (host-rendered widgets are opt-in) and
   `server.trustProxy` to `"loopback"` (one local reverse proxy);
@@ -272,7 +288,9 @@ from a git tag) and is not committed.
   bind, instead of first printing the "listening" banner, so systemd
   `Restart=on-failure` and `scripts/deploy.sh` see a failed start.
 
-## Git (`src/git.ts`, `src/git-worktrees.ts`)
+## Git
+
+Owner files: `src/git.ts`, `src/git-worktrees.ts`
 
 - Every git call has a timeout (10 s default; `add` 15 s, `diff` 20 s,
   `worktree` 15 s, `stash` 15 s), SIGTERM on expiry, `GIT_TERMINAL_PROMPT=0`
@@ -286,7 +304,9 @@ from a git tag) and is not committed.
   existing entry (including symlinks) or un-inspectable path outside
   `worktreeRoot` is still rejected via `assertAllowedPath` and never touched.
 
-## Nested instruction discovery (`src/workspaces.ts`)
+## Nested instruction discovery
+
+Owner files: `src/workspaces.ts`
 
 - Inside a git work tree, `findAvailableAgentsFiles` asks
   `git ls-files -co --exclude-standard` with a `:(glob)**/<name>` pathspec
@@ -298,7 +318,9 @@ from a git tag) and is not committed.
   `.git` entry), and skips only directories it may not read
   (`EACCES`/`EPERM`); other errors propagate.
 
-## Codex subagents (`src/local-agent-*.ts`, `src/db/migrations.ts`)
+## Codex subagents
+
+Owner files: `src/local-agent-*.ts`, `src/db/migrations.ts`
 
 The other upstream providers (claude, opencode, pi, ACP) are unchanged.
 
@@ -336,7 +358,9 @@ The other upstream providers (claude, opencode, pi, ACP) are unchanged.
   unused `error_backend`, `error_stage` and `error_fallback_available`
   columns.
 
-## Agent daemon (`src/local-agent-daemon*.ts`, `src/local-agent-codex.ts`, `src/cli.ts`)
+## Agent daemon
+
+Owner files: `src/local-agent-daemon*.ts`, `src/local-agent-codex.ts`, `src/cli.ts`
 
 - Ownership is an exclusive transaction on `<stateDir>/agentd.lock.sqlite`
   held for the daemon's lifetime. The kernel releases it if the owner
