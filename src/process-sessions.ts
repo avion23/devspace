@@ -536,6 +536,8 @@ function truncateOutput(output: string, maxCharacters: number): TruncatedOutput 
   };
 }
 
+const MAX_RECENT_PROCESS_IDS = 16;
+
 /**
  * Groups the commands started on behalf of one caller, such as a Code Mode script.
  * Commands are adopted as soon as they spawn, so terminate() also covers a command
@@ -543,12 +545,27 @@ function truncateOutput(output: string, maxCharacters: number): TruncatedOutput 
  */
 export class ProcessOwner {
   private readonly sessions = new Map<ProcessSession, (signal: NodeJS.Signals) => void>();
+  private readonly recentIds: number[] = [];
   private terminated = false;
 
   constructor(readonly callerId = LOCAL_CALLER_ID) {}
 
   get isTerminated(): boolean {
     return this.terminated;
+  }
+
+  activeSessionIds(): number[] {
+    const active: number[] = [];
+
+    for (const session of this.sessions.keys()) {
+      if (isSessionActive(session.fsm.state)) active.push(session.id);
+    }
+
+    return active;
+  }
+
+  recentSessionIds(): number[] {
+    return [...this.recentIds];
   }
 
   adopt(session: ProcessSession, stopSession?: (signal: NodeJS.Signals) => void): void {
@@ -559,6 +576,13 @@ export class ProcessOwner {
     });
 
     this.sessions.set(session, stopper);
+
+    if (!this.recentIds.includes(session.id)) {
+      this.recentIds.push(session.id);
+
+      if (this.recentIds.length > MAX_RECENT_PROCESS_IDS) this.recentIds.shift();
+    }
+
     void session.exitPromise.then(() => this.sessions.delete(session));
 
     if (this.terminated && isSessionActive(session.fsm.state)) stopper("SIGTERM");

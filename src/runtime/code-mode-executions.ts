@@ -1,13 +1,14 @@
 import { randomUUID } from "node:crypto";
 import type { CodemodeResult } from "@earendil-works/pi-codemode";
 import { codeModeCallGate, SANDBOX_MEMORY_LIMIT_BYTES } from "../core/concurrency.js";
-import { formatExecutionHandle } from "../core/handles.js";
+import { formatExecutionHandle, formatProcessHandle } from "../core/handles.js";
 import type { JobStatus } from "../core/job-types.js";
 import { DEFAULT_YIELD_MS, MAX_YIELD_MS, resolveYieldMs, settleWithin } from "../core/wait-window.js";
 import { fsmStart, fsmStepOrStay, type FsmSnapshot, type TransitionTable } from "../fsm.js";
 import { optionalFields, type WireInput } from "../json-value.js";
 import { LOCAL_CALLER_ID, ProcessOwner, type ProcessSessionManager } from "../process-sessions.js";
 import type { CodeModeRegistry } from "./code-registry.js";
+import { annotateScriptError } from "./quickjs-error-hint.js";
 import { loadCachedCodemodeRuntime } from "./quickjs-wasm.js";
 
 export const MAX_SCRIPT_MS = 60 * 60_000;
@@ -54,6 +55,7 @@ interface Execution {
   fsm: FsmSnapshot<ExecutionState, ExecutionEvent>;
   controller: AbortController;
   processes: ProcessOwner;
+  startedAtMonotonic: number;
   done: Promise<void>;
   stopPromise?: Promise<void>;
   result?: CodemodeResult;
@@ -69,6 +71,14 @@ export interface ExecutionSnapshot {
   output?: string[];
   error?: string;
   calls?: CodemodeResult["calls"];
+  active_process_ids?: string[];
+  elapsed_ms?: number;
+}
+
+/** Active and bounded recent process session IDs owned by a single Code Mode execution. */
+export interface OwnedProcessSessionIds {
+  active: number[];
+  recent: number[];
 }
 
 export class CodeModeExecutions {
@@ -142,6 +152,7 @@ export class CodeModeExecutions {
       fsm: fsmStart("running"),
       controller: new AbortController(),
       processes: new ProcessOwner(callerId),
+      startedAtMonotonic: performance.now(),
       done: Promise.resolve(),
     };
 
@@ -168,6 +179,16 @@ export class CodeModeExecutions {
   /** Returns a read-only snapshot for one owned execution without mutating or advancing it. */
   getSnapshot(workspaceId: string, id: string, callerId = LOCAL_CALLER_ID): ExecutionSnapshot {
     return this.snapshot(this.get(workspaceId, id, callerId));
+  }
+
+  /** Returns active and bounded recent process session IDs owned by one execution. */
+  ownedProcessSessionIds(workspaceId: string, id: string, callerId = LOCAL_CALLER_ID): OwnedProcessSessionIds {
+    const execution = this.get(workspaceId, id, callerId);
+
+    return {
+      active: execution.processes.activeSessionIds(),
+      recent: execution.processes.recentSessionIds(),
+    };
   }
 
   /** Lifecycle of the manager itself: `open` until `shutdown` closes it. */
@@ -257,11 +278,16 @@ export class CodeModeExecutions {
     const result = execution.result;
     // A cancelling script is still running from the caller's point of view until it has stopped.
     const status: JobStatus = execution.fsm.state === "cancelling" ? "running" : execution.fsm.state;
+    const running = isActive(execution.fsm.state);
+    const activeIds = running ? execution.processes.activeSessionIds().map(formatProcessHandle) : undefined;
+    const elapsedMs = running ? Math.max(0, Math.round(performance.now() - execution.startedAtMonotonic)) : undefined;
 
     return {
       execution_id: execution.id,
-      running: isActive(execution.fsm.state),
+      running,
       status,
+      ...optionalFields(activeIds?.length ? { active_process_ids: activeIds } : undefined),
+      ...optionalFields(elapsedMs !== undefined ? { elapsed_ms: elapsedMs } : undefined),
       ...optionalFields(result?.ok ? { result: result.value } : undefined),
       ...optionalFields(result ? {
         output: result.output.filter((item) => item.type === "text").map((item) => item.text),
@@ -287,6 +313,7 @@ export class CodeModeExecutions {
 
       const sandbox = new CodemodeSandbox({
         tools,
+        globals: [registry.searchToolsGlobal("all")],
         wasm,
         timeoutMs: this.maxScriptMs,
         memoryLimitBytes: SANDBOX_MEMORY_LIMIT_BYTES,
@@ -303,12 +330,12 @@ export class CodeModeExecutions {
 
         execution.fsm = fsmStepOrStay(EXECUTION_TRANSITIONS, execution.fsm, event);
 
-        if (!execution.result.ok) execution.error = execution.result.error.message;
+        if (!execution.result.ok) execution.error = annotateScriptError(execution.result.error.message);
       } finally {
         await sandbox.close();
       }
     } catch (error) {
-      execution.error = error instanceof Error ? error.message : String(error);
+      execution.error = annotateScriptError(error instanceof Error ? error.message : String(error));
       const event: ExecutionEvent = execution.controller.signal.aborted ? "cancelled" : "fail";
 
       execution.fsm = fsmStepOrStay(EXECUTION_TRANSITIONS, execution.fsm, event);

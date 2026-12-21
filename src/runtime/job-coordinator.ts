@@ -87,6 +87,20 @@ function toJsonResultValue(value: WireInput): JsonValue | undefined {
   }
 }
 
+/** Combines a concise agent error message with its detail when both carry distinct content. */
+export function formatAgentError(message: string | undefined, detail: string | undefined): string | undefined {
+  const nonEmptyMessage = message && message.trim().length > 0 ? message : undefined;
+  const nonEmptyDetail = detail && detail.trim().length > 0 ? detail : undefined;
+
+  if (nonEmptyMessage && nonEmptyDetail) {
+    return nonEmptyMessage.includes(nonEmptyDetail)
+      ? nonEmptyMessage
+      : `${nonEmptyMessage}: ${nonEmptyDetail}`;
+  }
+
+  return nonEmptyMessage ?? nonEmptyDetail;
+}
+
 function executionToJobSnapshot(snapshot: ExecutionSnapshot): JobSnapshot {
   const calls: JobCallSummary[] | undefined = snapshot.calls?.map((call) => ({
     tool: call.name,
@@ -96,17 +110,28 @@ function executionToJobSnapshot(snapshot: ExecutionSnapshot): JobSnapshot {
 
   // SAFETY: Code Mode execution results are arbitrary JSON-compatible runtime values.
   const result = toJsonResultValue(snapshot.result as WireInput);
+  const activeProcessIds = snapshot.active_process_ids?.length ? snapshot.active_process_ids : undefined;
+
+  const elapsedSeconds = Math.round((snapshot.elapsed_ms ?? 0) / 1000);
+
+  const summary = snapshot.running
+    ? activeProcessIds
+      ? `Running ${activeProcessIds.join(", ")} (${elapsedSeconds}s)`
+      : `Running script (${elapsedSeconds}s)`
+    : undefined;
 
   return {
     id: snapshot.execution_id,
     kind: "execution",
     status: snapshot.status,
     running: snapshot.running,
+    ...optionalFields(summary !== undefined ? { summary } : undefined),
+    ...optionalFields(activeProcessIds ? { active_process_ids: activeProcessIds } : undefined),
     ...optionalFields(result !== undefined ? { result } : undefined),
     ...optionalFields(snapshot.output ? { output: snapshot.output } : undefined),
     ...optionalFields(snapshot.error ? { error: snapshot.error } : undefined),
     ...optionalFields(calls ? { calls } : undefined),
-    log_available: Boolean((snapshot.output?.length ?? 0) > 0 || snapshot.error),
+    log_available: Boolean((snapshot.output?.length ?? 0) > 0 || snapshot.error || activeProcessIds !== undefined),
   };
 }
 
@@ -148,6 +173,7 @@ function agentStatusToJobStatus(status: LocalAgentRecord["status"]): JobStatus {
 
 function agentToJobSnapshot(record: LocalAgentRecord): JobSnapshot {
   const status = agentStatusToJobStatus(record.status);
+  const error = formatAgentError(record.error, record.errorDetail);
 
   return {
     id: formatAgentHandle(record.id),
@@ -156,7 +182,7 @@ function agentToJobSnapshot(record: LocalAgentRecord): JobSnapshot {
     running: !isTerminalJobStatus(status),
     summary: `${record.profileName} (${record.providerInstanceId}) ${record.status}`,
     ...optionalFields(record.latestResponse !== undefined ? { result: record.latestResponse } : undefined),
-    ...optionalFields(record.error !== undefined ? { error: record.error } : undefined),
+    ...optionalFields(error !== undefined ? { error } : undefined),
     ...optionalFields(record.worktreePath !== undefined ? { worktree: record.worktreePath } : undefined),
     ...optionalFields(record.branch !== undefined ? { branch: record.branch } : undefined),
     ...optionalFields(record.latestTurnId !== undefined ? { turn_id: record.latestTurnId } : undefined),
@@ -188,20 +214,27 @@ function agentWaitResultToJobSnapshot(handleId: string, entry: LocalAgentWaitRes
         running: false,
         ...optionalFields(entry.response !== undefined ? { result: entry.response } : undefined),
       };
-    case "failed":
+    case "failed": {
+      const error = formatAgentError(entry.error.message, entry.error.detail);
+
       return {
         ...baseFields,
         status: "failed",
         running: false,
-        error: entry.error.message,
+        ...optionalFields(error !== undefined ? { error } : undefined),
       };
-    case "stopped":
+    }
+
+    case "stopped": {
+      const error = formatAgentError(entry.error?.message, entry.error?.detail);
+
       return {
         ...baseFields,
         status: "cancelled",
         running: false,
-        ...optionalFields(entry.error?.message ? { error: entry.error.message } : undefined),
+        ...optionalFields(error !== undefined ? { error } : undefined),
       };
+    }
   }
 }
 
@@ -361,12 +394,68 @@ export class JobCoordinator implements JobReadPort {
     callerId: string,
     options: JobLogOptions = {},
   ): Promise<BudgetedOutput> {
+    return this.readLogWithScanLimit(workspace, handle, callerId, options, PROCESS_LOG_SCAN_BYTES);
+  }
+
+  private async readLogWithScanLimit(
+    workspace: Workspace,
+    handle: string,
+    callerId: string,
+    options: JobLogOptions,
+    scanBytes: number,
+  ): Promise<BudgetedOutput> {
     const parsed = parseJobHandle(handle);
 
     switch (parsed.kind) {
       case "execution": {
         const snapshot = this.options.executions.getSnapshot(workspace.id, parsed.rawId, callerId);
         const lines: string[] = [];
+
+        let maxProcessTotalBytes = 0;
+        let processTruncated = false;
+
+        if (snapshot.running || (!snapshot.output?.length && !snapshot.error)) {
+          const { active, recent } = this.options.executions.ownedProcessSessionIds(
+            workspace.id,
+            parsed.rawId,
+            callerId,
+          );
+
+          const targetSessionIds = active.length > 0
+            ? active
+            : snapshot.running && recent.length > 0
+              ? [recent.at(-1)!]
+              : [];
+
+          for (const sid of targetSessionIds) {
+            try {
+              const log = await this.options.processes.readOwnedLog(
+                workspace.id,
+                sid,
+                callerId,
+                scanBytes,
+              );
+
+              maxProcessTotalBytes = Math.max(maxProcessTotalBytes, log.totalBytes);
+
+              if (log.truncated) processTruncated = true;
+
+              if (log.text.length > 0) {
+                lines.push(
+                  targetSessionIds.length > 1
+                    ? `--- ${formatProcessHandle(sid)} ---\n${log.text}`
+                    : log.text,
+                );
+              }
+            } catch (error) {
+              const message = error instanceof Error ? error.message : String(error);
+
+              if (!message.startsWith("Unknown process session:") && message !== "Process session does not exist for this caller.") {
+                throw error;
+              }
+            }
+          }
+        }
 
         if (snapshot.output?.length) {
           lines.push(...snapshot.output);
@@ -376,7 +465,13 @@ export class JobCoordinator implements JobReadPort {
           lines.push(`error: ${snapshot.error}`);
         }
 
-        return budgetTextOutput(lines.join("\n"), options);
+        const budgeted = budgetTextOutput(lines.join("\n"), options);
+
+        return {
+          ...budgeted,
+          totalBytes: Math.max(budgeted.totalBytes, maxProcessTotalBytes),
+          truncated: budgeted.truncated || processTruncated,
+        };
       }
 
       case "process": {
@@ -384,7 +479,7 @@ export class JobCoordinator implements JobReadPort {
           workspace.id,
           parsed.sessionId,
           callerId,
-          PROCESS_LOG_SCAN_BYTES,
+          scanBytes,
         );
 
         const budgeted = budgetTextOutput(log.text, options);
@@ -441,7 +536,11 @@ export class JobCoordinator implements JobReadPort {
     const allInitialTerminal = initialSnapshots.every((snapshot) => isTerminalJobStatus(snapshot.status));
 
     if ((mode === "any" && anyInitialTerminal) || allInitialTerminal || yieldMs === 0 || options.signal?.aborted) {
-      return buildWaitResult(mode, initialSnapshots);
+      const initialResult = buildWaitResult(mode, initialSnapshots);
+
+      return initialResult.done
+        ? initialResult
+        : this.attachRunningLogTails(workspace, initialResult, callerId);
     }
 
     const controller = new AbortController();
@@ -501,7 +600,9 @@ export class JobCoordinator implements JobReadPort {
       throw waiterErrors[0]!;
     }
 
-    return result;
+    return result.done
+      ? result
+      : this.attachRunningLogTails(workspace, result, callerId);
   }
 
   /** Cancels every named job handle after validating all handles and caller ownership upfront. */
@@ -520,6 +621,36 @@ export class JobCoordinator implements JobReadPort {
     return Promise.all(
       parsedHandles.map((parsed) => this.cancelParsedHandle(workspace, parsed, callerId)),
     );
+  }
+
+  private async attachRunningLogTails(
+    workspace: Workspace,
+    result: WaitResult,
+    callerId: string,
+  ): Promise<WaitResult> {
+    const jobs = await Promise.all(result.jobs.map(async (snapshot) => {
+      if (!snapshot.running || (snapshot.kind !== "execution" && snapshot.kind !== "process")) {
+        return snapshot;
+      }
+
+      try {
+        const log = await this.readLogWithScanLimit(
+          workspace,
+          snapshot.id,
+          callerId,
+          { maxBytes: 1536, tailLines: 12 },
+          8192,
+        );
+
+        if (log.text.trim().length === 0) return snapshot;
+
+        return { ...snapshot, log_tail: log.text };
+      } catch {
+        return snapshot;
+      }
+    }));
+
+    return { ...result, jobs };
   }
 
   private requireAgents(): AgentBridge {

@@ -3,6 +3,7 @@ import type { JsonObject, WireInput } from "./json-value.js";
 import { realpathSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
+import { truncateChars } from "./core/output-budget.js";
 import { Result, type Result as BetterResult } from "better-result";
 import {
   AgentConflictError,
@@ -897,13 +898,21 @@ export class LocalAgentManager {
     const status = stopped ? "stopped" : "failed";
     events.record({ type: "turn_completed", status, errorCode: error.code });
 
+    const errorDetail = stopped ? undefined : providerErrorDetail(error);
+
     const persisted = this.store.finishTurnResult(record.id, turnId, {
       status,
       error: error.message,
       errorCode: error.code,
       errorRetryable: error.retryable,
-      errorDetail: stopped ? undefined : providerErrorDetail(error),
+      errorDetail,
     });
+
+    const normalizedDetail = errorDetail?.replace(/\s+/g, " ").trim();
+
+    const boundedErrorDetail = normalizedDetail
+      ? (normalizedDetail.length > 240 ? `${truncateChars(normalizedDetail, 237)}...` : normalizedDetail)
+      : undefined;
 
     this.log(stopped ? "info" : "error", stopped ? "agent_run_stopped" : "agent_run_failed", {
       providerInstanceId: record.providerInstanceId,
@@ -913,6 +922,7 @@ export class LocalAgentManager {
       durationMs: Math.max(0, Date.now() - startedAt),
       errorCode: error.code,
       error: error.message,
+      errorDetail: boundedErrorDetail,
       causeType: safeCauseType("cause" in error ? error.cause : undefined),
       persistenceFailed: persisted.isErr(),
     });

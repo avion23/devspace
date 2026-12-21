@@ -4,6 +4,7 @@ import { DEFAULT_YIELD_MS, MAX_YIELD_MS, resolveYieldMs, settleWithin } from "..
 import { optionalFields, type WireInput } from "../json-value.js";
 import { LOCAL_CALLER_ID } from "../process-sessions.js";
 import type { CodeModeRegistry } from "./code-registry.js";
+import { annotateScriptError } from "./quickjs-error-hint.js";
 import { loadCachedCodemodeRuntime } from "./quickjs-wasm.js";
 
 /** Each running query holds a sandbox with its own 256 MiB heap allowance, like a running `execute` script. */
@@ -120,6 +121,7 @@ export class QueryRunner {
 
       const querySandbox = new CodemodeSandbox({
         tools,
+        globals: [registry.searchToolsGlobal("query")],
         wasm,
         // The sandbox gets what is left of the deadline, so queueing never extends the call.
         timeoutMs: Math.max(1, Math.ceil(timeoutMs - (performance.now() - startedAt))),
@@ -147,7 +149,7 @@ export class QueryRunner {
       return {
         status: "failed",
         output,
-        error: outcome.error.message,
+        error: annotateScriptError(outcome.error.message),
         calls: outcome.calls,
       };
     } catch (error) {
@@ -157,7 +159,7 @@ export class QueryRunner {
 
       return {
         status: "failed",
-        error: error instanceof Error ? error.message : String(error),
+        error: annotateScriptError(error instanceof Error ? error.message : String(error)),
       };
     } finally {
       clearTimeout(deadline);

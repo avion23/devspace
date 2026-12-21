@@ -43,6 +43,8 @@ export const jobSnapshotFields = {
   turn_id: z.string().optional(),
   exit_code: z.number().int().nullable().optional(),
   log_available: z.boolean().optional(),
+  active_process_ids: z.array(z.string()).optional(),
+  log_tail: z.string().optional(),
 };
 
 /** Zod schema for a normalized job status snapshot. */

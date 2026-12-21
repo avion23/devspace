@@ -152,6 +152,21 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
       }, { cwd: workspace.root });
 
       if (response.isError) {
+        const content = response.content.map((block) => (
+          block.type === "text"
+            ? {
+              ...block,
+              text: block.text
+                .replace(/\bThe oldText must match\b/g, "The old_text must match")
+                .replace(/\bThe old text must match\b/g, "The old_text must match")
+                .replace(/\bThe newText must\b/g, "The new_text must")
+                .replace(/\bFound (\d+) occurrences of oldText\b/g, "Found $1 occurrences of old_text"),
+            }
+            : block
+        ));
+
+        const rewrittenResponse = { ...response, content };
+
         logFailedToolResponse(
           config,
           {
@@ -159,11 +174,11 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
             workspaceId,
             path: input.path,
           },
-          response.content,
+          rewrittenResponse.content,
           startedAt,
         );
 
-        return response;
+        return rewrittenResponse;
       }
 
       const stats = countDiffStats(

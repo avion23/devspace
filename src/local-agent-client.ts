@@ -1,5 +1,5 @@
 import { unsafeNarrow } from "./unsafe-narrow.js";
-import { optionalFields } from "./json-value.js";
+import { isJsonObject, isJsonString, optionalFields } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
@@ -7,6 +7,8 @@ import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
 import { fileURLToPath } from "node:url";
 import { matchError, Result, type Result as BetterResult } from "better-result";
+import { truncateChars } from "./core/output-budget.js";
+import { redactSecrets } from "./local-agent-events.js";
 import type { AgentConfig } from "./config.js";
 import { childProcessEnvironment } from "./child-environment.js";
 import {
@@ -330,13 +332,26 @@ export class LocalAgentClient {
 
     if (existing.value) return Result.ok(existing.value);
 
-    const startupFailure = (cause: WireInput) => Result.err(new AgentDaemonStartupError({
-      code: "DAEMON_STARTUP_FAILURE",
-      operation: "startup",
-      retryable: true,
-      cause,
-      message: `Unable to start the local agent daemon in ${this.stateDir}.`,
-    }));
+    const startupFailure = (cause: WireInput) => {
+      const rawDetail = cause instanceof Error
+        ? cause.message
+        : isJsonObject(cause) && isJsonString(cause.message)
+          ? cause.message
+          : "";
+
+      const redacted = redactSecrets(rawDetail.replace(/\s+/g, " ").trim());
+      const detail = redacted.length > 240 ? `${truncateChars(redacted, 237)}...` : redacted;
+
+      return Result.err(new AgentDaemonStartupError({
+        code: "DAEMON_STARTUP_FAILURE",
+        operation: "startup",
+        retryable: true,
+        cause,
+        message: detail
+          ? `Unable to start the local agent daemon in ${this.stateDir}: ${detail}`
+          : `Unable to start the local agent daemon in ${this.stateDir}.`,
+      }));
+    };
 
     let spawnError: Error | undefined;
 
@@ -708,6 +723,13 @@ export function createLocalAgentClient(
   });
 }
 
+export function resolveDaemonNodeExecutable(
+  execPath = process.execPath,
+  pathExists: (p: string) => boolean = existsSync,
+): string {
+  return pathExists(execPath) ? execPath : "node";
+}
+
 /**
  * Spawns the daemon detached. A spawn can fail after this returns (the executable vanished, the
  * process table is full); that arrives as an `error` event, which would crash the server if
@@ -722,7 +744,7 @@ export function spawnLocalAgentDaemon(
 
   const silenceSqliteWarning = new URL("../bin/silence-sqlite-warning.js", import.meta.url).href;
 
-  const child = spawn(process.execPath, [
+  const child = spawn(resolveDaemonNodeExecutable(), [
     ...daemonExecArgv(process.execArgv),
     "--import",
     silenceSqliteWarning,

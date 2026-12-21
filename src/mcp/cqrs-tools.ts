@@ -45,7 +45,7 @@ const CANCEL_MCP_ANNOTATIONS = {
 };
 
 const SCRIPT_DESCRIPTION =
-  "JavaScript async function body (no Buffer, fs, process, timers, imports or network). Call only exact tools.name(args) declared by open_workspace; workspace_id is bound for you. Use await and return; the returned value is the result.";
+  "JavaScript async function body (no Buffer, fs, process, timers, imports or network). Call only exact tools.name(args) declared by open_workspace; workspace_id is bound for you. Use await and return; the returned value is the result. Backtick template literals interpret ${VAR}, \\n, and \\0 as JS escapes; use String.raw or tools.write when embedding shell or file content.";
 
 /** Handle forms a model may pass; subagent and workflow handles are named only when those tools exist. */
 function jobHandlesDescription(subagents: boolean): string {
@@ -93,11 +93,18 @@ function queryResponse(result: QueryResult) {
     value,
     output: result.output ?? [],
     ...optionalFields(result.error ? { error: result.error } : undefined),
-  }, JSON.stringify(value));
+  }, result.error ? `error: ${result.error}` : JSON.stringify(value));
 }
 
 function executionResponse(snapshot: ExecutionSnapshot) {
   const value = snapshot.result ?? null;
+  const activeProcessIds = snapshot.active_process_ids?.length ? snapshot.active_process_ids : undefined;
+
+  const resultText = snapshot.running
+    ? `running: ${snapshot.execution_id}${activeProcessIds ? ` (${activeProcessIds.join(", ")})` : ""}`
+    : snapshot.error
+      ? `error: ${snapshot.error}`
+      : JSON.stringify(value);
 
   return hostResult({
     execution_id: snapshot.execution_id,
@@ -106,8 +113,9 @@ function executionResponse(snapshot: ExecutionSnapshot) {
     calls: mapCalls(snapshot.calls),
     value,
     output: snapshot.output ?? [],
+    ...optionalFields(activeProcessIds ? { active_process_ids: activeProcessIds } : undefined),
     ...optionalFields(snapshot.error ? { error: snapshot.error } : undefined),
-  }, JSON.stringify(value));
+  }, resultText);
 }
 
 /** One line per job, so `result` summarizes the snapshots instead of repeating them. */
@@ -171,12 +179,18 @@ export function registerCqrsTools({
   const jobHandlesSchema = z.array(z.string().min(1)).min(1).max(MAX_JOB_HANDLES_PER_CALL)
     .describe(jobHandlesDescription(subagents));
 
+  const querySummary = registry.compactSummary("query");
+  const executeSummary = registry.compactSummary("execute");
+
+  const queryDescriptionSuffix = querySummary ? ` Tools: ${querySummary}.` : "";
+  const executeDescriptionSuffix = executeSummary ? ` Execute-only tools (plus query tools): ${executeSummary}.` : "";
+
   target.registerTool(
     "query",
     {
       title: "Query workspace (read-only)",
       description:
-        `Default tool for all inspection: runs a read-only JavaScript script and never needs approval. The script can call only the read-only tools.* declared by open_workspace (read, list, search, git_read, job_*${subagents ? " and agent_* lookups" : " lookups"}); it cannot edit files${subagents ? ", run commands or start subagents" : " or run commands"}, and leaves no job behind. Batch every independent lookup into one script with Promise.all and return only the data you need. A script that runs past yield_time_ms is aborted.`,
+        `Default tool for all inspection: runs a read-only JavaScript script and never needs approval. The script can call only the read-only tools.* declared by open_workspace (read, list, search, git_read, job_*${subagents ? " and agent_* lookups" : " lookups"}); it cannot edit files${subagents ? ", run commands or start subagents" : " or run commands"}, and leaves no job behind. Batch every independent lookup into one script with Promise.all and return only the data you need. A script that runs past yield_time_ms is aborted.${queryDescriptionSuffix}`,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         code: z.string().min(1).describe(SCRIPT_DESCRIPTION),
@@ -221,7 +235,7 @@ export function registerCqrsTools({
     {
       title: "Execute JavaScript (can modify)",
       description:
-        `Run a JavaScript script that can edit files${subagents ? ", run shell commands and start subagents or workflows" : " and run shell commands"} through the tools.* declared by open_workspace. Each call may need approval, so put everything one step needs into a single script${subagents ? ", including all parallel agent_run dispatches," : ""} instead of sending several execute calls; use query for anything read-only. A script still running after yield_time_ms keeps running and returns running: true with its execution_id: pass that to wait, or to cancel. Never re-send the script to check on it, because that runs it again.`,
+        `Run a JavaScript script that can edit files${subagents ? ", run shell commands and start subagents or workflows" : " and run shell commands"} through the tools.* declared by open_workspace. Each call may need approval, so put everything one step needs into a single script${subagents ? ", including all parallel agent_run dispatches," : ""} instead of sending several execute calls; use query for anything read-only. A script still running after yield_time_ms keeps running and returns running: true with its execution_id: pass that to wait, or to cancel. Never re-send the script to check on it, because that runs it again.${executeDescriptionSuffix}`,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
         code: z.string().min(1).describe(SCRIPT_DESCRIPTION),
@@ -235,6 +249,7 @@ export function registerCqrsTools({
         output: z.array(z.string()).optional().describe("console output of the script."),
         error: z.string().optional(),
         calls: z.array(jobCallSummarySchema).optional(),
+        active_process_ids: z.array(z.string()).optional(),
       }),
       annotations: EXECUTE_MCP_ANNOTATIONS,
     },

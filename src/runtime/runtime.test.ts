@@ -19,10 +19,13 @@ import { WorkflowError, type WorkflowRun } from "../workflow-types.js";
 import { WorkspaceRegistry, type Workspace } from "../workspaces.js";
 import { registerReadPlaneTools } from "../read-plane/register.js";
 import { registerWritePlaneTools } from "../write-plane/register.js";
+import { registerCqrsTools } from "../mcp/cqrs-tools.js";
+import type { McpRegistrationTarget } from "../mcp-modern-server.js";
 import { AgentBridge, AgentBridgeError, type AgentClientLike } from "./agent-bridge.js";
 import { CodeModeRegistry } from "./code-registry.js";
 import { JobCoordinator } from "./job-coordinator.js";
 import { loadCachedCodemodeRuntime } from "./quickjs-wasm.js";
+import { annotateScriptError } from "./quickjs-error-hint.js";
 import { MAX_QUEUED_QUERIES, MAX_RUNNING_QUERIES, QUERY_DRAIN_GRACE_MS, QueryRunner } from "./query-runner.js";
 
 function testWorkspace(root: string): Workspace {
@@ -1210,4 +1213,213 @@ test("logToolCall bounds errors to <= 240 single-line characters via errorPrevie
   assert.equal(String(entry.error).endsWith("..."), true);
   assert.equal(/[\r\n\t]/.test(String(entry.error)), false);
   assert.equal(String(entry.error).startsWith("line 1 line 2 "), true);
+});
+
+test("CodeModeRegistry compactSummary, searchToolsGlobal plane isolation, and nested error Signature", async () => {
+  const registry = new CodeModeRegistry();
+
+  registry.registrationTarget.registerTool(
+    "git_read",
+    {
+      description: "Read repository git state.",
+      inputSchema: {
+        workspace_id: z.string(),
+        op: z.enum(["status", "diff", "log", "branch", "show", "worktree_list"]),
+        ref: z.string().optional(),
+        path: z.string().optional(),
+        staged: z.boolean().optional(),
+        limit: z.number().optional(),
+        stat_only: z.boolean().optional(),
+      },
+      outputSchema: { result: z.string() },
+      annotations: { readOnlyHint: true },
+    },
+    async () => ({ content: [], structuredContent: { result: "ok" } }),
+  );
+
+  registry.registrationTarget.registerTool(
+    "edit",
+    {
+      description: "Edit a workspace file.",
+      inputSchema: {
+        workspace_id: z.string(),
+        path: z.string(),
+        edits: z.array(z.object({ old_text: z.string(), new_text: z.string() })).min(1),
+      },
+      outputSchema: { status: z.string() },
+      annotations: { readOnlyHint: false },
+    },
+    async () => ({ content: [], structuredContent: { status: "applied" } }),
+  );
+
+  assert.equal(
+    registry.compactSummary("query"),
+    "git_read({op:'status'|'diff'|'log'|'branch'|'show'|'worktree_list',ref?,path?,staged?,limit?,stat_only?})",
+  );
+  assert.equal(
+    registry.compactSummary("execute"),
+    "edit({path,edits:[{old_text,new_text}]})",
+  );
+
+  const querySearch = registry.searchToolsGlobal("query");
+  const allMatches = await querySearch.execute(undefined, { signal: new AbortController().signal });
+  const editMatches = await querySearch.execute("edit", { signal: new AbortController().signal });
+  const gitMatches = await querySearch.execute("worktree_list", { signal: new AbortController().signal });
+
+  assert.equal(Array.isArray(allMatches) && allMatches.length, 1);
+  assert.deepEqual(editMatches, []);
+  assert.equal(Array.isArray(gitMatches) && gitMatches.length, 1);
+
+  const editTool = registry.executeTools("ws").find((tool) => tool.name === "edit")!;
+
+  await assert.rejects(
+    async () => await editTool.execute({ path: "a.ts", bad_key: 1 }, { signal: new AbortController().signal }),
+    (error: WireInput) => (
+      error instanceof Error
+      && error.message.startsWith("tools.edit invalid arguments: ")
+      && error.message.includes("Unexpected argument(s): bad_key.")
+      && error.message.includes("Valid keys: ")
+      && error.message.endsWith("Signature: tools.edit({path,edits:[{old_text,new_text}]})")
+    ),
+  );
+
+  const runner = new QueryRunner({ defaultYieldMs: 5_000, maxYieldMs: 10_000 });
+  const runResult = await runner.run(registry, "ws", 'return await searchTools("git");');
+
+  assert.equal(runResult.status, "completed");
+  assert.deepEqual(runResult.result, [
+    {
+      name: "git_read",
+      signature: "tools.git_read({op:'status'|'diff'|'log'|'branch'|'show'|'worktree_list',ref?,path?,staged?,limit?,stat_only?})",
+      description: "Read repository git state.",
+    },
+  ]);
+});
+
+test("annotateScriptError appends hints only for template-literal, octal, and NUL errors", () => {
+  const templateErr = "expected '}' after template expression";
+  const octalErr = "Octal escape sequences are not allowed in template strings";
+  const nulErr = "Command must not contain NUL bytes.";
+  const unrelatedErr = "ReferenceError: foo is not defined";
+
+  const annotatedTemplate = annotateScriptError(templateErr);
+  assert.ok(annotatedTemplate.startsWith(templateErr));
+  assert.ok(annotatedTemplate.includes("String.raw"));
+
+  const annotatedOctal = annotateScriptError(octalErr);
+  assert.ok(annotatedOctal.startsWith(octalErr));
+  assert.ok(annotatedOctal.includes("backtick"));
+
+  const annotatedNul = annotateScriptError(nulErr);
+  assert.ok(annotatedNul.startsWith(nulErr));
+  assert.ok(annotatedNul.includes("NUL byte"));
+
+  assert.equal(annotateScriptError(unrelatedErr), unrelatedErr);
+});
+
+test("claude edit tool rewrites camelCase oldText/newText in error responses", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-edit-rewrite-test-"));
+
+  t.after(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  await writeFile(join(workDir, "sample.txt"), "hello world\n", "utf8");
+
+  const config = subagentsTestConfig(workDir);
+  const workspace = testWorkspace(workDir);
+
+  const workspaces = {
+    getWorkspace: async () => workspace,
+    resolvePath: async (_ws: Workspace, rel: string) => join(workDir, rel),
+  };
+
+  const registry = new CodeModeRegistry();
+
+  registerClaudeTools({
+    server: unsafeNarrow<Parameters<typeof registerClaudeTools>[0]["server"]>(registry.registrationTarget),
+    config,
+    workspaces: unsafeNarrow<WorkspaceRegistry>(workspaces),
+    processSessions: unsafeNarrow<ProcessSessionManager>({}),
+    inCodeMode: true,
+  });
+
+  const editTool = registry.executeTools(workspace.id).find((tool) => tool.name === "edit")!;
+
+  await assert.rejects(
+    async () => await editTool.execute(
+      { path: "sample.txt", edits: [{ old_text: "not present", new_text: "replacement" }] },
+      { signal: new AbortController().signal },
+    ),
+    (error: WireInput) => (
+      error instanceof Error
+      && !/\boldText\b/.test(error.message)
+      && !/\bnewText\b/.test(error.message)
+    ),
+  );
+});
+
+test("execute exposes searchTools('all') and CQRS descriptions pin canonical parameter names", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-cqrs-integration-"));
+  const processes = new ProcessSessionManager({ logDir: join(workDir, "logs") });
+  const executions = new CodeModeExecutions(processes);
+  const queries = new QueryRunner();
+  const jobs = new JobCoordinator({ executions, processes });
+
+  t.after(async () => {
+    await executions.shutdown();
+    await processes.shutdown();
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const config = subagentsTestConfig(workDir);
+  const workspace = testWorkspace(workDir);
+
+  const workspaces = unsafeNarrow<WorkspaceRegistry>({
+    getWorkspace: async () => workspace,
+    resolvePath: async (_ws: Workspace, rel: string) => join(workDir, rel),
+    resolveWorkingDirectory: async () => workDir,
+  });
+
+  const registry = new CodeModeRegistry();
+  registerReadPlaneTools({ target: registry.registrationTarget, workspaces, jobs });
+  registerClaudeTools({
+    server: unsafeNarrow<Parameters<typeof registerClaudeTools>[0]["server"]>(registry.registrationTarget),
+    config,
+    workspaces,
+    processSessions: processes,
+    inCodeMode: true,
+  });
+
+  const descriptions = new Map<string, string>();
+
+  const target: McpRegistrationTarget = {
+    registerTool: unsafeNarrow<McpRegistrationTarget["registerTool"]>((name: string, definition: JsonObject) => {
+      if (isJsonString(definition.description)) descriptions.set(name, definition.description);
+
+      return undefined;
+    }),
+    registerResource: unsafeNarrow<McpRegistrationTarget["registerResource"]>(() => undefined),
+  };
+
+  registerCqrsTools({ target, config, workspaces, registry, executions, queries, jobs });
+
+  const queryDesc = descriptions.get("query") ?? "";
+  const executeDesc = descriptions.get("execute") ?? "";
+
+  assert.match(queryDesc, /search\(\{[^}]*pattern/);
+  assert.match(queryDesc, /git_read\(\{[^}]*op/);
+  assert.match(executeDesc, /edit\(\{[^}]*edits:\[\{old_text,new_text\}\]/);
+  assert.match(executeDesc, /bash\(\{[^}]*command/);
+
+  const run = await executions.start(
+    registry,
+    workspace.id,
+    'const hits = await searchTools("edit"); return hits.map((h) => ({ name: h.name, signature: h.signature }));',
+    10_000,
+  );
+
+  assert.equal(run.status, "completed", run.error);
+  const hits = unsafeNarrow<Array<{ name: string; signature: string }>>(run.result);
+  assert.ok(hits.some((h) => h.name === "edit" && h.signature.includes("old_text") && h.signature.includes("new_text")));
 });

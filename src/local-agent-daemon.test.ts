@@ -642,10 +642,13 @@ test("a daemon spawn that fails after returning is reported with its cause inste
   const realExecPath = process.execPath;
   let spawnCause: Error | undefined;
 
+  // Clear PATH so resolveDaemonNodeExecutable()'s fallback to "node" also fails with ENOENT.
+  const emptyBinDir = join(root, "empty-bin");
+  await mkdir(emptyBinDir, { recursive: true });
   process.execPath = join(root, "missing-node-binary");
 
   try {
-    spawnLocalAgentDaemon(join(root, "config"), process.env, (cause) => {
+    spawnLocalAgentDaemon(join(root, "config"), { ...process.env, PATH: emptyBinDir }, (cause) => {
       spawnCause = cause;
     });
   } finally {

@@ -1,4 +1,4 @@
-import type { WireInput } from "./json-value.js";
+import { isJsonString, type WireInput } from "./json-value.js";
 import assert from "node:assert/strict";
 import { Panic, Result, type Result as BetterResult } from "better-result";
 import { mkdtemp, rm } from "node:fs/promises";
@@ -975,6 +975,84 @@ test("closing the manager closes runtimes with active turns", async (t) => {
   await closing;
 
   await manager.close();
+});
+
+test("agent_run_failed log includes bounded single-line errorDetail", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "devspace-agent-manager-log-test-"));
+  const stateDir = join(root, "state");
+  const scope = { workspaceId: "ws_test", workspaceRoot: root };
+  const logs: Array<{ level: string; event: string; fields: Record<string, WireInput> }> = [];
+  const rawDetail = `upstream stderr\nline two\t${"z".repeat(300)}`;
+
+  const failingRuntime: LocalAgentRuntime = {
+    provider: "codex",
+    run: async () => Result.err(new AgentProviderExecutionError({
+      code: "PROVIDER_EXECUTION_ERROR",
+      provider: "codex",
+      operation: "run",
+      retryable: false,
+      cause: new Error(rawDetail),
+      message: "Provider failed.",
+    })),
+    releaseSession: async () => undefined,
+    isAlive: () => true,
+    close: async () => undefined,
+  };
+
+  const driver: LocalAgentDriver = {
+    providerInstanceId: "codex",
+    provider: "codex",
+    runtimePolicy: { scope: "agent" },
+    capabilities: TEST_CAPABILITIES,
+    createRuntime: async () => Result.ok(failingRuntime),
+  };
+
+  const store = new LocalAgentStore(stateDir);
+
+  const manager = new LocalAgentManager({
+    store,
+    drivers: [driver],
+    pool: new LocalAgentRuntimePool(),
+    loadProfiles: async () => [{
+      name: "reviewer",
+      description: "Test reviewer",
+      provider: "codex",
+      filePath: join(root, "reviewer.md"),
+      body: "Review only.",
+      disabled: false,
+    }],
+    allowedRoots: [root],
+    subagents,
+    logger: (level, event, fields) => {
+      logs.push({ level, event, fields });
+    },
+  });
+
+  t.after(async () => {
+    await manager.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const agent = unwrap(await manager.start({
+    target: "reviewer",
+    prompt: "fail please",
+    workspaceId: scope.workspaceId,
+    workspaceRoot: root,
+  }));
+
+  await waitFor(() => unwrap(manager.get(agent.id, scope)).status === "error");
+
+  const failedLog = logs.find((entry) => entry.event === "agent_run_failed");
+
+  assert.ok(failedLog);
+  assert.equal(failedLog.level, "error");
+  assert.equal(isJsonString(failedLog.fields.errorDetail), true);
+  const errorDetail = String(failedLog.fields.errorDetail);
+
+  assert.ok(errorDetail.startsWith("upstream stderr line two "));
+  assert.equal(/[\r\n\t]/.test(errorDetail), false);
+  assert.ok(errorDetail.length <= 240);
+  assert.equal(errorDetail.endsWith("..."), true);
 });
 
 async function fixture(t: TestContext) {
