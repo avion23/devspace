@@ -64,6 +64,7 @@ export class ManagedWorktreeError extends TaggedError("ManagedWorktreeError")<{
 export type ManagedWorktreeFeatureError = ManagedWorktreeError | WorkspaceStoreError;
 
 export const DEFAULT_MANAGED_WORKTREE_RETENTION_MS = 3 * 24 * 60 * 60 * 1000;
+const WORKTREE_REMOVE_TIMEOUT_MS = 120_000;
 
 export interface ManagedWorktreeCleanupResult {
   removed: Array<{
@@ -254,7 +255,7 @@ export async function restoreManagedWorktree(input: {
     } catch (cause) {
       if (created) {
         try {
-          await git(["worktree", "remove", "--force", "--", worktreePath], sourceRoot);
+          await git(["worktree", "remove", "--force", "--", worktreePath], sourceRoot, { timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS });
         } catch (cleanupCause) {
           throw new AggregateError(
             [cause, cleanupCause],
@@ -293,7 +294,7 @@ export async function discardRestoredManagedWorktree(input: {
 
     const sourceRoot = await assertCleanupSourceRootAllowed(sourceRootPath, input.allowedRoots);
     await assertManagedWorktreePath(worktreePath, input.worktreeRoot);
-    await git(["worktree", "remove", "--force", "--", worktreePath], sourceRoot);
+    await git(["worktree", "remove", "--force", "--", worktreePath], sourceRoot, { timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS });
   }, "WORKTREE_PATH_INVALID");
 }
 
@@ -339,6 +340,7 @@ async function cleanupManagedWorktree(input: {
     );
 
     await assertManagedWorktreePath(worktreePath, input.worktreeRoot);
+    await assertManagedWorktreeGitFile(worktreePath);
 
     const status = await git(
       ["status", "--porcelain=v1", "--untracked-files=normal", "--ignored=no"],
@@ -378,7 +380,7 @@ async function cleanupManagedWorktree(input: {
 
     // Revalidate immediately before the only destructive filesystem operation.
     await assertManagedWorktreePath(worktreePath, input.worktreeRoot);
-    await git(["worktree", "remove", "--force", "--", worktreePath], sourceRoot);
+    await git(["worktree", "remove", "--force", "--", worktreePath], sourceRoot, { timeoutMs: WORKTREE_REMOVE_TIMEOUT_MS });
 
     return {
       kind: "removed",
@@ -499,6 +501,29 @@ async function assertManagedWorktreePath(worktreePath: string, worktreeRoot: str
 
   if (!isPathInsideRoot(canonicalPath, canonicalRoot)) {
     throw new Error(`Managed worktree resolves outside the configured worktree root: ${worktreePath}`);
+  }
+}
+
+async function assertManagedWorktreeGitFile(worktreePath: string): Promise<void> {
+  const gitFilePath = join(worktreePath, ".git");
+  let entry;
+
+  try {
+    entry = await lstat(gitFilePath);
+  } catch (error) {
+    if (isNoEntryError(error)) {
+      throw new Error(
+        `Managed worktree is missing its .git metadata file (possibly from an interrupted removal) and was left untouched: ${worktreePath}`,
+      );
+    }
+
+    throw error;
+  }
+
+  if (!entry.isFile()) {
+    throw new Error(
+      `Managed worktree is missing its .git metadata file (possibly from an interrupted removal) and was left untouched: ${worktreePath}`,
+    );
   }
 }
 
@@ -681,9 +706,9 @@ async function isGoneFromDisk(path: string): Promise<boolean> {
   }
 }
 
-async function git(args: string[], cwd: string): Promise<string> {
+async function git(args: string[], cwd: string, options?: { timeoutMs?: number }): Promise<string> {
   try {
-    const { stdout } = await runGit(cwd, args);
+    const { stdout } = await runGit(cwd, args, options);
 
     return stdout;
   } catch (error) {

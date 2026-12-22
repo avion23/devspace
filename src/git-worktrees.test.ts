@@ -264,6 +264,30 @@ test("one broken stale session does not block cleanup of another", async (t) => 
   assert.ok(fixture.store.getSession("ws_broken"));
 });
 
+test("cleanup refuses a stale managed worktree missing its .git metadata file and does not traverse parent git repo", async (t) => {
+  const fixture = await worktreeFixture(t, "ws_missing_git");
+  const parentRepo = fixture.worktreeRoot;
+  await git(parentRepo, ["init"]);
+  await git(parentRepo, ["config", "user.email", "devspace@example.com"]);
+  await git(parentRepo, ["config", "user.name", "DevSpace Test"]);
+
+  await rm(join(fixture.worktreePath, ".git"), { force: true });
+  await writeFile(join(fixture.worktreePath, "kept.txt"), "do not delete\n");
+
+  const result = unwrap(await cleanupManagedWorktrees({
+    store: fixture.store,
+    worktreeRoot: fixture.worktreeRoot,
+    allowedRoots: [fixture.root],
+    staleBefore: futureCutoff(),
+  }));
+
+  assert.equal(result.removed.length, 0);
+  assert.deepEqual(result.failed.map((entry) => entry.workspaceId), ["ws_missing_git"]);
+  assert.match(result.failed[0]!.error.message, /missing its \.git metadata file/);
+  assert.equal(await readFile(join(fixture.worktreePath, "kept.txt"), "utf8"), "do not delete\n");
+  assert.equal(fixture.store.getSession("ws_missing_git")?.status, "active");
+});
+
 test("prune persistence failure restores the removed worktree", async (t) => {
   class FailPruneStore extends SqliteWorkspaceStore {
     override markSessionPruned(

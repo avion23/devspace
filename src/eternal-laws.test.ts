@@ -425,6 +425,12 @@ test("law: without subagents the planes expose no agent or workflow tool at all"
     ["git_read", "job_list", "job_log", "job_status", "list", "search"],
   );
   assert.equal(registry.executeOnlySignatures(), "");
+
+  const querySignaturesWithoutJobKind = registry
+    .querySignatures()
+    .replaceAll('kind: "execution" | "agent" | "workflow" | "process"', "");
+
+  assert.doesNotMatch(querySignaturesWithoutJobKind, /include_agents|subagent|workflow|agt_|wfl_/i);
 });
 
 test("law: running every read-only tool leaves the workspace byte-identical and never starts the agent daemon", async (t) => {

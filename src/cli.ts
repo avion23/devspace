@@ -462,12 +462,14 @@ async function serve(): Promise<void> {
   // A distinct name, so host OOM or kill policies that match `node` do not pick the server.
   process.title = "devspace-serve";
   const config = loadConfig();
-  await runStartupWorktreeCleanup(config);
   const { startDevspaceServer } = await import("./server.js");
 
   await startDevspaceServer(config, {
     bashDefaultTimeoutSeconds: config.processes.defaultCommandTimeoutSeconds,
     bashMaxTimeoutSeconds: config.processes.maxCommandTimeoutSeconds,
+    onListening: () => {
+      void runStartupWorktreeCleanup(config);
+    },
   });
 }
 

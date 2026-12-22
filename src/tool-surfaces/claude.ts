@@ -160,7 +160,10 @@ function registerClaudeMutationTools(context: ToolRegistrationContext): void {
                 .replace(/\bThe oldText must match\b/g, "The old_text must match")
                 .replace(/\bThe old text must match\b/g, "The old_text must match")
                 .replace(/\bThe newText must\b/g, "The new_text must")
-                .replace(/\bFound (\d+) occurrences of oldText\b/g, "Found $1 occurrences of old_text"),
+                .replace(/\bFound (\d+) occurrences of oldText\b/g, "Found $1 occurrences of old_text")
+                .replace(/\bEach oldText must be unique\b/g, "Each old_text must be unique")
+                .replace(/\bedits\[(\d+)\]\.oldText must not be empty\b/g, "edits[$1].old_text must not be empty")
+                .replace(/^oldText must not be empty\b/g, "old_text must not be empty"),
             }
             : block
         ));
@@ -236,10 +239,17 @@ function registerShellTool(context: ToolRegistrationContext): void {
           ),
         timeout: z
           .number()
-          .positive()
-          .max(maxTimeoutSeconds)
+          .positive("timeout must be a positive number of seconds")
+          .max(
+            maxTimeoutSeconds,
+            `timeout is in seconds (max ${maxTimeoutSeconds}; pass seconds, not milliseconds)`,
+          )
           .optional()
-          .describe(`Execution deadline in seconds, kept across write_stdin polls. Defaults to ${defaultTimeoutSeconds}, max ${maxTimeoutSeconds}.`),
+          .describe(
+            inCodeMode
+              ? `Execution deadline in seconds (NOT milliseconds). Defaults to ${defaultTimeoutSeconds}, max ${maxTimeoutSeconds}.`
+              : `Execution deadline in seconds (NOT milliseconds), kept across write_stdin polls. Defaults to ${defaultTimeoutSeconds}, max ${maxTimeoutSeconds}.`,
+          ),
         yield_time_ms: z
           .number()
           .int()

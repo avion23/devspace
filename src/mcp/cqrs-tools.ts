@@ -1,7 +1,7 @@
 import * as z from "zod/v4";
 import type { CodeModeExecutions, ExecutionSnapshot } from "../runtime/code-mode-executions.js";
 import type { ServerConfig } from "../config.js";
-import { isExecutionHandle } from "../core/handles.js";
+import { isExecutionHandle, parseJobHandle } from "../core/handles.js";
 import {
   isTerminalJobStatus,
   jobCallSummarySchema,
@@ -21,7 +21,8 @@ import { MAX_JOB_HANDLES_PER_CALL, type JobCoordinator } from "../runtime/job-co
 import type { QueryResult, QueryRunner } from "../runtime/query-runner.js";
 import { resultOutputSchema, runLoggedToolOperation, textBlock } from "../tool-surfaces/shared.js";
 import { workspaceIdDescription } from "../tool-surfaces/types.js";
-import type { WorkspaceRegistry } from "../workspaces.js";
+import { AccessDeniedError } from "../roots.js";
+import type { Workspace, WorkspaceRegistry } from "../workspaces.js";
 
 const READ_ONLY_MCP_ANNOTATIONS = {
   readOnlyHint: true,
@@ -125,6 +126,40 @@ function jobSummaryLines(jobs: readonly JobSnapshot[]): string {
 
 function waitResponse(result: WaitResult) {
   return hostResult(result, `done: ${result.done} (mode ${result.mode})\n${jobSummaryLines(result.jobs)}`);
+}
+
+function allLocalJobHandles(ids: readonly string[]): boolean {
+  return ids.every((id) => {
+    try {
+      const parsed = parseJobHandle(id);
+
+      return parsed.kind === "execution" || parsed.kind === "process";
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function resolveJobWorkspace(
+  workspaces: WorkspaceRegistry,
+  workspaceId: string,
+  ids: readonly string[],
+): Promise<Workspace> {
+  try {
+    return await workspaces.getWorkspace(workspaceId);
+  } catch (error) {
+    if (
+      error instanceof AccessDeniedError
+      && error.message.startsWith("Workspace root is no longer accessible:")
+      && allLocalJobHandles(ids)
+    ) {
+      const known = workspaces.getKnownWorkspace(workspaceId);
+
+      if (known) return known;
+    }
+
+    throw error;
+  }
 }
 
 function cancelResponse(jobs: JobSnapshot[]) {
@@ -300,7 +335,7 @@ export function registerCqrsTools({
         { tool: "wait", workspaceId: workspace_id, ...executionLogField(ids) },
         startedAt,
         async () => {
-          const workspace = await workspaces.getWorkspace(workspace_id);
+          const workspace = await resolveJobWorkspace(workspaces, workspace_id, ids);
 
           return jobs.wait(workspace, ids, resolveCallerId(authInfo), {
             ...optionalFields(mode !== undefined ? { mode } : undefined),
@@ -340,7 +375,7 @@ export function registerCqrsTools({
         { tool: "cancel", workspaceId: workspace_id, ...executionLogField(ids) },
         startedAt,
         async () => {
-          const workspace = await workspaces.getWorkspace(workspace_id);
+          const workspace = await resolveJobWorkspace(workspaces, workspace_id, ids);
 
           return jobs.cancel(workspace, ids, resolveCallerId(authInfo));
         },

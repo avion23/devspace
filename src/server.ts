@@ -630,7 +630,7 @@ export function formatStartupBanner(
 
 export async function startDevspaceServer(
   config = loadConfig(),
-  extra?: { bashDefaultTimeoutSeconds?: number; bashMaxTimeoutSeconds?: number },
+  extra?: { bashDefaultTimeoutSeconds?: number; bashMaxTimeoutSeconds?: number; onListening?: () => void },
 ): Promise<void> {
   const { app, close, localAgentProviders } = createServer(config);
 
@@ -647,6 +647,7 @@ export async function startDevspaceServer(
     }
 
     console.log(formatStartupBanner(config, localAgentProviders, extra));
+    extra?.onListening?.();
   });
 
   configureHttpServer(httpServer);

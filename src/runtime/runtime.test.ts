@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -16,6 +16,7 @@ import { writeTestDevspaceConfig } from "../test-support/config.js";
 import { logToolCall, planeToolLogger, textBlock } from "../tool-surfaces/shared.js";
 import { registerClaudeTools } from "../tool-surfaces/claude.js";
 import { WorkflowError, type WorkflowRun } from "../workflow-types.js";
+import { SqliteWorkspaceStore } from "../workspace-store.js";
 import { WorkspaceRegistry, type Workspace } from "../workspaces.js";
 import { registerReadPlaneTools } from "../read-plane/register.js";
 import { registerWritePlaneTools } from "../write-plane/register.js";
@@ -1324,7 +1325,7 @@ test("claude edit tool rewrites camelCase oldText/newText in error responses", a
     await rm(workDir, { recursive: true, force: true });
   });
 
-  await writeFile(join(workDir, "sample.txt"), "hello world\n", "utf8");
+  await writeFile(join(workDir, "oldText.txt"), "alpha\nhello world\nhello world\n", "utf8");
 
   const config = subagentsTestConfig(workDir);
   const workspace = testWorkspace(workDir);
@@ -1345,17 +1346,196 @@ test("claude edit tool rewrites camelCase oldText/newText in error responses", a
   });
 
   const editTool = registry.executeTools(workspace.id).find((tool) => tool.name === "edit")!;
+  const signal = new AbortController().signal;
+
+  const expectRewritten = async (edits: Array<{ old_text: string; new_text: string }>, pattern: RegExp) => {
+    await assert.rejects(
+      async () => await editTool.execute({ path: "oldText.txt", edits }, { signal }),
+      (error: WireInput) => {
+        if (!(error instanceof Error)) return false;
+        assert.match(error.message, pattern);
+        const withoutFilename = error.message.replaceAll("oldText.txt", "");
+        assert.doesNotMatch(withoutFilename, /\boldText\b/);
+        assert.doesNotMatch(withoutFilename, /\bnewText\b/);
+        assert.match(error.message, /oldText\.txt/);
+
+        return true;
+      },
+    );
+  };
+
+  // Single edit not found
+  await expectRewritten(
+    [{ old_text: "not present", new_text: "replacement" }],
+    /The old_text must match exactly/,
+  );
+
+  // Multi-edit not found (edits[1])
+  await expectRewritten(
+    [
+      { old_text: "alpha", new_text: "beta" },
+      { old_text: "missing", new_text: "replacement" },
+    ],
+    /Could not find edits\[1\].*The old_text must match exactly/,
+  );
+
+  // Multi-edit duplicate
+  await expectRewritten(
+    [
+      { old_text: "hello world", new_text: "hi" },
+      { old_text: "world\nhello", new_text: "x" },
+    ],
+    /Each old_text must be unique/,
+  );
+
+  // Single edit empty old_text
+  await expectRewritten(
+    [{ old_text: "", new_text: "replacement" }],
+    /^old_text must not be empty/,
+  );
+
+  // Multi-edit empty old_text
+  await expectRewritten(
+    [
+      { old_text: "alpha", new_text: "beta" },
+      { old_text: "", new_text: "replacement" },
+    ],
+    /edits\[1\]\.old_text must not be empty/,
+  );
+});
+
+test("claude bash tool rejects millisecond timeout with seconds message and omits write_stdin in Code Mode", async (t) => {
+  const workDir = await mkdtemp(join(tmpdir(), "devspace-bash-timeout-test-"));
+
+  t.after(async () => {
+    await rm(workDir, { recursive: true, force: true });
+  });
+
+  const config = subagentsTestConfig(workDir);
+  const workspace = testWorkspace(workDir);
+
+  const workspaces = unsafeNarrow<WorkspaceRegistry>({
+    getWorkspace: async () => workspace,
+    resolveWorkingDirectory: async () => workDir,
+  });
+
+  const registry = new CodeModeRegistry();
+  registerClaudeTools({
+    server: unsafeNarrow<Parameters<typeof registerClaudeTools>[0]["server"]>(registry.registrationTarget),
+    config,
+    workspaces,
+    processSessions: unsafeNarrow<ProcessSessionManager>({}),
+    inCodeMode: true,
+  });
+
+  const bashTool = registry.executeTools(workspace.id).find((tool) => tool.name === "bash")!;
 
   await assert.rejects(
-    async () => await editTool.execute(
-      { path: "sample.txt", edits: [{ old_text: "not present", new_text: "replacement" }] },
-      { signal: new AbortController().signal },
-    ),
+    async () => await bashTool.execute({ command: "echo hi", timeout: 60_000 }, { signal: new AbortController().signal }),
     (error: WireInput) => (
       error instanceof Error
-      && !/\boldText\b/.test(error.message)
-      && !/\bnewText\b/.test(error.message)
+      && error.message.includes("timeout is in seconds")
+      && error.message.includes("not milliseconds")
     ),
+  );
+
+  const timeoutDescription = unsafeNarrow<JsonObject>(bashTool.inputSchema).properties;
+  const timeoutSchema = unsafeNarrow<JsonObject>(unsafeNarrow<JsonObject>(timeoutDescription).timeout);
+  assert.doesNotMatch(String(timeoutSchema.description ?? ""), /write_stdin/);
+});
+
+test("wait and cancel work for exec/proc handles after workspace directory is removed, while query/execute/symlink-swap still reject", async (t) => {
+  const baseDir = await mkdtemp(join(tmpdir(), "devspace-deleted-ws-test-"));
+  const workDir = join(baseDir, "project");
+  const swappedTarget = join(baseDir, "other");
+  await mkdir(workDir);
+  await mkdir(swappedTarget);
+
+  const config = loadConfig(writeTestDevspaceConfig(join(baseDir, "config"), {
+    workspaces: { allowedRoots: [baseDir] },
+    storage: { stateDir: join(baseDir, "state") },
+  }));
+
+  const store = new SqliteWorkspaceStore(config.stateDir);
+  const workspaces = new WorkspaceRegistry(config, store);
+  const processes = new ProcessSessionManager({ logDir: join(baseDir, "logs") });
+  const executions = new CodeModeExecutions(processes);
+  const queries = new QueryRunner();
+  const jobs = new JobCoordinator({ executions, processes });
+
+  t.after(async () => {
+    await executions.shutdown();
+    await processes.shutdown();
+    store.close();
+    await rm(baseDir, { recursive: true, force: true });
+  });
+
+  const opened = await workspaces.openWorkspace({ path: workDir, mode: "checkout" });
+  const workspaceId = opened.workspace.id;
+  const registry = new CodeModeRegistry();
+  registerReadPlaneTools({ target: registry.registrationTarget, workspaces, jobs });
+  registerClaudeTools({
+    server: unsafeNarrow<Parameters<typeof registerClaudeTools>[0]["server"]>(registry.registrationTarget),
+    config,
+    workspaces,
+    processSessions: processes,
+    inCodeMode: true,
+  });
+
+  type ToolHandler = (input: JsonObject, extra: { authInfo?: { clientId?: string }; signal: AbortSignal }) => Promise<{ structuredContent?: JsonObject }>;
+
+  const handlers = new Map<string, ToolHandler>();
+
+  const target: McpRegistrationTarget = {
+    registerTool: unsafeNarrow<McpRegistrationTarget["registerTool"]>((name: string, _def: JsonObject, handler: ToolHandler) => {
+      handlers.set(name, handler);
+
+      return undefined;
+    }),
+    registerResource: unsafeNarrow<McpRegistrationTarget["registerResource"]>(() => undefined),
+  };
+
+  registerCqrsTools({ target, config, workspaces, registry, executions, queries, jobs });
+
+  const started = await executions.start(
+    registry,
+    workspaceId,
+    'const r = await tools.bash({ command: "sleep 30", yield_time_ms: 0 }); return r.job_id;',
+    5_000,
+    "caller-1",
+  );
+
+  assert.equal(started.status, "completed", started.error);
+  const procHandle = String(started.result);
+  assert.match(procHandle, /^proc_\d+$/);
+
+  // Delete the workspace directory on disk.
+  await rm(workDir, { recursive: true, force: true });
+
+  const extra = { authInfo: { clientId: "caller-1" }, signal: new AbortController().signal };
+
+  await assert.rejects(
+    async () => await handlers.get("query")!({ workspace_id: workspaceId, code: "return 1;" }, extra),
+    /Workspace root is no longer accessible/,
+  );
+  await assert.rejects(
+    async () => await handlers.get("execute")!({ workspace_id: workspaceId, code: "return 1;" }, extra),
+    /Workspace root is no longer accessible/,
+  );
+
+  const waited = await handlers.get("wait")!({ workspace_id: workspaceId, ids: [procHandle], yield_time_ms: 0 }, extra);
+  assert.equal(waited.structuredContent?.done, false);
+
+  const cancelled = await handlers.get("cancel")!({ workspace_id: workspaceId, ids: [procHandle] }, extra);
+  const cancelledJobs = unsafeNarrow<Array<{ id: string; running: boolean }>>(cancelled.structuredContent?.jobs);
+  assert.equal(cancelledJobs[0]?.id, procHandle);
+  assert.equal(cancelledJobs[0]?.running, false);
+
+  // Symlink-swapped workspace root must still reject cancel.
+  await symlink(swappedTarget, workDir, "dir");
+  await assert.rejects(
+    async () => await handlers.get("cancel")!({ workspace_id: workspaceId, ids: [procHandle] }, extra),
+    /Workspace root changed after it was opened/,
   );
 });
 

@@ -33,8 +33,11 @@ const READ_ONLY_TOOL_ANNOTATIONS = {
   openWorldHint: false,
 };
 
-const JOB_HANDLE_DESCRIPTION =
-  "Job handle: exec_... (execute script), proc_<session_id> (background command), agt_... or agent:<request_id> (subagent), wfl_... (workflow).";
+function jobHandleDescription(subagentsEnabled: boolean): string {
+  const agentHandles = subagentsEnabled ? ", agt_... or agent:<request_id> (subagent), wfl_... (workflow)" : "";
+
+  return `Job handle: exec_... (execute script), proc_<session_id> (background command)${agentHandles}.`;
+}
 
 const AGENT_ID_DESCRIPTION = "Subagent handle or id (agt_..., agent:<request_id>, or the bare request id).";
 
@@ -68,6 +71,8 @@ export function registerReadPlaneTools({
   agents,
 }: RegisterReadPlaneOptions): void {
   const logged = planeToolLogger(config);
+  const subagentsEnabled = Boolean(agents?.isEnabled());
+  const handleDescription = jobHandleDescription(subagentsEnabled);
 
   target.registerTool(
     "list",
@@ -208,11 +213,14 @@ export function registerReadPlaneTools({
     "job_list",
     {
       title: "List workspace jobs",
-      description:
-        "List your running and recently finished jobs in this workspace: execute scripts (exec_...) and background commands (proc_...). Set include_agents to add subagents and workflows.",
+      description: subagentsEnabled
+        ? "List your running and recently finished jobs in this workspace: execute scripts (exec_...) and background commands (proc_...). Set include_agents to add subagents and workflows."
+        : "List your running and recently finished jobs in this workspace: execute scripts (exec_...) and background commands (proc_...).",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        include_agents: z.boolean().optional().describe("Also list subagents and workflows. Defaults to false."),
+        ...optionalFields(subagentsEnabled
+          ? { include_agents: z.boolean().optional().describe("Also list subagents and workflows. Defaults to false.") }
+          : undefined),
       },
       outputSchema: {
         jobs: z.array(jobSnapshotSchema),
@@ -221,7 +229,7 @@ export function registerReadPlaneTools({
     },
     logged("job_list", noSafeFields, async ({ workspace_id, include_agents }, { authInfo }) => {
       const workspace = await workspaces.getWorkspace(workspace_id);
-      const listed = await jobs.list(workspace, resolveCallerId(authInfo), { includeAgents: include_agents === true });
+      const listed = await jobs.list(workspace, resolveCallerId(authInfo), { includeAgents: subagentsEnabled && include_agents === true });
 
       return structuredJsonResult({ jobs: listed });
     }),
@@ -235,7 +243,7 @@ export function registerReadPlaneTools({
         "Current state of one job, returned immediately. To block until a job finishes, call the wait tool once instead of looping over job_status.",
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        id: z.string().min(1).describe(JOB_HANDLE_DESCRIPTION),
+        id: z.string().min(1).describe(handleDescription),
       },
       outputSchema: {
         job: jobSnapshotSchema,
@@ -254,11 +262,12 @@ export function registerReadPlaneTools({
     "job_log",
     {
       title: "Read job logs",
-      description:
-        `Read a job's output: a script's console output, the tail of a command's log, a subagent's latest turn events, or a workflow summary. When the output exceeds max_bytes, text keeps the head and the last tail_lines lines. error_lines lists up to ${MAX_EXTRACTED_ERROR_LINES} error-looking lines found anywhere in the output that was read.`,
+      description: subagentsEnabled
+        ? `Read a job's output: a script's console output, the tail of a command's log, a subagent's latest turn events, or a workflow summary. When the output exceeds max_bytes, text keeps the head and the last tail_lines lines. error_lines lists up to ${MAX_EXTRACTED_ERROR_LINES} error-looking lines found anywhere in the output that was read.`
+        : `Read a job's output: a script's console output or the tail of a command's log. When the output exceeds max_bytes, text keeps the head and the last tail_lines lines. error_lines lists up to ${MAX_EXTRACTED_ERROR_LINES} error-looking lines found anywhere in the output that was read.`,
       inputSchema: {
         workspace_id: z.string().describe(workspaceIdDescription),
-        id: z.string().min(1).describe(JOB_HANDLE_DESCRIPTION),
+        id: z.string().min(1).describe(handleDescription),
         max_bytes: z.number().int().min(1).max(MAX_OUTPUT_MAX_BYTES).optional()
           .describe(`UTF-8 byte budget for text (1-${MAX_OUTPUT_MAX_BYTES}, default ${DEFAULT_OUTPUT_MAX_BYTES}).`),
         tail_lines: z.number().int().min(0).max(MAX_OUTPUT_TAIL_LINES).optional()

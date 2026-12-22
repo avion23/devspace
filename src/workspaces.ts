@@ -1,4 +1,4 @@
-import { isJsonString, isObjectValue } from "./json-value.js";
+import { isJsonString, isObjectValue, optionalFields } from "./json-value.js";
 import type { WireInput } from "./json-value.js";
 import { randomBytes } from "node:crypto";
 import { constants as fsConstants, type Stats } from "node:fs";
@@ -289,6 +289,31 @@ export class WorkspaceRegistry {
       availableAgentsFiles,
       workspaceReused: true,
       includeBootstrapContext: true,
+    };
+  }
+
+  /**
+   * Returns a cached or active stored workspace without touching disk or restoring pruned worktrees.
+   * Used only to inspect or cancel already-running in-memory jobs after a workspace directory vanishes.
+   */
+  getKnownWorkspace(workspaceId: string): Workspace | undefined {
+    const cached = this.workspaces.get(workspaceId);
+
+    if (cached) return cached;
+
+    const session = this.store?.getSession(workspaceId);
+
+    if (!session || session.status !== "active") return undefined;
+
+    return {
+      id: session.id,
+      root: session.root,
+      canonicalRoot: session.root,
+      mode: session.mode,
+      ...optionalFields(session.sourceRoot !== undefined ? { sourceRoot: session.sourceRoot } : undefined),
+      skills: [],
+      skillDiagnostics: [],
+      agentProfiles: [],
     };
   }
 
